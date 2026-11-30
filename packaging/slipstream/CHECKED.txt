@@ -6,40 +6,58 @@
 # so that no package ships with a blank. Plain ASCII, lines of at most 100 characters, two spaces of indent.
 # Rule: say what was compiled, run and tested and on which machine; anything that only passed checks on GitHub's
 # Windows machine has NOT run on a gaming PC. Never write "validated" or a latency figure here.
-  Experimental build: build-windows number 92 (run 45625070013), 25 November 2026, compiled by
-  MSVC with warnings as errors; its source is archived as archive/dd24a030. Every step passed
-  EXCEPT THE LAST ONE: the unit tests, the GPU tests, the going-live and MP4 tests, the strict
-  QML tests (none failed; the "Lower delay" row 20 of 20, the quick setup 34 of 34), the
-  packaging and the install test passed; the end-to-end test of "Lower delay" FAILED: 564 of
-  its checks passed and 5 failed. The five: in two runs the real frame's gain per predicted
-  pair was outside the accepted range of 0.6 to 1.6 displayed frames (0.48 and 1.75; counted
-  twice in one run); in one run 3 of 54 predicted frames were late; in one run the test did
-  not inject the skipped pairs it was meant to. In no run was the graphics device lost. Two
-  earlier builds of this package's source (numbers 89 and 90) had the same picture: all steps
-  passed except that test (13 and 5 failed checks). We did not repeat it until it passed.
-  What that test is: the real engine on GitHub's Windows machine with a software renderer, a
-  small picture, a stand-in for NVIDIA's generator and no real motion. Its timing varies from
-  run to run. It shows that the mode starts with the owner's settings, keeps its frame order
-  and its guards work; it is NO proof of timing, steadiness or delay on a graphics card.
+  Experimental build: build-windows number 112 (run 46435790131), 30 November 2026, compiled by
+  MSVC with warnings as errors; its source is archived as archive/667db9b6. Every step passed
+  EXCEPT THE LAST ONE: the unit tests, the GPU tests on the software renderer, the going-live
+  and MP4 tests, all QML tests, the packaging and the install test passed. The last step, the
+  end-to-end engine test written for "Lower delay", FAILED: 517 of its checks passed, 19
+  failed. We looked for the cause instead of repeating the test until it passed:
+  - That test runs the real engine on GitHub's Windows machine with a SOFTWARE renderer (the
+    processor does the graphics card's work), a 160x90 picture and a stand-in for NVIDIA's
+    generator. About half of its runs use the owner's settings, with Live HUD Lock ON.
+  - With Live HUD Lock on, this package's new crosshair protection adds graphics passes. On
+    the software renderer they made the first generated frame take 11.3 ms instead of 3.4 ms
+    (a 160x90 picture: so this is the cost of starting each pass there, not of the pixels).
+    The engine's own guards then did their job: they skipped frame pairs and Smoothness mode
+    lowered the multiplier. The failed checks of those runs follow from that.
+  - Proof that this is the cause, from one extra test round (e2e-quick run 46470754668, same
+    build, same machine, 20 seconds each): owner's settings with Live HUD Lock on: 405
+    skipped pairs, 197 generated frames shown. The same with the row OFF: 0 skipped, 897
+    shown. The same with the undo line VEYRA_TEST_RP_LEGACY_PACKAGE16 = 1: 0 skipped, 939
+    shown, as in Package 16. Without the protection but with the row's new frame copies: 63
+    skipped, 682 shown. The parts that are on by themselves (thumbnails, the extra
+    screen-timing reading) made no difference outside the machine's own run-to-run spread.
+  - The remaining failed checks are timing checks of "Lower delay" runs of the kinds that
+    also failed in Package 16's own build (5 then), on a machine whose speed varies from run
+    to run. An earlier build of the pacing part alone had failed the same way for a real
+    reason (the extra screen-timing reading kept a processor core busy); a reviewer found that
+    defect in the code, it was repaired, and the extra round above shows no trace of it.
+  - What this does and does not show: it is NOT a logic defect of "Lower delay" or of frame
+    generation, and with Live HUD Lock off the build keeps up exactly as Package 16 did. It
+    DOES show that the crosshair protection is real extra work for the graphics card. On a
+    real card that work is estimated at 0.5 to 0.9 ms per frame, NOT measured. If it were much
+    more on your card you would see the delay number rise or the multiplier drop with the
+    row on: the "running now" block and the log (gpuHudGuardMs) show both, and switching the
+    row off or the undo line removes it (both proven in the round above).
   On GitHub's Windows machine (software renderer, no graphics card, no capture card, no PS5):
-  remoteplay-checks number 368 (1170 of 1170 core tests; Linux plain and with sanitizers, MSVC;
-  the kit's dry runs) and checks number 395: passed. 296 kit tests pass.
-  NOT tested anywhere, because it needs a real graphics card: AMD's FidelityFX motion estimation
-  as used for the predicted frame (the software renderer cannot run it; the self-check at the
-  first switch-on is its first run), NVIDIA's frame generation asked for the second in-between
-  frame alone, the predicted frame's cost at 4K, and everything about how it looks. The stall
-  witness has never run with a capture card.
-  Independent reviews (reviewers who did not write the code): each part was reviewed on its own
-  (the "Lower delay" fix, the display-path evidence, the stall witness), then the merged
-  package: accepted with changes. It found seven false or overstated sentences in this text
-  (among them a test result described as passed, an undo line said to undo more than it does,
-  and a 3-second limit the code did not enforce): all corrected. It found four faults in the
-  program: stopping the stall witness could hang, a fault in play was not remembered, the
-  motion pass ran while the mode was paused, a wrong status line. All were fixed. A second
-  review of those fixes found two new faults in them (a single skipped frame pair restarted
-  the motion estimation; a hung self-check was not remembered) and a fault memory that was too
-  broad: all fixed, and then built and tested as above. Those last fixes were NOT reviewed a
-  third time.
+  remoteplay-checks number 501 (1215 of 1215 core tests; Linux plain and with sanitizers, MSVC;
+  the kit's dry runs) and checks number 550: passed. 297 kit tests pass. The crosshair
+  protection's own engine test: 75 checks passed, 0 failed (2X, 3X, 4X, HDR10, with "Lower
+  delay", with the undo switch; in e2e-quick run 46470754668 on this build).
+  NOT tested anywhere, because it needs a real graphics card or a real screen: whether
+  NVIDIA's generator draws its crosshair copies the way our stand-in does; what the crosshair
+  protection and "Steadier fine detail" cost and how they look; the on-screen timing and the
+  thumbnail comparison with real frames; AMD's FidelityFX motion estimation ("Lower delay").
+  Independent reviews (reviewers who did not write the code). Settings readout: four rounds
+  (the first REJECTED it: it did not compile and called things "running" from settings alone;
+  all repaired). Pacing, thumbnails and the shrink filter: three rounds (found, among others:
+  a measurement that overstated even frames; a filter only half right in HDR; a reading that
+  could make frames late; all repaired; one opt-in idea rejected and left out). Crosshair
+  protection: three rounds (found: it erased thin fast objects; picture noise could arm it
+  and smear the start of a turn; both repaired). Then the merged package and this text: code
+  accepted without change; 4 false or misleading sentences and 9 weaker ones in the text
+  corrected. The sections "AT A GLANCE", "RECOMMENDED SETTINGS", the camera-turn section and
+  the test session were written after that review and were NOT reviewed.
   What the figures marked SIMULATED in the older sections are: our own scheduling code run with
   made-up timings on a Linux machine. They say how the logic behaves, not how a graphics card
   behaves; Package 15's were never confirmed on the owner's PC.
@@ -51,7 +69,9 @@
   (23 November 2026, capture card at 4K: the owner reported a higher delay readout and lag; no
   log of that play reached us) and package 14 in normal play (24 November 2026, capture card at
   4K: the owner reported 31 ms at 90 FPS) and package 15 in normal play (24 and 25 November
-  2026, capture card at 4K, about 6 hours: the first sessions whose logs were read; they showed
+  2026, capture card at 4K, about 6 hours) and package 16 (25 November, 23 minutes in which
+  every Frame Generation setting was tried: the source of the figures marked MEASURED at the
+  top). Of those sessions the first were the first whose logs were read; they showed
   that package 15's "Lower delay" never ran, and the figures marked MEASURED above come from
   them: the program's own timers, not a camera). EVERYTHING new in this
   package (the list of what is in this package above, and every new kit session)

@@ -145,6 +145,9 @@ QtObject {
 )qml"
     // MSVC limits one string literal to about 16 KB (C2026); adjacent literals are joined.
     R"qml(    function pushLiveStats() { return liveStats }
+    // Stream "s12-settings" (tst_push_settings_effect.qml): the bridge's pushSettingsEffect(), handed in by the test.
+    property var settingsEffect: ({known: false, playing: false, rows: ({})})
+    function pushSettingsEffect() { return settingsEffect }
     // Stream "present" R1 (tst_push_in_picture.qml): what the in-picture items handed over, and what the presenter "drew".
     property var videoOverlayCalls: []
     property bool videoOverlayEnabled: true
@@ -390,7 +393,7 @@ QtObject {
     // PushFPS keys the real validator (src/ui/bridge/Preferences.cpp setPreference) accepts; any other
     // push* key is refused as there. The performance-mode and calibration JSON keys must hold a JSON object or
     // array (older tests still clear other JSON keys with "", which the real validator refuses).
-    property var pushKeys: ["pushAlwaysOnTop","pushAutoFullscreen","pushBenchmark","pushCalibrationApplied","pushCalibrationKept","pushCalibrationRestore","pushClean","pushCleanHud","pushCleanParts","pushCompareLayout","pushCompareSeconds","pushConsole","pushDiscordWebhook","pushFlowHalf","pushFlowHalfProbe","pushGameFps","pushGamePresets","pushGsyncChecked","pushGsyncRestartPending","pushKbmWizardDone","pushLanProfile","pushLatencyOverlay","pushLowestLatency","pushMode","pushModeAuto","pushModeRestore","pushModeSwitches","pushOptimizeGoal","pushOptimizeRestore","pushOptimizeSkip","pushProfile","pushProfileRestore","pushProfileSettings","pushProfiles","pushSmartLink","pushSmoothPacing","pushSmoothPacing2","pushStatsOverlay","pushSunset","pushTheme","pushWelcomeChecked","pushWelcomeDone"]
+    property var pushKeys: ["pushAlwaysOnTop","pushAutoFullscreen","pushBenchmark","pushCalibrationApplied","pushCalibrationKept","pushCalibrationRestore","pushClean","pushCleanHud","pushCleanParts","pushCompareLayout","pushCompareSeconds","pushConsole","pushDiscordWebhook","pushFlowHalf","pushFlowHalfProbe","pushGameFps","pushGamePresets","pushGsyncChecked","pushGsyncRestartPending","pushKbmWizardDone","pushLanProfile","pushLatencyOverlay","pushLowestLatency","pushMode","pushModeAuto","pushModeRestore","pushModeSwitches","pushOptimizeGoal","pushOptimizeRestore","pushOptimizeSkip","pushProfile","pushProfileRestore","pushProfileSettings","pushProfiles","pushSmartLink","pushSmoothPacing","pushSmoothPacing2","pushStatsOverlay","pushSteadyDetail","pushSunset","pushTheme","pushUnfocusedNotice","pushWelcomeChecked","pushWelcomeDone"]
     property var pushJsonKeys: ["pushModeRestore","pushCalibrationRestore","pushCalibrationApplied","pushProfileRestore","pushProfileSettings"]
     function setPreference(key, value) {
         if (String(key).indexOf("push") === 0) {

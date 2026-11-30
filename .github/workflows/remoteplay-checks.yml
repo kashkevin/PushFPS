@@ -105,6 +105,7 @@ jobs:
             '#include "veyra/remoteplay/StreamCadence.h"',
             '#include "veyra/engine/PushPerformanceMode.h"',
             '#include "veyra/engine/SlipstreamSettings.h"',
+            '#include "veyra/pipeline/PushHudGuard.h"',
             '#include "veyra/remoteplay/TransportTuning.h"',
             '#include "veyra/remoteplay/ConnectionHealth.h"',
             '#include "veyra/remoteplay/ReorderWindow.h"',

@@ -505,7 +505,7 @@ jobs:
           & .\veyra_push_in_picture_tests.exe -platform offscreen 2>&1 | Out-Host
           Write-Host "veyra_push_in_picture_tests exit $LASTEXITCODE"
           if ($LASTEXITCODE -ne 0) { $failed++ }
-          foreach ($t in 'tst_push_quick_setup', 'tst_push_smoothness', 'tst_push_picture_sound', 'tst_push_nis', 'tst_push_optimize', 'tst_push_presets', 'tst_push_appearance', 'tst_push_hud', 'tst_push_plug_and_play', 'tst_push_intro', 'tst_push_stream', 'tst_push_ps5_pairing', 'tst_push_compare', 'tst_push_studio', 'tst_push_watch', 'tst_push_layout', 'tst_push_frame_input', 'tst_push_slipstream', 'tst_push_calibration', 'tst_push_latency_test', 'tst_push_smartlink', 'tst_push_profiles', 'tst_push_kbm', 'tst_push_neural', 'tst_push_network', 'tst_push_in_picture', 'tst_push_lowdelay') {
+          foreach ($t in 'tst_push_quick_setup', 'tst_push_smoothness', 'tst_push_picture_sound', 'tst_push_nis', 'tst_push_optimize', 'tst_push_presets', 'tst_push_appearance', 'tst_push_hud', 'tst_push_plug_and_play', 'tst_push_intro', 'tst_push_stream', 'tst_push_ps5_pairing', 'tst_push_compare', 'tst_push_studio', 'tst_push_watch', 'tst_push_layout', 'tst_push_frame_input', 'tst_push_slipstream', 'tst_push_calibration', 'tst_push_latency_test', 'tst_push_smartlink', 'tst_push_profiles', 'tst_push_kbm', 'tst_push_neural', 'tst_push_network', 'tst_push_in_picture', 'tst_push_lowdelay', 'tst_push_settings_effect') {
             & .\veyra_qml_quick_tests.exe -platform offscreen -input "qml-tests\$t.qml" -o "$t.txt,txt" 2>&1 | Out-Host
             $code = $LASTEXITCODE
             Get-Content "$t.txt" -ErrorAction SilentlyContinue | Out-Host

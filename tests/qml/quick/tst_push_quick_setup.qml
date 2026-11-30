@@ -246,7 +246,12 @@ Item {
             quick.liveStats = ({ hudLockState: 2 })
             compare(control("pushfps-hudlock-row").hint, qsTr("实时 HUD 锁定没能在这台电脑上启动，补帧照常运行（原因见日志）"))
             quick.liveStats = ({ hudLockState: 1 })
-            compare(control("pushfps-hudlock-row").hint, qsTr("正在运行：文字和准星在补出来的帧里保持清晰"))
+            compare(control("pushfps-hudlock-row").hint, qsTr("正在运行：静止的 HUD 像素在补出来的帧里用主机原来的像素"))
+            // Review 2 SHOULD 4: the lock runs but HUD Guard could not start: said, not "running".
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 2 })
+            compare(control("pushfps-hudlock-row").hint, qsTr("准星残影保护没能启动，实时 HUD 锁定照常运行（原因见日志）"))
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 3 })
+            compare(control("pushfps-hudlock-row").hint, qsTr("正在运行：静止的 HUD 像素在补出来的帧里用主机原来的像素"))
             veyra.hudLock = false
             quick.liveStats = ({})
         }
@@ -390,6 +395,50 @@ Item {
             compare(quick.toScreenText, "", "nothing measured: nothing said")
         }
 
+        // Stream "s12-pace" (review 1 MUST 3): the composed path says "at least" (the lower bound); a direct or frozen path says
+        // Present spacing and "not measured on screen"; the direct hint needs the driver's report; nothing when unmeasured.
+        function test_auto_fullscreen_hint_shows_the_measured_on_screen_evenness() {
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 0, onScreenRefreshes: 2, onScreenEvenPctMin: 71.6, onScreenEvenPctMax: 76.2, onScreenNarrow: true, onScreenDirectSeen: false})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.onScreenText.indexOf("71") >= 0 && quick.onScreenText.indexOf("77") >= 0, quick.onScreenText)   // a range, rounded outwards
+            compare(quick.directHint, "", "direct display never reported on this PC: no claim")
+            verify(control("pushfps-auto-fullscreen-row").hint.indexOf(quick.onScreenText) >= 0)
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 0, onScreenRefreshes: 2, onScreenEvenPctMin: 71.6, onScreenEvenPctMax: 76.2, onScreenNarrow: true, onScreenDirectSeen: true})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.directHint.length > 0)
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 0, onScreenRefreshes: 2, onScreenEvenPctMin: 47, onScreenEvenPctMax: 90, onScreenNarrow: false})
+            control("pushfps-display-path-timer").triggered()
+            compare(quick.onScreenText, "", "a wide range: no number shown")
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 1, onScreenSpacingEvenPct: 95.2, onScreenDirectSeen: true})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.onScreenText.indexOf("95") >= 0 && quick.onScreenText.indexOf("没有测量") >= 0, quick.onScreenText)
+            verify(quick.onScreenText.indexOf("驱动报告") >= 0)
+            compare(quick.directHint, "", "already direct: no hint")
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 2, onScreenSpacingEvenPct: 95.2, onScreenDirectSeen: false})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.onScreenText.indexOf("驱动报告") < 0, "a still refresh count is not a driver report")
+            verify(quick.onScreenText.indexOf("没有测量") >= 0)
+            veyra.liveStats = ({running: true, onScreenKnown: false})
+            control("pushfps-display-path-timer").triggered()
+            compare(quick.onScreenText, "", "nothing measured: nothing said")
+        }
+        function test_unfocused_notice_switch_is_a_preference() {
+            const sw = control("pushfps-unfocused-notice")
+            verify(sw.checked, "on unless switched off")
+            sw.toggled(false)
+            compare(veyra.preferences.pushUnfocusedNotice, false)
+            sw.toggled(true)
+        }
+        // Stream s12-pace: "Steadier fine detail" is a visible choice, off unless chosen (Package 16's blit by default).
+        function test_steady_detail_is_off_by_default_and_a_preference() {
+            const sw = control("pushfps-steady-detail")
+            verify(!sw.checked, "off unless chosen")
+            sw.toggled(true)
+            compare(veyra.preferences.pushSteadyDetail, true)
+            sw.toggled(false)
+            compare(veyra.preferences.pushSteadyDetail, false)
+        }
+
         // The look of AI picture enhancement: presets, two sliders, reset, every layer.
         function test_look_presets_sliders_and_reset() {
             verify(!quick.lookShown, "enhancement off: no look controls")
@@ -521,6 +570,14 @@ Item {
             verify(!sw.enabled)
             quick.setLookCompare(true)
             compare(veyra.compareMode, 0)
+        }
+
+        function test_vrr_note_goes_with_its_row_when_compact() {
+            // Review 4 MUST 1: on Home (compact) the smooth-pacing row is hidden, so its status note must be too.
+            const note = control("pushfps-note-vrr")
+            quick.compact = true
+            verify(!note.visible, "the note is hidden with its row")
+            quick.compact = false
         }
 
         function test_lowest_latency_one_tap_keeps_quality_and_restores() {

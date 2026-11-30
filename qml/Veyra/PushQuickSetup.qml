@@ -83,7 +83,10 @@ VGroup {
         const tip = capture > 0 && capture < 100 && (quick.consoleId === "ps5" || quick.consoleId === "ps5pro" || quick.consoleId === "xbox")
                   ? qsTr("主机输出 120 Hz 时每帧还能早约 8 毫秒到达。") : ""
         if (!quick.lowestLatency) return qsTr("一键减少等待：画质、补帧和 AI 增强都不变")
-        return now + (quick.vrrCapable ? qsTr("单帧队列、全屏、可变刷新已开启。") : qsTr("单帧队列和全屏已开启；屏幕不支持可变刷新，帧同步保持不变以免画面撕裂。")) + tip
+        // Review 3 MUST 2: under Vsync PushFPS never asks for variable refresh; only Automatic + the switch does.
+        return now + (quick.vrrCapable ? (veyra.displaySync === 2 && veyra.variableRefresh === true ? qsTr("单帧队列、全屏、可变刷新已开启。")
+                                                                  : qsTr("单帧队列和全屏已开启；显示同步为垂直同步，可变刷新只由 NVIDIA 驱动决定"))
+                                       : qsTr("单帧队列和全屏已开启；屏幕不支持可变刷新，帧同步保持不变以免画面撕裂。")) + tip
     }
     objectName: "pushfps-quick-setup"
     // Home shows the short form: no low-latency row and no intro line.
@@ -727,6 +730,11 @@ VGroup {
         }
     }
 
+    // Stream "s12-settings": what runs now (method, the multiplier that runs and why, generated frames per real frame, the
+    // schedule's share of the delay, HUD lock) and a status line under rows, from the facts of [settings-effect].
+    // Professional mode shows the same block in its Frame Generation card, so the compact copy there leaves it out.
+    PushEffectBoard { id: quickEffect; active: quick.visible }
+    PushRunningNow { objectName: "pushfps-running-now"; visible: !quick.compactPro && veyra.fgEnabled === true; effect: quickEffect.facts; Layout.bottomMargin: 4 }
     VRow {
         objectName: "pushfps-target-row"
         label: qsTr("目标帧率")
@@ -748,6 +756,7 @@ VGroup {
             onPicked: id => quick.applyTarget(id)
         }
     }
+    PushEffectNote { objectName: "pushfps-note-multiplier"; effect: quickEffect.facts; setting: "multiplier" }
 
     // Streaming mode has no Professional page beside it: the frame generation method (PushFlow, DLSS, FSR,
     // ...) and PushFlow's tier are chosen here too.
@@ -801,6 +810,7 @@ VGroup {
             onToggled: checked => quick.setAdaptive(checked)
         }
     }
+    PushEffectNote { objectName: "pushfps-note-adaptive"; effect: quickEffect.facts; setting: "adaptive"; alsoDedup: true }
 
     VRow {
         objectName: "pushfps-pacing-row"
@@ -819,17 +829,21 @@ VGroup {
             onToggled: checked => quick.setPacingRepair(checked)
         }
     }
+    PushEffectNote { objectName: "pushfps-note-pacingRepair"; effect: quickEffect.facts; setting: "pacingRepair"; alsoDedup: true }
 
     VRow {
         objectName: "pushfps-hudlock-row"
         label: qsTr("实时 HUD 锁定")
-        help: qsTr("补出来的帧会把画面上静止的文字、准星和血条跟着背景一起拉动，看起来发糊或抖动。开启后 PushFPS 每一帧都会找出静止的 HUD 像素，补帧时直接用主机原来的像素，不需要画框")
+        help: qsTr("补出来的帧会把画面上静止的文字、准星和血条跟着背景一起拉动，看起来发糊或抖动。开启后 PushFPS 每一帧都会找出静止的 HUD 像素，补帧时直接用主机原来的像素，不需要画框。画面周围在动约 0.2 秒后才开始；半透明的准星和文字不在其内。画面纹理很少（天空、黑暗、雾）时可能不起作用；会让每一帧晚约 0.5–0.9 毫秒显示（估计）；开启“更低延迟”时只放回准星，不去掉残影")
         // What actually runs (EnhanceGraph::hudLockState): a pass that could not start says so.
         readonly property int hudState: Number(quick.liveStats.hudLockState || 0)
+        // HUD Guard beside it (EnhanceGraph::hudGuardState): 2 = the lock runs but the guard could not start.
+        readonly property int guardState: Number(quick.liveStats.hudGuardState || 0)
         hint: !quick.ownTechPossible ? (quick.fgPossible ? qsTr("XeSS 自己生成画面，不能同时使用") : (Support.status(veyra, "frame-generation").reason || ""))
             : veyra.hudLock === true && hudState === 2 ? qsTr("实时 HUD 锁定没能在这台电脑上启动，补帧照常运行（原因见日志）")
-            : veyra.hudLock === true && hudState === 1 ? qsTr("正在运行：文字和准星在补出来的帧里保持清晰")
-            : qsTr("每一帧自动找出 HUD，文字和准星在补出来的帧里保持清晰")
+            : veyra.hudLock === true && hudState === 1 && guardState === 2 ? qsTr("准星残影保护没能启动，实时 HUD 锁定照常运行（原因见日志）")
+            : veyra.hudLock === true && hudState === 1 ? qsTr("正在运行：静止的 HUD 像素在补出来的帧里用主机原来的像素")
+            : qsTr("补帧时把静止的准星和文字留在原位（需要画面先转动起来）")
         VSwitch {
             objectName: "pushfps-hudlock"
             enabled: quick.ownTechPossible && veyra.fgEnabled
@@ -838,6 +852,7 @@ VGroup {
             onToggled: checked => veyra.hudLock = checked
         }
     }
+    PushEffectNote { objectName: "pushfps-note-hudLock"; effect: quickEffect.facts; setting: "hudLock"; pauseSeconds: 1 }
 
     VRow {
         objectName: "pushfps-enhance-row"
@@ -853,6 +868,7 @@ VGroup {
             onToggled: checked => quick.setEnhancement(checked)
         }
     }
+    PushEffectNote { objectName: "pushfps-note-enhancement"; effect: quickEffect.facts; setting: "enhancement" }
 
     // The enhancement's look (shown while AI picture enhancement is on).
     VRow {
@@ -928,10 +944,25 @@ VGroup {
         }
     }
 
+    // Stream s12-pace: "Steadier fine detail" (engine/PushDownscale.h, PresentBlit ShrinkSample): when the 4K picture is shown
+    // smaller, every 4K pixel is weighed exactly instead of one tap per screen pixel. Off = Package 16. Live, no rebuild.
+    VRow {
+        objectName: "pushfps-steady-detail-row"
+        visible: !quick.compact
+        label: qsTr("细节更稳定")
+        help: qsTr("4K 画面缩小显示在 1440p 屏幕或窗口里时，原来每个屏幕像素只取一个点：每三列 4K 像素中有一列只剩很少的亮度，移动的细线、准星和小字会忽明忽暗。开启后每个 4K 像素都按实际覆盖的面积计算：静止的细线不再变暗，移动的细节亮度不再跳动。全屏 1440p 时清晰度和之前大致相同（在测试图上测得），小窗口里略柔和。每一帧显示前都要多用显卡时间（估计每帧 0.5–1 毫秒，尚未在你的电脑上测量），所以每帧可能晚这么多出现。除非开启「实时 HUD 锁定」的保护，准星的淡淡残影会稍微更明显")
+        hint: qsTr("细线移动时亮度保持不变；画面不缩小时没有变化")
+        VSwitch {
+            objectName: "pushfps-steady-detail"
+            checked: veyra.preferences.pushSteadyDetail === true
+            onToggled: v => veyra.setPreference("pushSteadyDetail", v)
+        }
+    }
+
     VRow {
         objectName: "pushfps-lowest-latency-row"
         label: qsTr("最低延迟")
-        help: qsTr("一键打开所有不影响画质的低延迟设置：显卡只排队一帧（NVIDIA 显卡用 NVIDIA 低延迟），连接后进入全屏（绕过桌面合成，少等一次刷新），屏幕支持 G-SYNC/FreeSync 时用可变刷新同步（不撕裂、不跳帧）。补帧、AI 增强、HUD 锁定和帧节奏修复保持不变。关闭后恢复之前的设置")
+        help: qsTr("一键打开不影响画质的减少等待设置：显卡只排队一帧（NVIDIA 显卡用 NVIDIA 低延迟，在采集卡画面上的效果没有测出来），连接后进入全屏（绕过桌面合成，少等一次刷新），以及平滑帧节奏（垂直同步加输出上限；可变刷新由 NVIDIA 驱动决定）。补帧、AI 增强、HUD 锁定和帧节奏修复保持不变。关闭后恢复之前的设置")
         hint: quick.ullProfile && !quick.lowestLatency ? qsTr("「极低延迟」方案已经设好了这些；选别的方案或「不使用方案」后可以使用这个开关") : quick.lowestLatencyHint
         VSwitch {
             objectName: "pushfps-lowest-latency"
@@ -993,6 +1024,7 @@ VGroup {
         visible: !quick.compact
         label: qsTr("连接后自动全屏")
         hint: qsTr("采集卡或串流画面出现时进入全屏；按 F11 或 Esc 退出") + (quick.toScreenText.length > 0 ? "\n" + quick.toScreenText : "")
+              + (quick.onScreenText.length > 0 ? "\n" + quick.onScreenText : "") + (quick.directHint.length > 0 ? "\n" + quick.directHint : "")
         VSwitch {
             objectName: "pushfps-auto-fullscreen"
             checked: veyra.preferences.pushAutoFullscreen === true
@@ -1027,6 +1059,48 @@ VGroup {
            : qsTr("现在 Present 之后到屏幕刷新：%1 ms（中位数，DXGI 帧统计，软件计时）").arg(Number(quick.displayPath.toScreenP50Ms).toFixed(1)))
         : ""
 
+    // Stream "s12-pace" ([cadence], engine/PushOnScreenCadence.h; review 1 MUST 3): two different measurements under two different
+    // wordings. Composed path (0): AT LEAST this share of frames stayed exactly the expected refreshes on the screen (the lower bound,
+    // shown only when 90 % of the frames were covered). Direct path reported by the driver (1) or a refresh count standing still (2):
+    // only the Present spacing is known, a measure before the screen, said as such. Nothing when unmeasured.
+    readonly property string onScreenText: {
+        const p = quick.displayPath
+        if (p.onScreenKnown !== true) return ""
+        const path = Number(p.onScreenPath)
+        const spacing = p.onScreenSpacingEvenPct
+        if ((path === 1 || path === 2) && spacing !== undefined && spacing !== null)
+            return path === 1
+                ? qsTr("直接显示（驱动报告）：%1 % 的帧按均匀的时间交给 Windows（误差 1 ms 以内）；屏幕自己的时间这里没有测量").arg(Math.round(Number(spacing)))
+                : qsTr("%1 % 的帧按均匀的时间交给 Windows（误差 1 ms 以内）；屏幕自己的时间这里没有测量").arg(Math.round(Number(spacing)))
+        const k = Number(p.onScreenRefreshes)
+        // Review 2 MUST 1: a range, and only when it is at most 10 points wide.
+        if (path === 0 && p.onScreenNarrow === true && k > 0 && p.onScreenEvenPctMin !== undefined && p.onScreenEvenPctMax !== undefined) {
+            const lo = Math.floor(Number(p.onScreenEvenPctMin)), hi = Math.ceil(Number(p.onScreenEvenPctMax))
+            const hz = Number(veyra.displayRefreshHz)
+            return hz > 0
+                ? qsTr("屏幕上：%1–%2 % 的帧显示时间均匀（每帧 %3 次刷新，%4 ms）").arg(lo).arg(hi).arg(k).arg((k * 1000 / hz).toFixed(1))
+                : qsTr("屏幕上：%1–%2 % 的帧显示时间均匀（每帧 %3 次刷新）").arg(lo).arg(hi).arg(k)
+        }
+        return ""
+    }
+    // Review 1 SHOULD 1: only when the driver reported independent flip AND fullscreen VRR while PushFPS was in front, in this
+    // session; shown while the picture is composed now.
+    readonly property string directHint: quick.displayPath.onScreenKnown === true && Number(quick.displayPath.onScreenPath) === 0
+        && quick.displayPath.onScreenDirectSeen === true
+        ? qsTr("全屏并让 PushFPS 处于前台时，这台电脑的驱动报告了直接显示和可变刷新：每帧按自己的时间显示") : ""
+    // Stream "s12-pace" (review 1 SHOULD 3): the fullscreen-without-focus reminder can be switched off for good.
+    VRow {
+        objectName: "pushfps-unfocused-notice-row"
+        visible: !quick.compact
+        label: qsTr("全屏时提醒我点一下画面")
+        hint: qsTr("PushFPS 全屏但别的窗口在前台、画面显示不均匀时，提醒一次（最多每 10 分钟一次）")
+        VSwitch {
+            objectName: "pushfps-unfocused-notice"
+            checked: veyra.preferences.pushUnfocusedNotice !== false
+            onToggled: v => veyra.setPreference("pushUnfocusedNotice", v)
+        }
+    }
+
     // Smooth frame pacing: every frame waits for a refresh (V-Sync; variable refresh where the monitor
     // has it) and the output is capped at the refresh rate, so each generated frame is shown once.
     // Off: Veyra's Automatic, Present(0,0): the newest frame replaces one not shown yet (lowest
@@ -1035,7 +1109,7 @@ VGroup {
         objectName: "pushfps-smooth-row"
         visible: !quick.compact
         label: qsTr("流畅帧同步")
-        help: qsTr("等屏幕刷新再显示每一帧，并把输出限制在屏幕刷新率：补出来的每一帧都完整显示，玩起来和录像一样流畅。屏幕支持 G-SYNC/FreeSync 时会请求可变刷新，几乎不增加延迟")
+        help: qsTr("等屏幕刷新再显示每一帧，并把输出限制在屏幕刷新率：补出来的每一帧都完整显示，玩起来和录像一样流畅。垂直同步时 PushFPS 不请求可变刷新，是否可变刷新由 NVIDIA 驱动决定")
         hint: quick.smoothPacing && quick.unevenTarget
               ? qsTr("%1 FPS 不能整除 %2 Hz：每帧显示时间不均匀。请选「匹配显示器」，或把屏幕设为 %1 的整数倍").arg(Math.round(veyra.outputCustomFps)).arg(Math.round(veyra.displayRefreshHz))
               : quick.smoothPacing ? qsTr("每一帧都完整显示；没有可变刷新时最多多等一次屏幕刷新")
@@ -1046,6 +1120,8 @@ VGroup {
             onToggled: checked => quick.setSmoothPacing(checked)
         }
     }
+    // Review 4 MUST 1: the smooth-pacing row above is hidden when compact (Home); the note goes with it.
+    PushEffectNote { objectName: "pushfps-note-vrr"; effect: quickEffect.facts; setting: "vrr"; visible: !quick.compact && parts.length > 0 }
 
     // G-SYNC set-up. The screen can do variable refresh and PushFPS asks for it, but the NVIDIA driver
     // has not confirmed it for this program: usually the driver only allows G-SYNC in full screen, or
@@ -1155,8 +1231,10 @@ VGroup {
         objectName: "pushfps-low-latency-row"
         visible: !quick.compact
         label: qsTr("英伟达低延迟")
-        help: qsTr("减少在显卡里排队等待的画面，从按下按键到画面反应更快。只在 NVIDIA 显卡上可用")
-        hint: veyra.nvidiaLowLatencyAvailable === true ? qsTr("减少处理排队，降低输入延迟") : qsTr("需要 NVIDIA 显卡")
+        // Review 1 MUST 4: no promise of lower input delay. His Package 16 log: no measurable change in a window; the driver
+        // reports the mode active only while the picture is full-screen and in front (driverLowLatency=1 only then).
+        help: qsTr("让 NVIDIA 驱动减少显卡里排队等待的画面。在采集卡画面上的效果没有测出来。只在 NVIDIA 显卡上可用")
+        hint: veyra.nvidiaLowLatencyAvailable === true ? qsTr("下面显示驱动现在的报告") : qsTr("需要 NVIDIA 显卡")
         VSwitch {
             objectName: "pushfps-low-latency"
             enabled: veyra.nvidiaLowLatencyAvailable === true
@@ -1165,4 +1243,5 @@ VGroup {
             onToggled: checked => veyra.nvidiaLowLatency = checked ? 1 : 0
         }
     }
+    PushEffectNote { objectName: "pushfps-note-nvidiaLowLatency"; visible: !quick.compact && parts.length > 0; effect: quickEffect.facts; setting: "nvidiaLowLatency" }
 }

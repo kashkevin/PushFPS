@@ -12,6 +12,32 @@ has no graphics card (software renderer), no PS5 and no screen to measure (see "
 in the other documents that come from Linux models and simulators are models. Software timestamps are
 not proof of input-to-photon latency: only a camera or a light sensor on the screen is.
 
+## Package 17 (30 November 2026): picture quality first; settings that say what runs; evidence for 60 against 90
+
+The owner changed the priorities on 25 November after Package 16: generated-frame quality, 90 FPS that really looks
+smoother than 60, no ghosting or judder, settings that do what they say; delay only as a secondary aim. From his Package 16
+log (software timers, MEASURED): "Lower delay" did not run (its motion self-check failed on his card); the delay readout
+is right and reacts (FG off 2.3 ms, 2X 27, 3X 30-31, 4X 34-35); multipliers 4X / 6X ran as 3X under Smoothness Mode; NVIDIA
+low latency made no measurable difference in a window; in a window or unfocused the picture is composed by Windows and
+reaches the screen unevenly. **Nothing new in Package 17 has run on a gaming PC or a real graphics card.** SIMULATED =
+synthetic pictures and a stand-in generator (not NVIDIA's); TESTED = unit / QML tests and the build machine's software
+renderer (WARP): logic and safety, never timing, cost or looks.
+
+| Part | Default | Evidence | Undo | Hardware-verified |
+|---|---|---|---|---|
+| HUD Guard inside the Live HUD Lock row: a mask of still picture parts with a moving surround (past real frames only), pre-clean of the generator's input copy, the console's own pixels recomposed in generated frames; 2X-4X; HDR10 | with the row (off unless on) | SIMULATED: 2-px crosshair, circular pan, 3X: 160 -> 28 copy pixels; damage: 0 in most scenes, 3-18 px where a thin object passes behind the crosshair; WARP equals the CPU reference; engine test at 2X / 3X / 4X and HDR10 | `VEYRA_TEST_RP_LEGACY_HUD_GUARD`, `_HUD_GUARD_CLEAN` | no |
+| Live HUD Lock reads private copies of the real frames (D3D12 debug-layer id 1047: the previous real frame was read while the presentation queue still used it) | with the row | code review: pixels identical; e2e without any debug-layer error | `VEYRA_TEST_RP_LEGACY_HUD_PRIVATE_COPIES` | no |
+| "Steadier fine detail": the present blit shrinks a larger picture by area in linear light (per-texel PQ decode, mild sharpening) instead of one bilinear tap | off (a quick-setup row) | reference maths reproduced independently; WARP: shader within one code of the reference, HDR10 and SDR, 1.5x and 2.63x | the row; `VEYRA_TEST_RP_LEGACY_PRESENT_DOWNSCALE` | no |
+| `[cadence]`: on-screen holds from DXGI frame statistics with bounds, one extra statistics reading per refresh (only >= 1 ms before a Present), windows-above counts, late-Present causes; quick-setup line; unfocused reminder with its own switch | on (evidence) | unit tests, sampling simulation | `VEYRA_TEST_RP_LEGACY_STATS_READINGS` (the extra reading only); `VEYRA_EXP_RP_STATS_READINGS = 0`; reminder: preference `pushUnfocusedNotice`; [cadence] and the windows-above walk: none | no |
+| `[frame-probe]`: a 128x72 luma thumbnail of every presented frame (recorded at the end of the blit list), near-duplicates, step evenness, blend likeness, by generated position | on (evidence) | WARP against the CPU maths; unit tests | `VEYRA_TEST_RP_LEGACY_FRAME_PROBE` | no |
+| `[settings-effect]` and the interface's status notes / "running now" block: requested, applied, executing per setting; "running" only from counters of the last window | on (text and log) | unit and QML tests | - (no effect on frames) | no |
+| 2X with duplicate removal: FG admission uses the content anchor its deadlines count from | on | unit test with the log's numbers; simulation | `VEYRA_TEST_RP_LEGACY_DEDUP_ADMISSION` | no |
+| "Lower delay" self-check with a broadband picture and raw-vector diagnostics | with that row (off) | CPU model of the flow search; unit tests | - | no |
+| Everything above that changes frames, back to Package 16 | - | unit tests | `VEYRA_TEST_RP_LEGACY_PACKAGE16` (implied by `_PACKAGE15`, `_PACKAGE14`, `_PACKAGE13`) | - |
+
+Opt-in only, not advertised: `VEYRA_EXP_RP_PHASE_LOCK`. In work, not in this package: the project's own frame generator
+(branch `exp/s11-ownfg`) and an offline comparison bench (`exp/s12-bench`).
+
 ## Package 16 (25 November 2026): the predicted schedule made to run with the owner's settings; evidence by itself
 
 **First hardware data of the capture-card path** (the owner connected the experimental copy's log folder, read-only):
