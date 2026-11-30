@@ -1,0 +1,85 @@
+# The text of "WHAT HAS BEEN CHECKED, AND WHAT HAS NOT" in START-HERE.txt (placeholder @CHECKED@ of the template).
+# The packager (packaging/slipstream/slipstream_package.py) copies every line that does not start with '#'.
+# WHO FILLS THIS IN: whoever makes the package, AFTER the Windows build, the automatic tests and the reviews of the
+# code in it are known, and before the package workflow runs. Replace each line in <angle brackets> with the fact
+# (run number, counts, what failed). The packager refuses to make a package while a line in <angle brackets> is left,
+# so that no package ships with a blank. Plain ASCII, lines of at most 100 characters, two spaces of indent.
+# Rule: say what was compiled, run and tested and on which machine; anything that only passed checks on GitHub's
+# Windows machine has NOT run on a gaming PC. Never write "validated" or a latency figure here.
+  Experimental build: build-windows number 112 (run 46435790131), 30 November 2026, compiled by
+  MSVC with warnings as errors; its source is archived as archive/667db9b6. Every step passed
+  EXCEPT THE LAST ONE: the unit tests, the GPU tests on the software renderer, the going-live
+  and MP4 tests, all QML tests, the packaging and the install test passed. The last step, the
+  end-to-end engine test written for "Lower delay", FAILED: 517 of its checks passed, 19
+  failed. We looked for the cause instead of repeating the test until it passed:
+  - That test runs the real engine on GitHub's Windows machine with a SOFTWARE renderer (the
+    processor does the graphics card's work), a 160x90 picture and a stand-in for NVIDIA's
+    generator. About half of its runs use the owner's settings, with Live HUD Lock ON.
+  - With Live HUD Lock on, this package's new crosshair protection adds graphics passes. On
+    the software renderer they made the first generated frame take 11.3 ms instead of 3.4 ms
+    (a 160x90 picture: so this is the cost of starting each pass there, not of the pixels).
+    The engine's own guards then did their job: they skipped frame pairs and Smoothness mode
+    lowered the multiplier. The failed checks of those runs follow from that.
+  - Proof that this is the cause, from one extra test round (e2e-quick run 46470754668, same
+    build, same machine, 20 seconds each): owner's settings with Live HUD Lock on: 405
+    skipped pairs, 197 generated frames shown. The same with the row OFF: 0 skipped, 897
+    shown. The same with the undo line VEYRA_TEST_RP_LEGACY_PACKAGE16 = 1: 0 skipped, 939
+    shown, as in Package 16. Without the protection but with the row's new frame copies: 63
+    skipped, 682 shown. The parts that are on by themselves (thumbnails, the extra
+    screen-timing reading) made no difference outside the machine's own run-to-run spread.
+  - The remaining failed checks are timing checks of "Lower delay" runs of the kinds that
+    also failed in Package 16's own build (5 then), on a machine whose speed varies from run
+    to run. An earlier build of the pacing part alone had failed the same way for a real
+    reason (the extra screen-timing reading kept a processor core busy); a reviewer found that
+    defect in the code, it was repaired, and the extra round above shows no trace of it.
+  - What this does and does not show: it is NOT a logic defect of "Lower delay" or of frame
+    generation, and with Live HUD Lock off the build keeps up exactly as Package 16 did. It
+    DOES show that the crosshair protection is real extra work for the graphics card. On a
+    real card that work is estimated at 0.5 to 0.9 ms per frame, NOT measured. If it were much
+    more on your card you would see the delay number rise or the multiplier drop with the
+    row on: the "running now" block and the log (gpuHudGuardMs) show both, and switching the
+    row off or the undo line removes it (both proven in the round above).
+  On GitHub's Windows machine (software renderer, no graphics card, no capture card, no PS5):
+  remoteplay-checks number 501 (1215 of 1215 core tests; Linux plain and with sanitizers, MSVC;
+  the kit's dry runs) and checks number 550: passed. 297 kit tests pass. The crosshair
+  protection's own engine test: 75 checks passed, 0 failed (2X, 3X, 4X, HDR10, with "Lower
+  delay", with the undo switch; in e2e-quick run 46470754668 on this build).
+  NOT tested anywhere, because it needs a real graphics card or a real screen: whether
+  NVIDIA's generator draws its crosshair copies the way our stand-in does; what the crosshair
+  protection and "Steadier fine detail" cost and how they look; the on-screen timing and the
+  thumbnail comparison with real frames; AMD's FidelityFX motion estimation ("Lower delay").
+  Independent reviews (reviewers who did not write the code). Settings readout: four rounds
+  (the first REJECTED it: it did not compile and called things "running" from settings alone;
+  all repaired). Pacing, thumbnails and the shrink filter: three rounds (found, among others:
+  a measurement that overstated even frames; a filter only half right in HDR; a reading that
+  could make frames late; all repaired; one opt-in idea rejected and left out). Crosshair
+  protection: three rounds (found: it erased thin fast objects; picture noise could arm it
+  and smear the start of a turn; both repaired). Then the merged package and this text: code
+  accepted without change; 4 false or misleading sentences and 9 weaker ones in the text
+  corrected. The sections "AT A GLANCE", "RECOMMENDED SETTINGS", the camera-turn section and
+  the test session were written after that review and were NOT reviewed.
+  What the figures marked SIMULATED in the older sections are: our own scheduling code run with
+  made-up timings on a Linux machine. They say how the logic behaves, not how a graphics card
+  behaves; Package 15's were never confirmed on the owner's PC.
+  The builds were compiled, installed and started on GitHub's Windows build machine (no graphics
+  card, no PS5, no screen to measure). On a real PC only these have run: package 6 once (19 November
+  2026, PS5 over Wi-Fi, software counters) and package 7 twice (20 November 2026, PS5 over Wi-Fi:
+  the presentation and audio sessions, about 12 minutes, software counters), package 9 once
+  (21 November 2026, PS5 wired: the bitrate test, eight runs), package 13 in normal play
+  (23 November 2026, capture card at 4K: the owner reported a higher delay readout and lag; no
+  log of that play reached us) and package 14 in normal play (24 November 2026, capture card at
+  4K: the owner reported 31 ms at 90 FPS) and package 15 in normal play (24 and 25 November
+  2026, capture card at 4K, about 6 hours) and package 16 (25 November, 23 minutes in which
+  every Frame Generation setting was tried: the source of the figures marked MEASURED at the
+  top). Of those sessions the first were the first whose logs were read; they showed
+  that package 15's "Lower delay" never ran, and the figures marked MEASURED above come from
+  them: the program's own timers, not a camera). EVERYTHING new in this
+  package (the list of what is in this package above, and every new kit session)
+  has never run on a gaming PC, a graphics card or a PS5. No latency and no picture quality has
+  been measured with any of it. Everything new is off until you choose it, except what is listed
+  under ON WITHOUT A CHOICE above (if anything is).
+  The .cmd files here and the scripts behind them are run once on GitHub's Windows machine by the
+  workflow that made this package (job "verify" of the run named at the end of this file; look
+  there for its result). Every session of the kit also runs there on made-up logs: that shows the
+  scripts work, not that the numbers mean anything. None of this has run on a real PC either.
+  If anything fails, copy the text of the window and send it.
