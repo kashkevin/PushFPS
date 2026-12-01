@@ -48,6 +48,8 @@ enum class PushEffectWhy : std::uint8_t {
     NeedsAbove2X,         // adaptive multiplier: a ceiling of 2X leaves nothing to choose
     DriverVrrOff,         // variable refresh: asked; the driver last reported VRR not active on this display
     NotMeasurable,        // on; PushFPS has no counter for it (strict cadence, the low queue without Vsync): never "running"
+    NeedsHudLock,         // stream "s13-hud": HUD Guard is switched on but Live HUD Lock, which it is part of, is off
+    RestoredBySwitch,     // stream "s13-hud" review 1 SHOULD 5: asked, but a VEYRA_TEST_RP_LEGACY_* test switch keeps the earlier behaviour
     Count
 };
 
@@ -82,6 +84,8 @@ constexpr std::string_view pushEffectWhyName(PushEffectWhy why) {
     case PushEffectWhy::NeedsAbove2X: return "needs-above-2x";
     case PushEffectWhy::DriverVrrOff: return "driver-vrr-off";
     case PushEffectWhy::NotMeasurable: return "not-measurable";
+    case PushEffectWhy::NeedsHudLock: return "needs-hud-lock";
+    case PushEffectWhy::RestoredBySwitch: return "restored-by-switch";
     case PushEffectWhy::Count: break;
     }
     return "?";
@@ -94,7 +98,10 @@ constexpr bool pushEffectWhyEffective(PushEffectWhy why) {
 
 enum class PushEffectSetting : std::uint8_t {
     Multiplier = 0, Adaptive, PacingRepair, Dedup, HudLock, VfgQuality, VfgAutoRegulate, StrictCadence, FlowGroup,
-    EdgeAegis, NvidiaLowLatency, LowQueue, Vrr, Enhancement, Count
+    EdgeAegis, NvidiaLowLatency, LowQueue, Vrr, Enhancement,
+    HudGuard,   // stream "s13-hud": HUD Guard's own switch under Live HUD Lock (appended: the earlier rows keep their place in the line)
+    TurnAssist,   // stream "s13-turn" (stays the last setting)
+    Count
 };
 inline constexpr std::size_t kPushEffectSettings = std::size_t(PushEffectSetting::Count);
 
@@ -114,6 +121,8 @@ constexpr std::string_view pushEffectSettingName(PushEffectSetting s) {
     case PushEffectSetting::LowQueue: return "lowQueue";
     case PushEffectSetting::Vrr: return "vrr";
     case PushEffectSetting::Enhancement: return "enhancement";
+    case PushEffectSetting::HudGuard: return "hudGuard";
+    case PushEffectSetting::TurnAssist: return "turnAssist";
     case PushEffectSetting::Count: break;
     }
     return "?";
@@ -160,6 +169,15 @@ struct PushEffectFacts {
     bool dedupOn = false;
     bool pacingRepairOn = false;
     int hudLockState = 0;             // EnhanceGraph::hudLockState: 0 off, 1 pass exists, 2 failed, 3 not applicable
+    // Stream "s13-hud": HUD Guard's switch (preference pushHudGuard), EnhanceGraph::hudGuardState (0 the lock does not
+    // run, 1 running, 2 could not start, 3 restored by the legacy switch, 4 switched off), the fast path and the mark rule.
+    bool hudGuardWanted = true;
+    int hudGuardState = 0;
+    bool hudFastPath = false, hudMark = false;
+    // Review 1 SHOULD 5: "run" for the guard means composes were recorded; whether the generator's input was pre-cleaned
+    // in the newest pair, and whether the pre-clean was restricted to the centre square, are facts of their own.
+    bool hudPreCleaned = false, hudCentreOnly = false;
+    int turnAssistState = 0;          // EnhanceGraph::turnAssistState: 0 off, 1 passes exist, 2 failed, 3 not NVIDIA VFG
     unsigned vfgQuality = 1;
     bool vfgAutoRegulateOn = false, vfgFastLoaded = false;
     bool strictOn = false;
@@ -177,7 +195,12 @@ struct PushEffectFacts {
     std::uint64_t dedupObserved = 0, dedupRepeats = 0;
     std::uint64_t pacingFrames = 0, pacingRepaired = 0;
     std::uint64_t hudLockComposes = 0;       // HUD lock compose dispatches recorded (CPU counter, no readback)
+    std::uint64_t hudGuardComposes = 0;      // HUD Guard compose dispatches recorded (the same kind of counter)
     std::uint64_t vfgFastPairs = 0;          // pairs that ran VFG's faster model (auto regulation)
+    // Stream "s13-turn": pairs offered to Turn assist's estimate and generated frames its pass wrote (CPU counters of
+    // recorded dispatches), pairs the estimate assisted (read back from the GPU, some frames late), and the evidence
+    // counter of VFG's GPU shot-change test: pairs it called a cut (their generated frames are copies of B).
+    std::uint64_t turnAssistPairs = 0, turnAssistFrames = 0, turnAssisted = 0, vfgGpuCuts = 0;
     std::array<double, 4> vfgSubframeMs{};   // GPU time per generated-frame position (Fg1..Fg4 stages, P95 of the stage's recent samples, ms)
     std::array<std::uint64_t, 4> vfgSubframeSamples{};   // GPU samples of those stages IN THIS WINDOW (review 2 SHOULD 5: the evidence)
     double flowGpuMs = 0;                    // optical-flow stage GPU P95 of recent samples
@@ -265,6 +288,19 @@ inline PushEffectRows pushSettingsEffect(const PushEffectFacts& f) {
         else if (f.hudLockState == 3) why = f.presentSinkFg ? PushEffectWhy::OtherMethod : PushEffectWhy::Off;
         else if (f.hudLockComposes == 0) why = PushEffectWhy::Unknown;
         set(PushEffectSetting::HudLock, asked, why, fg && f.playing && f.hudLockComposes > 0);
+    }
+    {   // Stream "s13-turn": requested = the switch; applied = its passes exist (state 1); executing = pairs were offered to
+        // the estimate, frames went through its pass AND (review 1 S7) at least one pair of the window was assisted. A
+        // window whose pairs were all declined (calm picture, two motions, ...) reads "not measured", never "running".
+        PushEffectWhy why = PushEffectWhy::Running;
+        const bool asked = f.turnAssistState != 0;
+        const bool ran = f.turnAssistPairs > 0 && f.turnAssistFrames > 0 && f.turnAssisted > 0;
+        if (!asked || !fg) why = PushEffectWhy::Off;
+        else if (!f.playing) why = PushEffectWhy::NotPlaying;
+        else if (f.turnAssistState == 2) why = PushEffectWhy::Unavailable;
+        else if (f.turnAssistState == 3) why = PushEffectWhy::OtherMethod;
+        else if (!ran) why = PushEffectWhy::Unknown;
+        set(PushEffectSetting::TurnAssist, asked, why, fg && f.playing && f.turnAssistState == 1 && ran);
     }
     {
         bool timed = f.executingMultiplier >= 2;
@@ -354,6 +390,19 @@ inline PushEffectRows pushSettingsEffect(const PushEffectFacts& f) {
             why = PushEffectWhy::WorksAtLowerSize;
         set(PushEffectSetting::Enhancement, f.enhanceOn, why, ran);
     }
+    {
+        // Stream "s13-hud": HUD Guard is part of Live HUD Lock: it cannot run without the lock (the row is disabled with
+        // that reason), and it is "running" only when its compose was recorded for generated frames in the window.
+        PushEffectWhy why = PushEffectWhy::Running;
+        if (!f.hudGuardWanted || !fg) why = PushEffectWhy::Off;
+        else if (f.hudLockState == 0) why = PushEffectWhy::NeedsHudLock;
+        else if (!f.playing) why = PushEffectWhy::NotPlaying;
+        else if (f.hudLockState != 1 || f.hudGuardState == 2) why = PushEffectWhy::Unavailable;
+        else if (f.hudGuardState == 3) why = PushEffectWhy::RestoredBySwitch;
+        else if (f.hudGuardState == 4) why = PushEffectWhy::Off;
+        else if (f.hudGuardComposes == 0) why = PushEffectWhy::Unknown;
+        set(PushEffectSetting::HudGuard, f.hudGuardWanted, why, fg && f.playing && f.hudLockState == 1 && f.hudGuardState == 1 && f.hudGuardComposes > 0);
+    }
     return r;
 }
 
@@ -367,7 +416,9 @@ inline PushEffectFacts pushEffectForDisplay(const PushEffectFacts& current, cons
     f.expectedGenerated = completed.expectedGenerated;
     f.dedupObserved = completed.dedupObserved; f.dedupRepeats = completed.dedupRepeats;
     f.pacingFrames = completed.pacingFrames; f.pacingRepaired = completed.pacingRepaired;
-    f.hudLockComposes = completed.hudLockComposes; f.vfgFastPairs = completed.vfgFastPairs;
+    f.hudLockComposes = completed.hudLockComposes; f.hudGuardComposes = completed.hudGuardComposes; f.vfgFastPairs = completed.vfgFastPairs;
+    f.turnAssistPairs = completed.turnAssistPairs; f.turnAssistFrames = completed.turnAssistFrames; f.turnAssisted = completed.turnAssisted;
+    f.vfgGpuCuts = completed.vfgGpuCuts;
     f.vfgSubframeSamples = completed.vfgSubframeSamples; f.flowSamples = completed.flowSamples; f.enhanceSamples = completed.enhanceSamples;
     return f;
 }
@@ -436,11 +487,17 @@ inline std::string pushSettingsEffectLine(const PushEffectFacts& f, std::string_
     num("enhanceGpuP95Ms", f.enhanceGpuMs, 3);
     s += " flowSamples=" + std::to_string(f.flowSamples) + " enhanceSamples=" + std::to_string(f.enhanceSamples);
     s += " hudLockComposes=" + std::to_string(f.hudLockComposes) + " vfgFastPairs=" + std::to_string(f.vfgFastPairs);
+    s += " hudGuardState=" + std::to_string(f.hudGuardState) + " hudGuardComposes=" + std::to_string(f.hudGuardComposes) +
+         " hudPath=" + (f.hudLockState == 1 ? (f.hudFastPath ? "fast" : "package17") : "none") + " hudMark=" + (f.hudMark ? "1" : "0") +
+         " hudPreClean=" + (f.hudPreCleaned ? "1" : "0") + " hudCentreOnly=" + (f.hudCentreOnly ? "1" : "0");
+    s += " turnAssistState=" + std::to_string(f.turnAssistState) + " turnAssistPairs=" + std::to_string(f.turnAssistPairs) +
+         " turnAssistFrames=" + std::to_string(f.turnAssistFrames) + " turnAssisted=" + std::to_string(f.turnAssisted);
+    s += " vfgGpuCuts=" + std::to_string(f.vfgGpuCuts);
     s += " driverVrr=" + std::to_string(f.driverVrr) + " revision=" + std::to_string(f.revision);
     s += std::string(" lowDelayActive=") + (f.lowDelayActive ? "1" : "0");
     s += " enhanceSize=" + std::to_string(f.enhanceWidth) + "x" + std::to_string(f.enhanceHeight) +
          " outputSize=" + std::to_string(f.outputWidth) + "x" + std::to_string(f.outputHeight);
-    s += " (asked/measured per setting with the reason: run = measured in the window (frames presented, GPU time, dispatch counter or the driver's answer), unknown = asked, not measured; window about 10 s; vfgModelsAsSet from the quality level; evidence only)";
+    s += " (asked/measured per setting with the reason: run = measured in the window (frames presented, GPU time, dispatch counter or the driver's answer), unknown = asked, not measured; window about 10 s; vfgModelsAsSet from the quality level; turnAssist: state 1 = its passes exist, pairs = offered to the estimate, frames = put-back passes recorded (the GPU skips them for pairs that are not assisted), assisted = pairs whose common shift was taken out (read back a few frames late); vfgGpuCuts = pairs VFG's GPU shot-change test called a cut in the window: their generated frames are copies; evidence only)";
     return s;
 }
 

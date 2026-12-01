@@ -115,6 +115,7 @@ struct VfgBackend::Impl {
     };
     std::array<Buffer,2> inputs;
     std::array<Buffer,kOutputs> outputs;
+    Buffer alignedInput;   // stream "s13-turn": a pair's aligned second input (only when asked for)
     gfx::D3D12DeviceContext* context=nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> producer,completion;
     CUexternalSemaphore inputSemaphore=nullptr,outputSemaphore=nullptr;
@@ -142,15 +143,20 @@ struct VfgBackend::Impl {
     // AutomaticShotChangeDetection; VEYRA_TEST_VFG_AUTO_SHOT_CHANGE=1 restores
     // the SDK detection (and skips this test) for same-EXE A/B runs.
     bool gpuShotChange=false;
+    bool cutCountWanted=false;   // stream "s13-turn": the cut count is read back only with Turn assist on
     Microsoft::WRL::ComPtr<ID3D12RootSignature> cutRoot;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> cutPso;
     Microsoft::WRL::ComPtr<ID3D12Resource> cutResults;
     D3D12_RESOURCE_STATES cutState=D3D12_RESOURCE_STATE_COMMON;
+    // Evidence: the test's running cut count (results offset 48) copied after every test into one of four read-back
+    // slots; gpuShotChangeCuts() reads the largest without waiting.
+    Microsoft::WRL::ComPtr<ID3D12Resource> cutReadback;
+    const uint32_t* cutCounts=nullptr;unsigned cutSlot=0;
     // value: the completion value this job signals (and, unless chained, the producer value it waits for);
     // wait: the producer value its CUDA work waits for (PushGpuPath.h pushVfgChainedWait).
     // alone: Package 15's one-predicted pair asks for FrameIndex 2 without FrameIndex 1 (never run on a GPU before). Its
     // failure raises predictRefused, not failed: frame generation goes on; the graph stops asking for the session.
-    struct Job {unsigned parity,sub,multiplier;bool reset;uint64_t revision,value;bool fast;uint64_t wait;bool alone;};
+    struct Job {unsigned parity,sub,multiplier;bool reset;uint64_t revision,value;bool fast;uint64_t wait;bool alone;bool aligned;};
     std::array<std::atomic<SubmissionState>,kOutputs> states{};
     std::atomic<bool> failed=false;
     std::mutex jobsMutex,profileMutex;
@@ -255,10 +261,11 @@ struct VfgBackend::Impl {
         const auto code=cuImportExternalSemaphoreFn(&semaphore,&desc);CloseHandle(handle);
         return cu(code,"cuImportExternalSemaphore");
     }
-    bool makeBuffer(Buffer& buffer,int pixelFormat,int componentType,unsigned layout){
+    bool makeBuffer(Buffer& buffer,int pixelFormat,int componentType,unsigned layout,bool unorderedAccess=false){
         D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=bytes;desc.Height=1;
         desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if(unorderedAccess)desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;   // written by a compute pass (the aligned input)
         if(!hr(context->device()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_SHARED,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&buffer.resource)),"Create shared buffer"))return false;
         HANDLE handle=nullptr;
         if(!hr(context->device()->CreateSharedHandle(buffer.resource.Get(),nullptr,GENERIC_ALL,nullptr,&handle),"CreateSharedHandle buffer"))return false;
@@ -301,6 +308,16 @@ struct VfgBackend::Impl {
         buffer.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         if(!hr(context->device()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&cutResults)),
                "Create shot-change results"))return false;
+        // The read-back of the cut count is evidence only, made only with Turn assist on (review 1 S2: with the switch off
+        // the test runs exactly as in Package 17).
+        if(!cutCountWanted){cutState=D3D12_RESOURCE_STATE_COMMON;return true;}
+        D3D12_HEAP_PROPERTIES readHeap{};readHeap.Type=D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC readDesc=buffer;readDesc.Width=16;readDesc.Flags=D3D12_RESOURCE_FLAG_NONE;
+        if(SUCCEEDED(context->device()->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&readDesc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&cutReadback)))){
+            void* mapped=nullptr;
+            if(SUCCEEDED(cutReadback->Map(0,nullptr,&mapped))&&mapped)cutCounts=static_cast<const uint32_t*>(mapped);
+            else cutReadback.Reset();
+        }
         cutState=D3D12_RESOURCE_STATE_COMMON;return true;
     }
     // Runs after the pair's current input was copied (COPY_DEST); leaves both
@@ -326,8 +343,18 @@ struct VfgBackend::Impl {
         list->Dispatch(1,1,1);
         transition(barriers[0],current,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         transition(barriers[1],previous,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        transition(barriers[2],cutResults.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PREDICATION);
-        list->ResourceBarrier(UINT(barriers.size()),barriers.data());cutState=D3D12_RESOURCE_STATE_PREDICATION;
+        if(cutReadback){
+            // Evidence: the running cut count into the next read-back slot (4 bytes; never waited for).
+            transition(barriers[2],cutResults.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(UINT(barriers.size()),barriers.data());
+            list->CopyBufferRegion(cutReadback.Get(),UINT64(cutSlot)*4,cutResults.Get(),48,4);cutSlot=(cutSlot+1)%4;
+            transition(barriers[2],cutResults.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PREDICATION);
+            list->ResourceBarrier(1,&barriers[2]);
+        }else{
+            transition(barriers[2],cutResults.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PREDICATION);
+            list->ResourceBarrier(UINT(barriers.size()),barriers.data());
+        }
+        cutState=D3D12_RESOURCE_STATE_PREDICATION;
     }
     void releaseBuffer(Buffer& buffer){
         if(buffer.image){imageDestroy(buffer.image);buffer.image=nullptr;}
@@ -360,7 +387,7 @@ struct VfgBackend::Impl {
         return false;
     }
     bool cudaJob(const Job& job){
-        const auto [parity,sub,multiplier,reset,revision,value,fast,producerValue,alone]=job;
+        const auto [parity,sub,multiplier,reset,revision,value,fast,producerValue,alone,aligned]=job;
         Current current(*this);if(!current.active)return false;
         CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait{};wait.params.fence.value=producerValue;
         bool ok=cu(cpuCall(2,[&]{return cuWaitExternalSemaphoresAsyncFn(&inputSemaphore,&wait,1,stream);}),"cuWaitExternalSemaphoresAsync")&&!failed.load();
@@ -383,7 +410,8 @@ struct VfgBackend::Impl {
         auto& e=effects[second?1:0];
         if(ok&&e.boundPair!=pairSerial){
             ok=cv(cpuCall(3,[&]{return setImage(e.handle,"SrcImage0",inputs[reset?parity:1-parity].image);}),"SetImage previous")&&
-                cv(cpuCall(4,[&]{return setImage(e.handle,"SrcImage1",inputs[parity].image);}),"SetImage current")&&
+                // Stream "s13-turn": an assisted pair's second input is the aligned copy of B (never on a reset).
+                cv(cpuCall(4,[&]{return setImage(e.handle,"SrcImage1",aligned&&!reset&&alignedInput.image?alignedInput.image:inputs[parity].image);}),"SetImage current")&&
                 cv(cpuCall(6,[&]{return setU32(e.handle,"ShotChange",reset?1u:0u);}),"SetU32 ShotChange");
             if(ok)e.boundPair=pairSerial;
         }
@@ -476,13 +504,13 @@ struct VfgBackend::Impl {
         pairProducerValue=sub==1?value:0;pairProducerRevision=inputRevision;
         return value;
     }
-    bool handoff(unsigned parity,unsigned sub,unsigned multiplier,bool reset,bool fast,bool alone){
+    bool handoff(unsigned parity,unsigned sub,unsigned multiplier,bool reset,bool fast,bool alone,bool aligned){
         const unsigned slot=parity+2*(sub-1);
         if(!asynchronous){
             const uint64_t value=++signalValue;
             const uint64_t waitValue=producerFor(sub,reset,value);
             if(!waitValue)return false;
-            const bool ok=cudaJob({parity,sub,multiplier,reset,inputRevision,value,fast,waitValue,alone});
+            const bool ok=cudaJob({parity,sub,multiplier,reset,inputRevision,value,fast,waitValue,alone,aligned});
             if(!ok){
                 if(alone)predictRefused.store(true);else failed.store(true);
                 Current current(*this);
@@ -502,7 +530,7 @@ struct VfgBackend::Impl {
         if(!waitValue)return false;
         // Allocate the queue entry before adding a GPU dependency. Even a host
         // allocation exception cannot leave a wait with no job to signal it.
-        jobs.push_back({parity,sub,multiplier,reset,inputRevision,value,fast,waitValue,alone});
+        jobs.push_back({parity,sub,multiplier,reset,inputRevision,value,fast,waitValue,alone,aligned});
         if(!hr(cpuCall(11,[&]{return context->directQueue()->Wait(completion.Get(),value);}),"queue wait VFG completion")){
             jobs.pop_back();return false;
         }
@@ -517,11 +545,11 @@ struct VfgBackend::Impl {
 VfgBackend::VfgBackend():impl_(std::make_unique<Impl>()){}
 VfgBackend::~VfgBackend(){shutdown();}
 
-bool VfgBackend::initialize(gfx::D3D12DeviceContext& context,const std::wstring& root,unsigned width,unsigned height,DXGI_FORMAT format,unsigned multiplier,unsigned quality,bool asynchronousSubmission,bool fastFallback){
+bool VfgBackend::initialize(gfx::D3D12DeviceContext& context,const std::wstring& root,unsigned width,unsigned height,DXGI_FORMAT format,unsigned multiplier,unsigned quality,bool asynchronousSubmission,bool fastFallback,bool alignedInput){
     shutdown();
     // TEST ONLY (stream "e2e"): VEYRA_TEST_FAKE_VFG=1 puts TestVfgBackend behind this class (CI's software renderer has no
     // CUDA). Every public method below forwards to it first; without the switch nothing changes.
-    if(TestVfgBackend::requested()){test_=std::make_unique<TestVfgBackend>();return test_->initialize(context,width,height,format,multiplier,quality,asynchronousSubmission);}
+    if(TestVfgBackend::requested()){test_=std::make_unique<TestVfgBackend>();return test_->initialize(context,width,height,format,multiplier,quality,asynchronousSubmission,alignedInput);}
 #ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
     auto& p=*impl_;
     if(context.adapter().vendorId!=0x10DE||!runtimeAvailable(root)||!width||!height||multiplier<2||multiplier>FrameBatch::Capacity||quality>=engine::kVfgQualityCount||
@@ -621,6 +649,12 @@ bool VfgBackend::initialize(gfx::D3D12DeviceContext& context,const std::wstring&
     log::info("vfg",std::format("encoded format={} NvCV pixel={} component={} layout={} pitch={} sharedBytes={}",unsigned(format),pixelFormat,componentType,layout,p.footprint.Footprint.RowPitch,p.bytes*(2+2*(multiplier-1))));
     for(auto& buffer:p.inputs)if(!p.makeBuffer(buffer,pixelFormat,componentType,layout))return false;
     for(unsigned i=0;i<2*(multiplier-1);++i)if(!p.makeBuffer(p.outputs[i],pixelFormat,componentType,layout))return false;
+    // Stream "s13-turn": the aligned second input, only when asked for. Not having it costs nothing else: the graph
+    // then never asks for an aligned pair (alignedBuffer() is null).
+    if(alignedInput){
+        if(p.makeBuffer(p.alignedInput,pixelFormat,componentType,layout,true))log::info("vfg",std::format("aligned input buffer created (turn assist): {} bytes, shared with CUDA, UAV-capable",p.bytes));
+        else{p.releaseBuffer(p.alignedInput);log::warn("vfg","aligned input buffer could not be created or shared with CUDA: turn assist stays off for this run");}
+    }
     if(!hr(context.device()->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(&p.producer)),"CreateFence producer")||
        !hr(context.device()->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(&p.completion)),"CreateFence completion")||
        !p.importFence(p.producer.Get(),p.inputSemaphore)||!p.importFence(p.completion.Get(),p.outputSemaphore))return false;
@@ -655,6 +689,7 @@ bool VfgBackend::initialize(gfx::D3D12DeviceContext& context,const std::wstring&
             log::warn("vfg","fast model unavailable; the chosen model runs every pair");
         }
     }
+    p.cutCountWanted=alignedInput;
     if(p.gpuShotChange&&!p.createShotChangeTest())return false;
     p.asynchronous=asynchronousSubmission;
     if(p.asynchronous){
@@ -702,13 +737,13 @@ bool VfgBackend::fastReady()const{
     return false;
 #endif
 }
-bool VfgBackend::generate(unsigned parity,unsigned sub,unsigned multiplier,bool reset,bool fast,bool alone){
-    if(test_)return test_->generate(parity,sub,multiplier,reset,fast,alone);   // TEST ONLY
+bool VfgBackend::generate(unsigned parity,unsigned sub,unsigned multiplier,bool reset,bool fast,bool alone,bool aligned){
+    if(test_)return test_->generate(parity,sub,multiplier,reset,fast,alone,aligned);   // TEST ONLY
 #ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
     auto& p=*impl_;if(!p.ready||p.failed.load()||parity>1||multiplier<2||multiplier>p.maxMultiplier||sub<1||sub>=multiplier)return false;
-    return p.handoff(parity,sub,multiplier,reset,fast,alone);
+    return p.handoff(parity,sub,multiplier,reset,fast,alone,aligned);
 #else
-    (void)parity;(void)sub;(void)multiplier;(void)reset;(void)fast;(void)alone;return false;
+    (void)parity;(void)sub;(void)multiplier;(void)reset;(void)fast;(void)alone;(void)aligned;return false;
 #endif
 }
 void VfgBackend::resetAloneLadder(){
@@ -740,8 +775,8 @@ VfgBackend::SubmissionState VfgBackend::submissionState(unsigned slot)const{
     (void)slot;return SubmissionState::Failed;
 #endif
 }
-bool VfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned slot){
-    if(test_)return test_->copyOutput(list,texture,slot);   // TEST ONLY
+bool VfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned slot,VfgOutputWriter* writer){
+    if(test_)return test_->copyOutput(list,texture,slot,writer);   // TEST ONLY
 #ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
     auto& p=*impl_;if(!p.ready||!list||!texture||slot>=2*(p.maxMultiplier-1))return false;
     const auto desc=texture->GetDesc();if(desc.Width!=p.width||desc.Height!=p.height||desc.Format!=p.format)return false;
@@ -749,18 +784,21 @@ bool VfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* text
     D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=buffer;src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src.PlacedFootprint=p.footprint;
     D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=texture;dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     if(!p.gpuShotChange){
+        // The SDK's own detection (a test switch): a writer is never used with it (the graph does not offer one).
         D3D12_RESOURCE_BARRIER barrier{};transition(barrier,buffer,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->ResourceBarrier(1,&barrier);
         list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
-        std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(1,&barrier);return true;
+        std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(1,&barrier);return !writer;   // review 1 M1: never ignored
     }
     // On a cut every subframe of the pair shows the current input B, as the
     // SDK's own detection did. The GPU picks the copy source by predication on
     // the pair test result: no readback, no CPU wait, no extra pass.
     auto* current=p.inputs[slot%2].resource.Get();
+    // With a writer both buffers are also read by its compute pass (read states combine).
+    const D3D12_RESOURCE_STATES readState=writer?D3D12_RESOURCE_STATE_COPY_SOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:D3D12_RESOURCE_STATE_COPY_SOURCE;
     std::array<D3D12_RESOURCE_BARRIER,3> barriers{};UINT count=2;
-    transition(barriers[0],buffer,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transition(barriers[1],current,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition(barriers[0],buffer,D3D12_RESOURCE_STATE_COMMON,readState);
+    transition(barriers[1],current,D3D12_RESOURCE_STATE_COMMON,readState);
     if(p.cutState!=D3D12_RESOURCE_STATE_PREDICATION){
         transition(barriers[2],p.cutResults.Get(),p.cutState,D3D12_RESOURCE_STATE_PREDICATION);count=3;p.cutState=D3D12_RESOURCE_STATE_PREDICATION;
     }
@@ -768,15 +806,45 @@ bool VfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* text
     const UINT64 flag=(slot%2)*8;
     list->SetPredication(p.cutResults.Get(),flag,D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);   // skipped on a cut
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    // Stream "s13-turn": the writer's pass after the plain copy. It is predicated on its own flag (the pair is
+    // assisted), so an unassisted pair keeps the copy; on a cut the copy of B below overwrites whatever it wrote.
+    // Review 1 M1: a refused put-back would leave an aligned-space frame: fail frame generation loudly instead.
+    const bool written=!writer||writer->write(list,texture,slot,buffer,current);
     src.pResource=current;
     list->SetPredication(p.cutResults.Get(),flag,D3D12_PREDICATION_OP_EQUAL_ZERO);       // skipped unless a cut
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
     list->SetPredication(nullptr,0,D3D12_PREDICATION_OP_EQUAL_ZERO);
-    transition(barriers[0],buffer,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
-    transition(barriers[1],current,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
-    list->ResourceBarrier(2,barriers.data());return true;
+    transition(barriers[0],buffer,readState,D3D12_RESOURCE_STATE_COMMON);
+    transition(barriers[1],current,readState,D3D12_RESOURCE_STATE_COMMON);
+    list->ResourceBarrier(2,barriers.data());return written;
 #else
-    (void)list;(void)texture;(void)slot;return false;
+    (void)list;(void)texture;(void)slot;(void)writer;return false;
+#endif
+}
+ID3D12Resource* VfgBackend::alignedBuffer()const{
+    if(test_)return test_->alignedBuffer();   // TEST ONLY
+#ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
+    return impl_->ready?impl_->alignedInput.resource.Get():nullptr;
+#else
+    return nullptr;
+#endif
+}
+bool VfgBackend::gpuShotChange()const{
+    if(test_)return test_->shotChangeResults()!=nullptr;   // TEST ONLY
+#ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
+    return impl_->ready&&impl_->gpuShotChange;
+#else
+    return false;
+#endif
+}
+uint64_t VfgBackend::gpuShotChangeCuts()const{
+    if(test_)return test_->gpuShotChangeCuts();   // TEST ONLY
+#ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
+    const auto* counts=impl_->cutCounts;if(!counts)return 0;
+    // Four slots written in turn by the GPU; the count only grows, so the largest is the newest finished copy.
+    return std::max(std::max(counts[0],counts[1]),std::max(counts[2],counts[3]));
+#else
+    return 0;
 #endif
 }
 bool VfgBackend::copyInput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned parity,bool onlyOnCut){
@@ -838,7 +906,7 @@ void VfgBackend::shutdown(){
             // drains its direct queue before destroying shared staging buffers.
             if(p.stream)p.cu(p.cuStreamSynchronizeFn(p.stream),"teardown cuStreamSynchronize");
             for(auto& e:p.effects)if(e.handle){p.destroy(e.handle);e.handle=nullptr;log::info("vfg","NvVFX_DestroyEffect completed (void API)");}
-            for(auto& b:p.outputs)p.releaseBuffer(b);for(auto& b:p.inputs)p.releaseBuffer(b);
+            for(auto& b:p.outputs)p.releaseBuffer(b);for(auto& b:p.inputs)p.releaseBuffer(b);p.releaseBuffer(p.alignedInput);
             for(auto event:p.events)if(event)p.cu(p.cuEventDestroyFn(event),"cuEventDestroy profile");
             if(p.outputSemaphore)p.cu(p.cuDestroyExternalSemaphoreFn(p.outputSemaphore),"destroy output semaphore");
             if(p.inputSemaphore)p.cu(p.cuDestroyExternalSemaphoreFn(p.inputSemaphore),"destroy input semaphore");

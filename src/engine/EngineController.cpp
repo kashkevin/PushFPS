@@ -42,6 +42,7 @@
 #include "veyra/engine/PushStallClock.h"
 #include "veyra/engine/PushBenchmarkProbe.h"
 #include "veyra/engine/PushLegacyEnv.h"
+#include "veyra/engine/PushStageCost.h"
 #include "veyra/engine/PushNrAdapt.h"
 #include "veyra/engine/PushSizesHook.h"
 #include "veyra/source/MediaFileSource.h"
@@ -96,6 +97,7 @@ static std::string pushSettingsChanges(const EnhancementSettings& now,const Enha
     add(now.vfgQuality!=before.vfgQuality,"vfgQuality",std::to_string(now.vfgQuality));
     add(now.content!=before.content,"content",std::to_string(int(now.content)));
     add(now.hudLock!=before.hudLock,"hudLock",now.hudLock?"1":"0");
+    add(now.turnAssist!=before.turnAssist,"turnAssist",now.turnAssist?"1":"0");
     add(now.fgAdaptive!=before.fgAdaptive,"fgAdaptive",now.fgAdaptive?"1":"0");
     add(now.pacingRepair!=before.pacingRepair,"pacingRepair",now.pacingRepair?"1":"0");
     add(now.flow!=before.flow,"flowQuality",std::to_string(int(now.flow)));
@@ -643,6 +645,9 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
     // VEYRA_TEST_REPLAY_AS_CARD=1 delivers it like a capture card instead (see below).
     const bool testReplayAsCard=options.captureReplayForTest&&GetEnvironmentVariableW(L"VEYRA_TEST_REPLAY_AS_CARD",nullptr,0)>0;
     const bool cardTiming=physicalCapture||testReplayAsCard;
+    // Stream "s13-hud" review 1 SHOULD 3 (c): evidence crops (pipeline/PushEvidence.h) only from a capture card or a
+    // console stream; never from a screen or window capture, a PC stream (Moonlight), a file or the frame input API.
+    pipeline::pushHudSwitches().evidenceSource.store(physicalCapture||isRemote||isXbox||testReplayAsCard,std::memory_order_relaxed);
     const bool pairAnchoredLive=physicalCapture||isStream||isScreen||isFrameInput||testReplayAsCard;
     source::IFrameSource* activeSource=physicalCapture?static_cast<source::IFrameSource*>(&captureSource):&source;
     if(isScreen)activeSource=&screenSource;
@@ -1338,7 +1343,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
             int64_t nextVfgOverloadLog=0;
             unsigned previewFgMultiplier=options.fgMultiplier;
             // Stream "s12-settings" (PushSettingsEffect.h): the per-pair multiplier after each rule, for [settings-effect].
-            unsigned effectAfterAdaptive=options.fgMultiplier,effectAfterCap=options.fgMultiplier;PushSettingsEffectGate effectGate;PushEffectFacts effectLogged;std::optional<EnhancementSettings> effectLastApplied;PushEffectFacts effectCompleted;uint64_t effectExpectedGenerated=0,effectExpectedBase=0;std::array<uint64_t,size_t(diagnostics::GpuStage::Count)> gpuStageSamples{},effectSampleBase{};
+            unsigned effectAfterAdaptive=options.fgMultiplier,effectAfterCap=options.fgMultiplier;PushSettingsEffectGate effectGate;PushEffectFacts effectLogged;std::optional<EnhancementSettings> effectLastApplied;PushEffectFacts effectCompleted;uint64_t effectExpectedGenerated=0,effectExpectedBase=0;std::array<uint64_t,4> effectTurnBase{};std::array<uint64_t,size_t(diagnostics::GpuStage::Count)> gpuStageSamples{},effectSampleBase{};
             // Live output hint (DisplayFgBudget.h): a status-line suggestion only.
             // VEYRA_TEST_DISPLAY_HZ=<hz> replaces the measured refresh for it.
             DisplayFgBudgetGate displayFgGate;
@@ -1508,9 +1513,27 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 recorder_->sessionEnded(stop_?L"播放已停止，录制已保存":L"播放已结束，录制已保存");
                 replay_->sessionEnded({});stream_->sessionEnded({});}};
             PushNrStatsHook nrStats; // PushFPS: [slipstream-nr], only with VEYRA_EXP_RP_STATS=1 (engine/PushNrStatsHook.h)
+            // Stream "s13-lat": [base-cost] / [enhance-cost] (engine/PushStageCost.h), one frame's stage timestamps at a time.
+            static const bool stageCostOn=!pushLegacyRestored(PushLegacyPart::StageCost18,pushEnvironment());
+            pushStageCost().clear();uint64_t stageCostRevision=0;   // review 1 S8: a new session's lines hold only its own frames, and only one settings revision's
+            const auto stageCostFrame=[](const diagnostics::GpuFrameTiming& costSample){
+                using diagnostics::GpuStage;
+                const auto stageTick=[&](GpuStage costStage){const auto& costGpu=costSample.gpu[size_t(costStage)];PushStageTick costTick;costTick.measured=costGpu.state==diagnostics::SampleState::Measured;costTick.begin=costGpu.begin;costTick.end=costGpu.end;return costTick;};
+                PushStageFrame costFrame;costFrame.frequency=costSample.gpu[size_t(GpuStage::BaseTail)].frequency;
+                costFrame.baseTail=stageTick(GpuStage::BaseTail);costFrame.clean=stageTick(GpuStage::Clean);costFrame.motion=stageTick(GpuStage::EnhMotion);costFrame.sr=stageTick(GpuStage::Sr);costFrame.copy=stageTick(GpuStage::BaseCopy);
+                costFrame.apply=stageTick(GpuStage::Residual);costFrame.trueHdr=stageTick(GpuStage::VideoHdr);costFrame.finalWrite=stageTick(GpuStage::FinalWrite);
+                costFrame.fg1=stageTick(GpuStage::Fg1);costFrame.fg2=stageTick(GpuStage::Fg2);costFrame.fgRun1=stageTick(GpuStage::FgRun1);costFrame.fgRun2=stageTick(GpuStage::FgRun2);
+                for(unsigned costIndex=0;costIndex<unsigned(costFrame.aa.size());++costIndex)costFrame.aa[costIndex]=stageTick(diagnostics::aaNodeStage(costIndex));
+                for(unsigned costIndex=0;costIndex<kPushStageLayers;++costIndex){costFrame.reduce[costIndex]=stageTick(diagnostics::nrReduceStage(costIndex));costFrame.layer[costIndex]=stageTick(diagnostics::nrLayerStage(costIndex));}
+                return costFrame;
+            };
             auto collectTimings=[&]{
                 auto record=[&](const diagnostics::GpuFrameTiming& sample){
                     nrStats.sample(sample);smoothHook.sample(sample);
+                    if(stageCostOn&&isCapture&&sample.gpu[size_t(diagnostics::GpuStage::BaseTail)].state==diagnostics::SampleState::Measured){   // the graph's records only (not the presenter's blit records)
+                        if(sample.identity.settingsRevision!=stageCostRevision){stageCostRevision=sample.identity.settingsRevision;pushStageCost().clear();}
+                        pushStageCost().add(stageCostFrame(sample));
+                    }
                     const auto& fgCost=sample.gpu[size_t(diagnostics::GpuStage::FgBatch)];
                     for(auto& watch:pendingCompletions){
                         const auto& id=watch->output.batch.identity;
@@ -2833,6 +2856,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     sp.resets=historyResets.load();sp.received=dedupActive?contentDedup.stats().observed:0;
                     sp.holdUntil=vfgCostSettling.holdUntil();sp.vrr=presenter.cadenceVrr();sp.sr=options.sr;sp.revision=options.settings.revision;
                     sp.graph=graph.get();sp.settings=&options.settings;sp.phaseLearned=adaptiveCapturePhase;
+                    // Stream "s13-lat": capture-card stalls are not GPU trouble (PushSmoothStall.h); a re-read picture has no callback of its own.
+                    sp.cardArrival100ns=physicalCapture&&!rereadCached?captureArrival:0;sp.cardFrameNumber=pkt.sequence;
                     smoothHook.preferPredictedCosts(lowDelay.active());   // Package 16: 3X's load is what runs at 3X (PushSmoothCostModel)
                     previewFgMultiplier=smoothHook.choose(previewFgMultiplier,sp);
                 }
@@ -3833,6 +3858,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     effectFacts.contentFps=effectFacts.dedupOn?contentDedup.contentFps():activeSource->info().averageFps;
                     effectFacts.pacingRepairOn=options.settings.pacingRepair;
                     effectFacts.hudLockState=graph->hudLockState();
+                    effectFacts.hudGuardState=graph->hudGuardState();effectFacts.hudGuardWanted=pipeline::pushHudSwitches().guard.load(std::memory_order_relaxed);   // stream "s13-hud"
+                    effectFacts.hudFastPath=graph->hudFastPath();effectFacts.hudMark=graph->hudMarkApplied();
+                    effectFacts.hudPreCleaned=graph->hudPreCleaned();effectFacts.hudCentreOnly=graph->hudCentreOnly();   // review 1 SHOULD 5
+                    effectFacts.turnAssistState=graph->turnAssistState();   // stream "s13-turn"
                     effectFacts.vfgQuality=options.settings.vfgQuality;effectFacts.vfgAutoRegulateOn=options.settings.vfgAutoRegulate;effectFacts.vfgFastLoaded=effectFacts.vfg&&graph->vfgFastReady();
                     effectFacts.strictOn=options.settings.fgStrictAdmission;effectFacts.edgeAegisOn=options.settings.fgMotionRefine;
                     effectFacts.nvidiaLowLatencyOn=presentationEffective.nvidiaLowLatency!=NvidiaLowLatency::Off;effectFacts.driverLowLatency=presenter.driverLowLatencyState();
@@ -3854,7 +3883,11 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     for(unsigned i=0;i<effectFacts.vfgSubframeSamples.size();++i)effectFacts.vfgSubframeSamples[i]=stageSamples(diagnostics::GpuStage(unsigned(diagnostics::GpuStage::Fg1)+i));
                     effectFacts.flowSamples=stageSamples(diagnostics::GpuStage::Flow);effectFacts.enhanceSamples=stageSamples(diagnostics::GpuStage::Nr);
                     effectFacts.expectedGenerated=effectSince(effectExpectedGenerated,effectExpectedBase);
-                    effectFacts.hudLockComposes=effectSince(graph->hudLockComposes(),effectLogged.hudLockComposes);effectFacts.vfgFastPairs=effectSince(vfgFastPairs+vfgFastBudgetPairs,effectLogged.vfgFastPairs);
+                    effectFacts.hudLockComposes=effectSince(graph->hudLockComposes(),effectLogged.hudLockComposes);effectFacts.hudGuardComposes=effectSince(graph->hudGuardComposes(),effectLogged.hudGuardComposes);effectFacts.vfgFastPairs=effectSince(vfgFastPairs+vfgFastBudgetPairs,effectLogged.vfgFastPairs);
+                    // Stream "s13-turn": pairs offered to the estimate, frames its pass wrote, pairs it assisted (read back), and
+                    // the evidence counter of VFG's GPU shot-change test (cuts: generated frames that are copies of B).
+                    effectFacts.turnAssistPairs=effectSince(graph->turnAssistPrepared(),effectTurnBase[0]);effectFacts.turnAssistFrames=effectSince(graph->turnAssistWritten(),effectTurnBase[1]);
+                    effectFacts.turnAssisted=effectSince(graph->turnAssistAssisted(),effectTurnBase[2]);effectFacts.vfgGpuCuts=effectSince(graph->vfgGpuShotChangeCuts(),effectTurnBase[3]);
                     const auto effectTrigger=effectGate.due(int64_t(host100ns()/10000),options.settings.revision,pacingRevision);
                     if(!effectTrigger.empty()){
                         veyra::log::info("settings-effect",pushSettingsEffectLine(effectFacts,effectTrigger));
@@ -3863,7 +3896,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         effectLogged.realPresented=effectFlow.realPresented;effectLogged.generatedPresented=effectFlow.generatedPresented;
                         effectLogged.dedupObserved=effectDedup.observed;effectLogged.dedupRepeats=effectDedup.repeats;
                         effectLogged.pacingFrames=effectPacing.frames;effectLogged.pacingRepaired=effectPacing.repaired;
-                        effectLogged.hudLockComposes=graph->hudLockComposes();effectLogged.vfgFastPairs=vfgFastPairs+vfgFastBudgetPairs;
+                        effectLogged.hudLockComposes=graph->hudLockComposes();effectLogged.hudGuardComposes=graph->hudGuardComposes();effectLogged.vfgFastPairs=vfgFastPairs+vfgFastBudgetPairs;
+                        effectTurnBase={graph->turnAssistPrepared(),graph->turnAssistWritten(),graph->turnAssistAssisted(),graph->vfgGpuShotChangeCuts()};
                         effectSampleBase=gpuStageSamples;effectExpectedBase=effectExpectedGenerated;
                     }
                     const auto effectShown=pushEffectForDisplay(effectFacts,effectCompleted);   // review 3 SHOULD 5: a young window shows the last completed one
@@ -3873,7 +3907,12 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // Refresh and VRR state (DisplayStateService, queried on events
                 // only) are polled outside the snapshot lock; this never waits.
                 presenter.displayRefreshHz();
-                ++frames;{std::lock_guard lock(mutex_);snapshot_.metrics=measured;if((frames&31)==0){const auto pf=graph->pushFlowSummary();snapshot_.pushFlowPrecision=pf.precision;snapshot_.pushFlowRebuild=pf.rebuild;snapshot_.pushFlowP50Ms=pf.p50Ms;snapshot_.pushFlowP95Ms=pf.p95Ms;}snapshot_.colorStatus=graph->videoHdrActive()?L"SDR → RTX Video HDR":options.settings.videoHdr.enabled&&!gd.hdrInput?L"SDR → SDR（HDR显示未启用）":gd.hdrOutput?(graph->hdr10Output()?L"HDR → HDR10 / PQ":L"HDR → scRGB / 浮点"):gd.hdrInput?L"HDR → SDR色调映射":L"SDR → SDR";snapshot_.position=(isCapture||isImage?pts:lastFilePresentedMs)/1000;snapshot_.frames=sourceFrames;snapshot_.generated=graphStats.fgGeneratedFrames;snapshot_.lateMs=lateness;snapshot_.lateP95Ms=presentReturnDeviation.p95();
+                ++frames;{std::lock_guard lock(mutex_);snapshot_.metrics=measured;
+                    // Stream "s13-hud" review 1 MUST 4 / SHOULD 4 (c): what the interface's hints follow, live (the guard's switch,
+                    // the order in force, the soft-edge rule as applied, whether the generator's input was pre-cleaned).
+                    snapshot_.hudGuardState=graph->hudGuardState();snapshot_.hudFastPath=graph->hudFastPath();snapshot_.hudMark=graph->hudMarkApplied();
+                    snapshot_.hudPreCleaned=graph->hudPreCleaned();snapshot_.hudCentreOnly=graph->hudCentreOnly();
+                    if((frames&31)==0){const auto pf=graph->pushFlowSummary();snapshot_.pushFlowPrecision=pf.precision;snapshot_.pushFlowRebuild=pf.rebuild;snapshot_.pushFlowP50Ms=pf.p50Ms;snapshot_.pushFlowP95Ms=pf.p95Ms;}snapshot_.colorStatus=graph->videoHdrActive()?L"SDR → RTX Video HDR":options.settings.videoHdr.enabled&&!gd.hdrInput?L"SDR → SDR（HDR显示未启用）":gd.hdrOutput?(graph->hdr10Output()?L"HDR → HDR10 / PQ":L"HDR → scRGB / 浮点"):gd.hdrInput?L"HDR → SDR色调映射":L"SDR → SDR";snapshot_.position=(isCapture||isImage?pts:lastFilePresentedMs)/1000;snapshot_.frames=sourceFrames;snapshot_.generated=graphStats.fgGeneratedFrames;snapshot_.lateMs=lateness;snapshot_.lateP95Ms=presentReturnDeviation.p95();
                     snapshot_.videoHdrActive=graph->videoHdrActive();
                     snapshot_.beautyActive=graph->beautyNodesActive();snapshot_.beautyFaces=graph->beautyFaceCount();
                     snapshot_.beautyNotice=graph->beautyNotice();
@@ -3989,6 +4028,11 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         const auto health=pushFgHealth().second(host100ns(),{gridStats.intervals,gridStats.within1ms,gridStats.presents,gridStats.expected,gridStats.longestMs,gridStats.offRunMax},
                             {generatedDropDeadline,generatedDropCapacity,generatedDropCap,presentationSkippedGenerated.load(),captureStats.dropped,contentDedup.stats().repeats});
                         if(!health.empty())veyra::log::info("fg-health",health);
+                    }
+                    if(stageCostOn){   // stream "s13-lat": the named parts of baseTail, the enhancement and a generated frame, once per 10 s
+                        const auto stageCostLines=pushStageCost().second(host100ns());
+                        if(!stageCostLines.base.empty())veyra::log::info("base-cost",stageCostLines.base);
+                        if(!stageCostLines.enhance.empty())veyra::log::info("enhance-cost",stageCostLines.enhance);
                     }
                     if(captureWindow.enabled()){
                         // [slipstream-capture] (engine/PushCaptureStats.h): one line per 5 s window, VEYRA_EXP_RP_STATS=1 only.

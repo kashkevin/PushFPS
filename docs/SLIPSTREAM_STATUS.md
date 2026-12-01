@@ -12,6 +12,29 @@ has no graphics card (software renderer), no PS5 and no screen to measure (see "
 in the other documents that come from Linux models and simulators are models. Software timestamps are
 not proof of input-to-photon latency: only a camera or a light sensor on the screen is.
 
+## Package 18 (1 December 2026): Live HUD Lock off the critical path, HUD Guard's own switch, Turn assist (opt-in), delay accounting
+
+From the owner's Package 17 session (30 November, MEASURED by software timers): Live HUD Lock added about 3.4 ms of delay
+(the crosshair protection about 1.2 ms of it; up to about 8 ms with about 500k protected pixels), all of it serial before
+NVIDIA VFG starts; five crosshair copies stayed; frame generation looked less effective in turns although thumbnails showed
+no copies, skipped pairs or uneven steps; the capture is 8-bit NV12 SDR and RTX Video HDR makes the HDR10 output; one AI
+picture enhancement layer added about 6.8 ms with PushFPS in front (two layers do not fit 3X at Medium). **Nothing new in
+Package 18 has run on a gaming PC or a real graphics card.** TESTED = unit tests, the build machine's software renderer
+(WARP) and engine runs with a stand-in generator: logic and safety, never timing, cost or looks.
+
+| Part | Default | Evidence | Undo | Hardware-verified |
+|---|---|---|---|---|
+| Live HUD Lock / HUD Guard "fast path": learning after the pair's generated frames from a plan one real frame old, checked per pixel against the pair; sparse pre-clean and composes in front; per-pass GPU timestamps (`[hud-guard] criticalPathMs`) | on with the row | unit (CPU reference), WARP (SDR / HDR10, budget crossing), end-to-end HUD step 188 / 0; two independent reviews | `VEYRA_TEST_RP_LEGACY_HUD_FAST` | no |
+| HUD Guard's own switch (`pushHudGuard`, on) and "Soft-edged crosshair" (`pushHudGuardMark`, off); pre-clean ceiling 600 000 rebuilt pixels, centre only above it | guard on, rule off | unit, WARP (switch-off pair against the reference), QML row tests | the rows | no |
+| Evidence crops (`pushEvidence`): full-resolution crops of one frame pair at most every 20 s while the picture moves, capture card / console sources only, `logs\evidence\`, at most 24 files (about 120 MB) | on | WARP, end to end | its row | no |
+| Turn assist: dominant-motion pre-compensation around NVIDIA VFG, per-pair fall-back, entering strip from real pixels; screen-fixed content NOT excluded | off | unit (five named cases), WARP incl. 3840x2160 10-bit at his geometry, end to end; two independent reviews (accept) | its row | no |
+| The 1:1 4K work copy removed; the unread 4K motion adaptation skipped (enhancement on) | on | WARP byte-equal both ways (work-alias, 42 / 0), engine run with SMAA both ways | `VEYRA_TEST_RP_LEGACY_BASE_COPY`, `_WORK_FLOW` | no |
+| Smoothness Mode: capture stalls bounded out of the overload rule (step-down within 132 pairs), stale-level prediction, one retry | on | unit (his 19:30 gaps, gap-pattern search) ; two independent reviews (accept) | `VEYRA_TEST_RP_LEGACY_SMOOTH_MODEL` | no |
+| `[base-cost]`, `[enhance-cost]`, `[base-path]`: per-stage GPU timestamps of the base processing and the enhancement | on (evidence) | unit | `VEYRA_TEST_RP_LEGACY_STAGE_COST` | no |
+
+All parts above, at once: `VEYRA_TEST_RP_LEGACY_PACKAGE17 = 1` (implied by the earlier masters). Analysis and hand-backs:
+streams "hud", "turn", "lat" (private notes); research on the 22.2 ms wait: fundamental to even interpolation.
+
 ## Package 17 (30 November 2026): picture quality first; settings that say what runs; evidence for 60 against 90
 
 The owner changed the priorities on 25 November after Package 16: generated-frame quality, 90 FPS that really looks

@@ -3,6 +3,7 @@
 // include/veyra/engine/PushSmoothness.h (stream "smooth") and the VEYRA_EXP_RP_SMOOTH_STEADY option of
 // FgCostSettling (FgRecoveryBudget.h). Rates, GPU times and sizes are made up; nothing here is a measurement.
 #include "veyra/engine/PushSmoothness.h"
+#include "veyra/engine/PushSmoothStall.h"
 #include "veyra/engine/FgRecoveryBudget.h"
 #include "veyra/engine/PushPipelineHook.h"
 #include <algorithm>
@@ -473,4 +474,372 @@ TEST(smooth_cost_model_keeps_predicted_pairs_apart) {
     CHECK(n.predict(2) == 5.0);            // nothing predicted measured yet: the interpolated time
     m.reset();
     CHECK(m.measuredPredicted(2) < 0 && m.measured(2) < 0);
+}
+
+// ---- Package 18, stream "s13-lat": the owner's log of 30 Nov 2026 (AI picture enhancement on, one layer at 1920x1080,
+// NVIDIA VFG Medium 3X at 3840x2160, 30 FPS content, target 90). MEASURED model inputs from his [fg-health] /
+// [slipstream-smooth] lines: base cost P95 11.7 ms (19.3 in the stall of 19:30:38-39, 20.9 with two layers), 3X group
+// 10.1-10.9 ms, 2X group 4.35 ms, blit 1.05 ms. ASSUMED (review 1 S3): the SHAPE of the stall. His log shows about 19
+// pairs in those 1.5 s and ONE rejected pair, and never prints 3X's group time in a stall; the cases below use 45
+// pairs, a third of them rejected and a 21 ms group, which is harsher than what he had. That Package 17's model kept
+// 2X for 23 s BECAUSE of a stale 3X cost is an inference (it never logged that cost while at 2X), consistent with his
+// log. A MODEL's outputs, nothing measured.
+namespace smooth_tests {
+struct OwnerEnhance {
+    PushSmoothnessMode mode;
+    PushSmoothCostModel costs;
+    PushSmoothInput in;
+    bool clock = true;   // false = Package 17 (the model never ages a level)
+    explicit OwnerEnhance(PushSmoothConfig c = {}, bool withClock = true) : mode(c), clock(withClock) {
+        in.targetFps = 90; in.contentFps = 30.0; in.capFps = 120; in.refreshHz = 179.952; in.ceiling = 3; in.offered = vfgMask();
+        in.baseMs = 11.7; in.blitMs = 1.05; in.costs = &costs; in.now100ns = 1000000000;
+    }
+    // One pair (33.3 ms): the running level's group is measured, the mode decides.
+    unsigned pair(double groupMs, bool rejected = false, bool stall = false, std::int64_t step100ns = 333333) {
+        in.now100ns += step100ns;
+        if (clock) costs.setClock(in.now100ns);
+        const unsigned m = mode.applied() ? mode.applied() : 3u;
+        if (!rejected) costs.record(m - 1, groupMs);
+        if (rejected) ++in.rejected; else ++in.admitted;
+        in.captureStall = stall;
+        const unsigned before = mode.applied();
+        const auto d = mode.update(in);
+        if (clock && d.changed && d.lowered && before >= 2 && (d.reason == PushSmoothReason::GpuHeadroom || d.reason == PushSmoothReason::RejectedPairs))
+            costs.noteStepDown(before - 1);
+        return d.multiplier;
+    }
+    unsigned run(double seconds, double group3, double group2) {
+        unsigned m = mode.applied();
+        for (int i = 0; i < int(seconds * 30); ++i) m = pair(mode.applied() == 2 ? group2 : group3);
+        return m;
+    }
+};
+}
+
+TEST(smooth_cost_model_refreshes_a_stale_level_from_the_running_one) {
+    using namespace veyra::engine;
+    PushSmoothCostModel m;
+    std::int64_t now = 1000000000;
+    m.setClock(now);
+    for (int i = 0; i < 40; ++i) m.record(2, 10.5);      // 3X steady
+    for (int i = 0; i < 12; ++i) m.record(2, 21.0);      // the stall: GPU spans doubled
+    const double inflated = m.measured(2);
+    CHECK(inflated > 16.0);
+    CHECK(m.predict(2) == inflated);                     // still fresh: its own value
+    // 2X runs for 4 s: its group is measured, 3X's is not.
+    for (int i = 0; i < 120; ++i) { now += 333333; m.setClock(now); m.record(1, 4.35); }
+    CHECK(m.fresh(1) && !m.fresh(2) && m.refreshable(2));
+    CHECK(std::abs(m.predict(2) - 8.7) < 1e-6);          // min(inflated, 2 x 4.35)
+    CHECK(m.measured(2) == inflated);                    // the measurement itself is kept
+    // His step-up gate: (11.7 + group + 1.05) / 33.33 must be under 0.75.
+    CHECK(pushSmoothLoad(3, 30.0, 11.7, &m, 1.05) < 0.75);
+    // Never raised: a stale level cheaper than the estimate keeps its value.
+    PushSmoothCostModel low;
+    low.setClock(now);
+    low.record(2, 6.0);
+    for (int i = 0; i < 120; ++i) { now += 333333; low.setClock(now); low.record(1, 4.35); }
+    CHECK(low.predict(2) == 6.0);
+    // One retry only: lowered twice by trouble, the level keeps what was measured.
+    m.noteStepDown(2);
+    CHECK(m.refreshable(2) && std::abs(m.predict(2) - 8.7) < 1e-6);
+    m.noteStepDown(2);
+    CHECK(!m.refreshable(2) && m.predict(2) == inflated);
+    m.reset();
+    CHECK(m.predict(2) < 0);
+    // Without a clock (Package 17, and every caller that never sets one) nothing ages.
+    PushSmoothCostModel old;
+    for (int i = 0; i < 12; ++i) old.record(2, 21.0);
+    for (int i = 0; i < 120; ++i) old.record(1, 4.35);
+    CHECK(old.fresh(2) && old.predict(2) == old.measured(2) && old.predict(2) > 16.0);
+    // A stale level with no fresh level beside it keeps its value too.
+    PushSmoothCostModel alone;
+    alone.setClock(now);
+    alone.record(2, 12.0);
+    alone.setClock(now + 100000000);
+    CHECK(alone.predict(2) == 12.0);
+}
+
+TEST(smooth_mode_capture_stall_is_not_gpu_trouble_owner_log) {
+    using namespace smooth_tests;
+    // Package 18: the stall of 19:30:38-39 (1.5 s of late callbacks: pairs rejected, base P95 19.3 ms) decides nothing.
+    OwnerEnhance now18;
+    CHECK(now18.run(10.0, 10.5, 4.35) == 3u);
+    now18.in.baseMs = 19.3;
+    for (int i = 0; i < 45; ++i) now18.pair(21.0, i % 3 == 0, true);   // the stall: a third of the pairs rejected
+    CHECK(now18.mode.applied() == 3u && now18.mode.stepDowns() == 0u && now18.mode.quietTicks() >= 4u);
+    // The inflated base P95 lingers for its 1 s window after the stall (FgRecoveryBudget): still nothing.
+    for (int i = 0; i < 30; ++i) now18.pair(10.5);
+    CHECK(now18.mode.applied() == 3u && now18.mode.stepDowns() == 0u);
+    now18.in.baseMs = 11.7;
+    CHECK(now18.run(20.0, 10.5, 4.35) == 3u && now18.mode.stepDowns() == 0u);
+
+    // Package 17 (no quiet ticks, no clock): the same seconds step down, and 3X's inflated cost keeps the mode at 2X.
+    PushSmoothConfig c17; c17.stallQuiet100ns = 0;
+    OwnerEnhance was17(c17, false);
+    CHECK(was17.run(10.0, 10.5, 4.35) == 3u);
+    was17.in.baseMs = 19.3;
+    for (int i = 0; i < 45; ++i) was17.pair(21.0, i % 3 == 0, true);
+    CHECK(was17.mode.applied() == 2u && was17.mode.stepDowns() == 1u);
+    was17.in.baseMs = 11.7;
+    CHECK(was17.run(23.0, 10.5, 4.35) == 2u);   // his log: 2X from 19:30:39 until the rebuild of 19:31:02
+    CHECK(pushSmoothLoad(3, 30.0, 11.7, &was17.costs, 1.05) > 0.75);
+
+    // Package 18 with the quiet ticks alone switched off: it steps down in the stall, and comes back (10 s lock-out,
+    // then 5 s of room at 3X), because 3X's stale cost follows what 2X measures.
+    OwnerEnhance refresh(c17, true);
+    refresh.run(10.0, 10.5, 4.35);
+    refresh.in.baseMs = 19.3;
+    for (int i = 0; i < 45; ++i) refresh.pair(21.0, i % 3 == 0, true);
+    CHECK(refresh.mode.applied() == 2u);
+    refresh.in.baseMs = 11.7;
+    CHECK(refresh.run(9.0, 10.5, 4.35) == 2u);    // inside the lock-out
+    CHECK(refresh.run(9.0, 10.5, 4.35) == 3u && refresh.mode.stepUps() == 1u);
+}
+
+// Review 2 SHOULD 1: his eight card gaps of 19:30:38-39 (152, 201, 176, 190, 139, 177, 134, 264 ms; log 33793-33843),
+// each followed by one pair on time, one pair rejected, base P95 19.3 ms, through PushSmoothCardStall (not stall = true).
+// lagMs: how long after its callback the engine decided each pair of the burst. Returns the step-downs in the 21 s from
+// the burst on (the group cost of the burst is not known from his log: 3X's steady 10.5 ms is used, so this case says
+// nothing about how long Package 17 then stayed at 2X).
+namespace smooth_tests {
+inline std::uint64_t ownerBurst(PushSmoothConfig c, bool package18, double lagMs, std::uint64_t* cardStalls = nullptr) {
+    OwnerEnhance e(c, package18);
+    PushSmoothCardStall card;
+    std::uint64_t number = 1000;
+    const auto onePair = [&](std::int64_t step, double group, bool rejected, double lag) {
+        const std::int64_t arrival = e.in.now100ns + step;   // pair() moves the clock by step: decisions at the callback
+        ++number;
+        const bool stall = package18 && card.pair(arrival, number, arrival + std::int64_t(lag * 10000.0), 333333);
+        e.pair(group, rejected, stall, step);
+    };
+    for (int i = 0; i < 300; ++i) onePair(333333, 10.5, false, 1.2);   // 10 s at 3X, his steady values
+    if (e.mode.applied() != 3u || e.mode.stepDowns() != 0u) return 99;
+    e.in.baseMs = 19.3;
+    const int gapsMs[] = {152, 201, 176, 190, 139, 177, 134, 264};
+    int n = 0;
+    for (int g : gapsMs) {
+        onePair(std::int64_t(g) * 10000, 10.5, false, lagMs);
+        onePair(333333, 10.5, ++n == 4, lagMs);
+    }
+    for (int i = 0; i < 3; ++i) onePair(333333, 10.5, false, lagMs);
+    for (int i = 0; i < 30; ++i) onePair(333333, e.mode.applied() == 2u ? 4.35 : 10.5, false, 1.2);   // the inflated base P95 lingers 1 s
+    e.in.baseMs = 11.7;
+    for (int i = 0; i < 600; ++i) onePair(333333, e.mode.applied() == 2u ? 4.35 : 10.5, false, 1.2);
+    if (cardStalls) *cardStalls = card.stalls();
+    return e.mode.stepDowns();
+}
+}
+
+TEST(smooth_mode_owner_card_gaps_through_the_classifier) {
+    using namespace smooth_tests;
+    PushSmoothConfig c17; c17.stallQuiet100ns = 0;
+    CHECK(ownerBurst(c17, false, 1.2) == 1u);                 // Package 17: steps down in the burst (his log, 19:30:39)
+    std::uint64_t stalls = 0;
+    // The engine on time (decided 1.2 ms after the callback, his steady readAgeMs) or slow but within one interval
+    // (25 ms: copyMs up to 6.9 in that burst): all eight are the card's gaps; Package 18 does not step down.
+    CHECK(ownerBurst({}, true, 1.2, &stalls) == 0u && stalls == 8u);
+    CHECK(ownerBurst({}, true, 25.0, &stalls) == 0u && stalls == 8u);
+    // The engine more than one content interval late on every pair of the burst: the engine's own stall, never the
+    // card's, so the burst counts as trouble and Package 18 steps down as Package 17 did. Which of the two his burst was
+    // is unknown until a Package 18 log ([slipstream-smooth] cardStalls, stallQuietTicks).
+    CHECK(ownerBurst({}, true, 40.0, &stalls) == 1u && stalls == 0u);
+}
+
+TEST(smooth_mode_real_overload_still_steps_down_and_is_retried_once) {
+    using namespace smooth_tests;
+    // Two layers (his 19:27:56 second): base 20.9 ms, 3X group 11.8 ms: load (20.9 + 11.8 + 1.07) / 33.3 = 1.01.
+    OwnerEnhance heavy;
+    heavy.in.baseMs = 20.889; heavy.in.blitMs = 1.07;
+    heavy.run(1.5, 11.8, 5.9);
+    CHECK(heavy.mode.applied() == 2u && heavy.mode.reason() == PushSmoothReason::GpuHeadroom);
+    // The base alone keeps 3X out: (20.9 + 2 x 5.9 + 1.07) / 33.3 = 1.01 with the refreshed cost as well.
+    CHECK(heavy.run(40.0, 11.8, 5.9) == 2u && heavy.mode.stepUps() == 0u);
+
+    // A capture stall inside a real overload only postpones the step down: 1 s of stall + 1 s of quiet + 4 ticks.
+    OwnerEnhance both;
+    both.in.baseMs = 20.889;
+    for (int i = 0; i < 30; ++i) both.pair(11.8, false, true);
+    CHECK(both.mode.applied() == 3u);
+    int after = 0;
+    while (both.mode.applied() == 3u && after < 400) { both.pair(11.8); ++after; }
+    CHECK(both.mode.applied() == 2u && after <= 70);   // 1 s quiet + 4 ticks (30 + 30 pairs) and a tick's rounding
+
+    // A level whose own group is too dear (the second generated frame much dearer than the first) is tried once more,
+    // fails, and is then left alone: no step up every 15 s.
+    OwnerEnhance dear;
+    dear.in.baseMs = 6.0;
+    dear.run(2.0, 26.0, 8.5);                     // (6 + 26 + 1.05) / 33.3 = 0.99
+    CHECK(dear.mode.applied() == 2u && dear.mode.stepDowns() == 1u);
+    // Refreshed estimate 2 x 8.5 = 17: (6 + 17 + 1.05) / 33.3 = 0.72, under the gate: one retry, which fails ...
+    dear.run(30.0, 26.0, 8.5);
+    CHECK(dear.mode.stepUps() == 1u && dear.mode.stepDowns() == 2u && dear.mode.applied() == 2u);
+    // ... and then never again (Package 17's behaviour from here on).
+    for (int i = 0; i < 4; ++i) dear.run(30.0, 26.0, 8.5);
+    CHECK(dear.mode.stepUps() == 1u && dear.mode.stepDowns() == 2u && dear.mode.applied() == 2u);
+}
+
+// ---- review 1 MUST 2: the stall rule is bounded, and only the CARD's own gaps are stalls ---------------------------------
+namespace smooth_tests {
+// A 30 FPS card with the engine's model at a true overload (his two-layer second: base 20.9 + group 11.8 = load 1.01),
+// one pair in five rejected. everyGap: one callback 140 ms late every that many pairs from pair 5 (0: none). Returns the number of
+// pairs until Smoothness Mode left 3X (limit: not within `limit` pairs).
+// A 140 ms gap of the card at the given offsets of every period pairs (the first period starts at pair 5).
+inline int pairsToStepDownPattern(PushSmoothConfig c, bool package18, int period, std::initializer_list<int> offsets, int limit = 1800) {
+    OwnerEnhance e(c, package18);
+    e.in.baseMs = 20.889; e.in.blitMs = 1.07;
+    PushSmoothCardStall card;
+    std::int64_t arrival = 5000000000;
+    std::uint64_t number = 100;
+    for (int i = 1; i <= limit; ++i) {
+        bool gap = false;
+        if (period > 0 && i >= 5) for (int o : offsets) gap = gap || (i - 5) % period == o;
+        const std::int64_t step = gap ? 1400000 : 333333;
+        arrival += step; ++number;
+        e.in.now100ns = arrival + 12000 - step;   // pair() adds the step: the decision comes 1.2 ms after the callback
+        const bool stall = package18 && card.pair(arrival, number, arrival + 12000, 333333);
+        e.pair(11.8, i % 5 == 0, stall, step);
+        if (e.mode.applied() == 2u) return i;
+    }
+    return limit + 1;
+}
+inline int pairsToStepDown(PushSmoothConfig c, bool package18, int everyGap, int limit = 1800) {
+    return pairsToStepDownPattern(c, package18, everyGap, {0}, limit);
+}
+}
+
+TEST(smooth_card_stall_is_the_cards_gap_never_the_engines) {
+    using namespace veyra::engine;
+    const std::int64_t T = 333333;
+    PushSmoothCardStall card;
+    std::int64_t arrival = 1000000000; std::uint64_t number = 10;
+    const auto next = [&](std::int64_t delta, std::uint64_t callbacks, std::int64_t lag = 12000) {
+        arrival += delta; number += callbacks;
+        return card.pair(arrival, number, arrival + lag, T);
+    };
+    CHECK(!next(T, 1) && !next(T, 1));
+    // The card's own callback 140 ms late: a stall, and one grace pair after it.
+    CHECK(next(1400000, 1) && card.stalls() == 1u);
+    CHECK(next(T, 1));
+    CHECK(!next(T, 1));
+    // The engine read every fourth frame (133 ms between processed pairs, the callbacks on time): not a stall.
+    for (int i = 0; i < 50; ++i) CHECK(!next(4 * T, 4));
+    // A rebuild: 0.9 s and 27 callbacks without a processed pair: not a stall.
+    CHECK(!next(27 * T, 27) && card.stalls() == 1u);
+    // A pair the engine itself read 60 ms late is the engine's, not the card's.
+    CHECK(!next(T, 1, 600000) && card.stalls() == 1u);
+    // A re-read picture (no callback time) changes nothing: the next real gap is still measured from the last callback.
+    CHECK(!card.pair(0, 0, arrival + 5 * T, T));
+    CHECK(!next(T, 1));
+    CHECK(next(1500000, 1) && card.stalls() == 2u);
+    // A new revision: no gap for the first pair, whatever the time and the frame number.
+    card.reset();
+    CHECK(!card.pair(arrival + 9000000, number, arrival + 9012000, T));
+    // Without frame numbers (0) a gap counts as one callback (the old behaviour of the ride).
+    PushSmoothCardStall plain;
+    CHECK(!plain.pair(1000000000, 0, 1000012000, T) && plain.pair(1001400000, 0, 1001412000, T));
+}
+
+TEST(smooth_mode_stall_rule_is_bounded_under_a_true_overload) {
+    using namespace smooth_tests;
+    PushSmoothConfig c17; c17.stallQuiet100ns = 0;
+    const int was = pairsToStepDown(c17, false, 0);
+    CHECK(was >= 28 && was <= 36);                       // Package 17: four 250 ms ticks of trouble
+    CHECK(pairsToStepDown({}, true, 0) == was);          // no stall: the same pair
+    // One 140 ms gap of the card every 30 / 60 / 63 / 70 pairs, for ever (review 1's simulation: Package 18 as first
+    // built never stepped down). Bound: 12 undecided ticks + 4 deciding ticks = 4 s = 120 pairs, plus a tick's rounding:
+    // at most 4 x Package 17.
+    for (int every : {30, 60, 63, 70}) {
+        const int now = pairsToStepDown({}, true, every);
+        CHECK(now > was && now <= 4 * was);                      // later than Package 17, never more than 4 x (132 pairs)
+        CHECK(pairsToStepDown(c17, false, every) <= was + 12);   // Package 17 with the same gaps, for reference
+    }
+    // Review 2 NEW-M1: a decided tick between two quiet runs no longer starts the undecided count again. The reviewer's
+    // patterns (2 gaps every 46 pairs at 0 and 5: 367 pairs with the first bounded version; 3 gaps every 96 pairs at 0, 8
+    // and 48: 376) and a scan of every period and second gap step down within the same bound.
+    CHECK(pairsToStepDownPattern({}, true, 46, {0, 5}) <= 4 * was);
+    CHECK(pairsToStepDownPattern({}, true, 96, {0, 8, 48}) <= 4 * was);
+    int worst = 0;
+    for (int period = 8; period <= 120; ++period)
+        for (int second = -1; second < period; second += period > 40 ? 3 : 1)
+            worst = std::max(worst, second <= 0 ? pairsToStepDownPattern({}, true, period, {0}) : pairsToStepDownPattern({}, true, period, {0, second}));
+    std::printf("    stall-rule bound: Package 17 %d pairs, worst card-gap pattern %d pairs (bound 4 x = %d)\n", was, worst, 4 * was);
+    CHECK(worst <= 4 * was);
+    // The owner-log case is unchanged by the bound: one burst of 1.5 s decides nothing (see the case above).
+    // The bound itself: a stall on EVERY pair still steps down, after 12 + 4 ticks.
+    OwnerEnhance always;
+    always.in.baseMs = 20.889;
+    int n = 0;
+    while (always.mode.applied() != 2u && n < 400) { always.pair(11.8, n % 5 == 0, true); ++n; }
+    CHECK(n >= 100 && n <= 4 * was && always.mode.quietTicks() == 12u);
+    // ... and after the step down the next run of stall ticks is bounded again (no state left over).
+    always.mode.reset();
+}
+
+TEST(smooth_mode_engine_lag_and_rebuild_gaps_are_not_card_stalls) {
+    using namespace smooth_tests;
+    // The engine at 133 ms per processed pair (frames replaced in the mailbox), base 90 ms, half the pairs rejected:
+    // the card is on time, so Package 18 decides exactly as Package 17.
+    const auto slowEngine = [](bool package18) {
+        PushSmoothConfig c; if (!package18) c.stallQuiet100ns = 0;
+        OwnerEnhance e(c, package18);
+        e.in.baseMs = 90.0;
+        PushSmoothCardStall card;
+        std::int64_t arrival = 5000000000; std::uint64_t number = 100;
+        for (int i = 1; i <= 450; ++i) {
+            arrival += 4 * 333333; number += 4;
+            e.in.now100ns = arrival + 12000 - 4 * 333333;
+            const bool stall = package18 && card.pair(arrival, number, arrival + 12000, 333333);
+            CHECK(!stall);
+            e.pair(40.0, i % 2 == 0, stall, 4 * 333333);
+            if (e.mode.applied() == 2u) return i;
+        }
+        return 451;
+    };
+    const int was = slowEngine(false), now = slowEngine(true);
+    CHECK(was <= 12 && now == was);
+    // A 0.9 s rebuild gap, then a true overload: with the new revision's reset, and also without it (the frame number
+    // says 27 callbacks came meanwhile), the first pair is no stall and the step down comes as in Package 17.
+    PushSmoothConfig c17; c17.stallQuiet100ns = 0;
+    const int reference = pairsToStepDown(c17, false, 0);
+    for (bool reset : {true, false}) {
+        OwnerEnhance e;
+        e.in.baseMs = 20.889; e.in.blitMs = 1.07;
+        PushSmoothCardStall card;
+        std::int64_t arrival = 5000000000; std::uint64_t number = 100;
+        CHECK(!card.pair(arrival, number, arrival + 12000, 333333));
+        if (reset) card.reset();
+        arrival += 27 * 333333; number += 27;
+        int n = 0;
+        while (e.mode.applied() != 2u && n < 400) {
+            ++n;
+            arrival += 333333; ++number;
+            e.in.now100ns = arrival + 12000 - 333333;
+            const bool stall = card.pair(arrival, number, arrival + 12000, 333333);
+            CHECK(!stall);
+            e.pair(11.8, n % 5 == 0, stall);
+        }
+        CHECK(n <= reference + 2);
+    }
+}
+
+TEST(smooth_mode_quiet_ticks_restart_the_calm_run_for_a_step_up) {
+    using namespace smooth_tests;
+    // Review 1 S5: undecided seconds must not count as "room at the level above". After a real step down, a capture
+    // stall every 3 s keeps restarting the 5 s calm run: no step up while that lasts; without stalls it comes.
+    PushSmoothConfig c17q; c17q.stallQuiet100ns = 0;
+    OwnerEnhance e(c17q, true);                    // quiet off for the step down itself
+    e.run(10.0, 10.5, 4.35);
+    e.in.baseMs = 19.3;
+    for (int i = 0; i < 45; ++i) e.pair(21.0, i % 3 == 0, false);
+    CHECK(e.mode.applied() == 2u);
+    OwnerEnhance q;                                // the same with the quiet rule on, stepped down by a long overload
+    q.in.baseMs = 30.0;
+    q.run(3.0, 10.5, 4.35);
+    CHECK(q.mode.applied() == 2u);
+    q.in.baseMs = 11.7;
+    for (int second = 0; second < 30; ++second)
+        for (int i = 0; i < 30; ++i) q.pair(4.35, false, second % 3 == 0 && i == 0);
+    CHECK(q.mode.applied() == 2u && q.mode.stepUps() == 0u);
+    q.run(8.0, 10.5, 4.35);
+    CHECK(q.mode.applied() == 3u && q.mode.stepUps() == 1u);
 }

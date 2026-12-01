@@ -717,4 +717,18 @@ constexpr PipelineRequest pipelineArmRequest(char arm, const PipelineRequest& ba
 constexpr bool pipeIdleNrFlowSkippable(bool switchOn, std::size_t neuralLayers, bool reusePass) {
     return switchOn && neuralLayers == 0 && !reusePass;
 }
+// Stream "s13-lat" (Package 18; review 1 S1): who reads the WORK-size motion field (pipeline::EnhanceGraph::baseFlow_,
+// the optical flow adapted to the full picture size). Its adaptation is a full-size pass per real frame and is skipped
+// when this is false, so THE LIST MUST STAY COMPLETE: a new reader of that texture that is not named here reads a
+// texture that is never written. Readers in src/pipeline/EnhanceGraph.cpp (read 30 Nov 2026):
+//   upscaler     DLSS SR and the second pass of a double SR take it as motion (runSr)          -> srDescribed / srRuns
+//   generator    a frame generator that takes OUR motion: DLSS / FSR / ANR in the graph, and
+//                the present-sink generator's per-frame motion copy                           -> generatorTakesOurMotion
+//   dlaa         DLAA at the work size shares it (dispatchDlaa)                               -> dlaa
+// NOT readers: an enhancement layer (its own field or the layer-size one), FSR SR (the flow-size field), NVIDIA VFG,
+// PushFlow, AMF FRC and the predicted frame (their own motion), HUD Lock / HUD Guard (no motion).
+// `restored`: VEYRA_TEST_RP_LEGACY_WORK_FLOW = 1 (always adapted, as Package 17).
+constexpr bool pipeWorkFlowRead(bool srDescribed, bool srRuns, bool generatorTakesOurMotion, bool dlaa, bool restored) {
+    return srDescribed || srRuns || generatorTakesOurMotion || dlaa || restored;
+}
 }  // namespace veyra::engine

@@ -189,6 +189,12 @@ QVariantMap QmlPlayerBridge::pushLiveStats() const {
     m["pacingFrames"] = QVariant::fromValue(qulonglong(s.pacingFrames));
     m["hudLockState"] = s.hudLockState;
     m["hudGuardState"] = s.hudGuardState;
+    // Stream "s13-hud" review 1: what the hints under Live HUD Lock follow (the order in force, the soft-edge rule as
+    // applied, whether the generator's input was pre-cleaned in the newest pair, the pre-clean restricted to the centre).
+    m["hudFastPath"] = s.hudFastPath;
+    m["hudMark"] = s.hudMark;
+    m["hudPreCleaned"] = s.hudPreCleaned;
+    m["hudCentreOnly"] = s.hudCentreOnly;
     m["pushFlowPrecision"] = QString::fromStdString(s.pushFlowPrecision);
     m["pushFlowRebuild"] = s.pushFlowRebuild;
     m["pushFlowP50Ms"] = s.pushFlowP50Ms;

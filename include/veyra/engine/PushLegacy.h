@@ -54,6 +54,26 @@
 //                                               Package 16; [cadence]'s even-share range is then wide). The reading is on by
 //                                               default; VEYRA_EXP_RP_STATS_READINGS = 0 also turns it off
 //
+// Since Package 18 (stream "s13-lat", 30 Nov 2026; stream "s13-hud" adds its parts under the SAME master), restored together
+// by ONE line (every earlier master restores these too):
+//
+//   VEYRA_TEST_RP_LEGACY_PACKAGE17 = 1          every part below as Package 17
+//   VEYRA_TEST_RP_LEGACY_BASE_COPY = 1          with a source-size pass (anti-aliasing) and no upscaler, its result is copied
+//                                               1:1 into a separate work texture again (one 3840x2160 pass per real frame)
+//                                               instead of being read where it is
+//   VEYRA_TEST_RP_LEGACY_WORK_FLOW = 1          the enhancement's motion is adapted to the full picture size on every real
+//                                               frame even when nothing reads that field (Package 17)
+//   VEYRA_TEST_RP_LEGACY_SMOOTH_MODEL = 1       Smoothness Mode's model as Package 17: a level's generation cost is kept for ever
+//                                               while another level runs, and a capture stall's rejected pairs and slow GPU
+//                                               spans count as trouble for the multiplier
+//   VEYRA_TEST_RP_LEGACY_STAGE_COST = 1         no [base-cost] / [enhance-cost] lines and none of their extra GPU timestamps
+// Not restored by any of these, and harmless (review 1 S9): the one [base-path] line per graph build, the extra fields of
+// the [slipstream-smooth] change line, and the longer list of GPU timestamp stages (unused ones cost nothing).
+//
+//   VEYRA_TEST_RP_LEGACY_HUD_FAST = 1           Live HUD Lock and HUD Guard in Package 17's order: learning and the whole-picture
+//                                               pre-clean in front of the generated frames, three whole-picture passes per
+//                                               generated frame (pipeline/PushHudFastPass.h says what the fast path does instead)
+//
 // Each value is exactly "1" (anything else, "0" included, restores nothing). The earlier names keep working from the
 // environment as aliases: VEYRA_TEST_RP_FG_SCHED_LEGACY=<parts> (robustAdmit, gridEarly), VEYRA_TEST_RP_DEDUP_LEGACY_CADENCE,
 // VEYRA_TEST_GPU_REAL_WAITS_GROUP, VEYRA_TEST_UPLOAD_LATE_RELEASE, VEYRA_TEST_NR_KEEP_SAVED_ON (each "1"; the
@@ -76,6 +96,9 @@ enum class PushLegacyPart : unsigned {
     // Package 17 (after Package 16): restored by PACKAGE16 = 1 and by the earlier masters.
     HudGuard17, HudGuardClean17, HudPrivateCopies17,   // stream "s12-hud" (D3D12_1047.md: the lock's private copies)
     FrameProbe17, PresentDownscale17, DedupAdmission17, StatsReadings17,   // stream "s12-pace"
+    // Package 18 (after Package 17): restored by PACKAGE17 = 1 and by the earlier masters.
+    HudFast18,   // stream "s13-hud": Live HUD Lock / HUD Guard learn after the generated frames, sparse passes (PushHudFastPass.h)
+    BaseCopy18, WorkFlow18, SmoothModel18, StageCost18,   // stream "s13-lat"
     Count
 };
 // The first part that Package 14 did not have: PACKAGE14 = 1 restores this one and every later one.
@@ -84,6 +107,8 @@ inline constexpr PushLegacyPart kPushLegacyFirstAfter14 = PushLegacyPart::VideoO
 inline constexpr PushLegacyPart kPushLegacyFirstAfter15 = PushLegacyPart::DisplayUi;
 // The first part that Package 16 did not have: PACKAGE16 = 1 restores this one and every later one.
 inline constexpr PushLegacyPart kPushLegacyFirstAfter16 = PushLegacyPart::HudGuard17;
+// The first part that Package 17 did not have: PACKAGE17 = 1 restores this one and every later one.
+inline constexpr PushLegacyPart kPushLegacyFirstAfter17 = PushLegacyPart::HudFast18;
 struct PushLegacyName {
     std::string_view part, name, alias;
 };
@@ -91,6 +116,7 @@ inline constexpr std::string_view kPushLegacyMaster = "VEYRA_TEST_RP_LEGACY_PACK
 inline constexpr std::string_view kPushLegacyMaster14 = "VEYRA_TEST_RP_LEGACY_PACKAGE14";
 inline constexpr std::string_view kPushLegacyMaster15 = "VEYRA_TEST_RP_LEGACY_PACKAGE15";
 inline constexpr std::string_view kPushLegacyMaster16 = "VEYRA_TEST_RP_LEGACY_PACKAGE16";
+inline constexpr std::string_view kPushLegacyMaster17 = "VEYRA_TEST_RP_LEGACY_PACKAGE17";
 inline constexpr std::array<PushLegacyName, static_cast<std::size_t>(PushLegacyPart::Count)> kPushLegacyNames{{
     {"robustAdmit", "VEYRA_TEST_RP_LEGACY_ROBUST_ADMIT", ""},
     {"gridEarly", "VEYRA_TEST_RP_LEGACY_GRID_EARLY", ""},
@@ -112,6 +138,11 @@ inline constexpr std::array<PushLegacyName, static_cast<std::size_t>(PushLegacyP
     {"presentDownscale", "VEYRA_TEST_RP_LEGACY_PRESENT_DOWNSCALE", ""},
     {"dedupAdmission", "VEYRA_TEST_RP_LEGACY_DEDUP_ADMISSION", ""},
     {"statsReadings", "VEYRA_TEST_RP_LEGACY_STATS_READINGS", ""},
+    {"hudFast", "VEYRA_TEST_RP_LEGACY_HUD_FAST", ""},
+    {"baseCopy", "VEYRA_TEST_RP_LEGACY_BASE_COPY", ""},
+    {"workFlow", "VEYRA_TEST_RP_LEGACY_WORK_FLOW", ""},
+    {"smoothModel", "VEYRA_TEST_RP_LEGACY_SMOOTH_MODEL", ""},
+    {"stageCost", "VEYRA_TEST_RP_LEGACY_STAGE_COST", ""},
 }};
 // Reads one variable: its value, or nothing when it is not set.
 using PushEnvLookup = std::function<std::optional<std::string>(std::string_view)>;
@@ -143,6 +174,7 @@ inline bool pushLegacyMaster(const PushEnvLookup& env) { return push_legacy_deta
 inline bool pushLegacyMaster14(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster14); }
 inline bool pushLegacyMaster15(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster15); }
 inline bool pushLegacyMaster16(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster16); }
+inline bool pushLegacyMaster17(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster17); }
 // True when this part runs as before its change (Package 13 for the first six, Package 14 for the later ones).
 inline bool pushLegacyRestored(PushLegacyPart part, const PushEnvLookup& env) {
     const auto& n = kPushLegacyNames[static_cast<std::size_t>(part)];
@@ -150,14 +182,16 @@ inline bool pushLegacyRestored(PushLegacyPart part, const PushEnvLookup& env) {
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter14) && pushLegacyMaster14(env)) return true;
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter15) && pushLegacyMaster15(env)) return true;
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter16) && pushLegacyMaster16(env)) return true;
+    if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter17) && pushLegacyMaster17(env)) return true;
     return (part == PushLegacyPart::RobustAdmit || part == PushLegacyPart::GridEarly) && push_legacy_detail::listed(env, n.part);
 }
-// For the start-up lines: "package13=0 package14=0 package15=0 package16=0 restored=[robustAdmit gridEarly]" ("restored=[]" without any).
+// For the start-up lines: "package13=0 package14=0 package15=0 package16=0 package17=0 restored=[robustAdmit gridEarly]" ("restored=[]" without any).
 inline std::string pushLegacyDescribe(const PushEnvLookup& env) {
     std::string t = pushLegacyMaster(env) ? "package13=1" : "package13=0";
     t += pushLegacyMaster14(env) ? " package14=1" : " package14=0";
     t += pushLegacyMaster15(env) ? " package15=1" : " package15=0";
-    t += pushLegacyMaster16(env) ? " package16=1 restored=[" : " package16=0 restored=[";
+    t += pushLegacyMaster16(env) ? " package16=1" : " package16=0";
+    t += pushLegacyMaster17(env) ? " package17=1 restored=[" : " package17=0 restored=[";
     bool first = true;
     for (unsigned i = 0; i < static_cast<unsigned>(PushLegacyPart::Count); ++i)
         if (pushLegacyRestored(static_cast<PushLegacyPart>(i), env)) {

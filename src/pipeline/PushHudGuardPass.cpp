@@ -14,7 +14,7 @@ constexpr DXGI_FORMAT kChangeFormat = DXGI_FORMAT_R8G8_UNORM, kTileFormat = DXGI
                       kMaskFormat = DXGI_FORMAT_R8_UINT;
 // Descriptor layouts (SRVs first, then UAVs, per set):
 //   change  per parity { t0 B, t1 A, u0 change, u1 tiles, u2 counters }
-//   update  { t0 change, t1 tiles, t2 mask, u0 state }
+//   update  { t0 change, t1 tiles, t2 mask, u0 state, u1 the mark rule's running means }
 //   mask    { t0 state, u0 mask, u1 counters }
 //   clean   per parity { t0 B, t1 mask, u0 cleaned }
 //   compose per (slot, source) { t0 A, t1 B, t2 mask, t3 change, t4 cleaned copy (B again without pre-clean, never read),
@@ -62,7 +62,14 @@ bool PushHudGuardPass::initialize(ID3D12Device* device, uint32_t width, uint32_t
     mask_ = makeTexture(device, width_, height_, kMaskFormat, true);
     counters_ = makeBuffer(device, kCounterBytes, D3D12_HEAP_TYPE_DEFAULT, true, D3D12_RESOURCE_STATE_COMMON);
     readback_ = makeBuffer(device, kCounterBytes * kReadbackSlots, D3D12_HEAP_TYPE_READBACK, false, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!change_ || !tiles_ || !state_ || !mask_ || !counters_ || !readback_) return false;
+    {   // Stream "s13-hud": the mark window (pushHudGuardMarkWindow) clipped to the picture, and its running means.
+        const uint32_t half = params_.markWindow / 2, cx = width_ / 2, cy = height_ / 2;
+        winX_ = cx > half ? cx - half : 0; winY_ = cy > half ? cy - half : 0;
+        winW_ = std::max<uint32_t>(1, std::min(width_, cx + half) - winX_); winH_ = std::max<uint32_t>(1, std::min(height_, cy + half) - winY_);
+        acc_ = makeTexture(device, winW_, winH_, kStateFormat, true);
+    }
+    if (!change_ || !tiles_ || !state_ || !mask_ || !counters_ || !readback_ || !acc_) return false;
+    acc_->SetName(L"PushFPS HUD Guard mark means");
     change_->SetName(L"PushFPS HUD Guard change"); tiles_->SetName(L"PushFPS HUD Guard tiles"); state_->SetName(L"PushFPS HUD Guard state");
     mask_->SetName(L"PushFPS HUD Guard mask"); counters_->SetName(L"PushFPS HUD Guard counters"); readback_->SetName(L"PushFPS HUD Guard readback");
     if (preCleanOn) {
@@ -72,7 +79,7 @@ bool PushHudGuardPass::initialize(ID3D12Device* device, uint32_t width, uint32_t
     }
     std::vector<uint8_t> cs;
     if (!change_pass_.loadShader("PushHudGuardChange.dxil", cs) || !change_pass_.create(device, cs, 2 * kChangeStride, 2, 3, kConstants)) return false;
-    if (!update_pass_.loadShader("PushHudGuardUpdate.dxil", cs) || !update_pass_.create(device, cs, 4, 3, 1, kConstants)) return false;
+    if (!update_pass_.loadShader("PushHudGuardUpdate.dxil", cs) || !update_pass_.create(device, cs, 5, 3, 2, kUpdateConstants)) return false;
     if (!mask_pass_.loadShader("PushHudGuardMask.dxil", cs) || !mask_pass_.create(device, cs, 3, 1, 2, kConstants)) return false;
     if (cleaned_ && (!clean_pass_.loadShader("PushHudGuardClean.dxil", cs) || !clean_pass_.create(device, cs, 2 * kCleanStride, 2, 1, kConstants))) return false;
     if (!compose_pass_.loadShader("PushHudGuardCompose.dxil", cs) || !compose_pass_.create(device, cs, kMaxGenerated * kSources * kComposeStride, 5, 1, kConstants))
@@ -104,6 +111,7 @@ void PushHudGuardPass::createViews(ID3D12Device* device, DescriptorStager& stage
     stager.stageSrv(tiles_.Get(), nullptr, update_pass_.heap.Get(), 1);
     stager.stageSrv(mask_.Get(), nullptr, update_pass_.heap.Get(), 2);
     makeUav(device, state_.Get(), kStateFormat, cpuHandleOf(update_pass_, 3));
+    makeUav(device, acc_.Get(), kStateFormat, cpuHandleOf(update_pass_, 4));
     stager.stageSrv(state_.Get(), nullptr, mask_pass_.heap.Get(), 0);
     makeUav(device, mask_.Get(), kMaskFormat, cpuHandleOf(mask_pass_, 1));
     makeRawUav(device, counters_.Get(), kCounterBytes / 4, cpuHandleOf(mask_pass_, 2));
@@ -144,17 +152,26 @@ bool PushHudGuardPass::update(ID3D12GraphicsCommandList* list, StateTracker& tra
     tracker.transition(list, tiles_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     tracker.transition(list, mask_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     tracker.transition(list, state_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    {   // 2: the state, from the previous frame's mask.
-        float c[kConstants]{};
+    tracker.transition(list, acc_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    {   // 2: the state, from the previous frame's mask (and, with the mark rule, the centre window's running means).
+        float c[kUpdateConstants]{};
         c[0] = bitsOf(width_); c[1] = bitsOf(height_); c[2] = bitsOf(reset ? 1u : 0u); c[3] = bitsOf(tilesX_);
         c[4] = bitsOf(tilesY_); c[5] = bitsOf(params_.reach);
         c[6] = bitsOf(uint32_t(std::floor(double(params_.surroundShare) * 1000.0 + 0.5))); c[7] = bitsOf(params_.holdFrames);
         c[8] = params_.still; c[9] = params_.hold; c[10] = params_.move; c[11] = params_.edge;
         c[12] = bitsOf(params_.recentFrames);
+        c[13] = bitsOf(params_.mark ? 1u : 0u); c[14] = bitsOf(winX_); c[15] = bitsOf(winY_);
+        c[16] = bitsOf(winW_); c[17] = bitsOf(winH_); c[18] = bitsOf(params_.markRing);
+        c[19] = bitsOf(uint32_t(std::floor(double(params_.markStrong) * 1000.0 + 0.5)));
+        c[20] = bitsOf(pushHudGuardCode8(params_.markCap)); c[21] = bitsOf(8u * pushHudGuardCode8(params_.move)); c[22] = bitsOf(4u * pushHudGuardCode8(params_.move));
+        c[23] = bitsOf(clearMeans_ ? 1u : 0u);
+        clearMeans_ = false;
         update_pass_.bind(list, c, gpuHandleOf(update_pass_, 0).ptr, gpuHandleOf(update_pass_, 3).ptr);
         list->Dispatch(tilesX_, tilesY_, 1);   // group = tile: the early-out reads the group's own tile and its neighbours
     }
     tracker.uavBarrier(list, state_.Get());
+    tracker.uavBarrier(list, acc_.Get());
+    tracker.transition(list, acc_.Get(), D3D12_RESOURCE_STATE_COMMON);
     tracker.transition(list, state_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     tracker.transition(list, mask_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {   // 3: the mask and the evidence counters.
@@ -181,6 +198,7 @@ bool PushHudGuardPass::update(ID3D12GraphicsCommandList* list, StateTracker& tra
     tracker.transition(list, real_[parity], D3D12_RESOURCE_STATE_COMMON);
     tracker.transition(list, real_[1 - parity], D3D12_RESOURCE_STATE_COMMON);
     ++updates_;
+    ++updatesTotal_;
     return true;
 }
 
@@ -239,7 +257,9 @@ void PushHudGuardPass::submitted(uint64_t fence) {
     pendingSlot_ = kReadbackSlots;
 }
 
-void PushHudGuardPass::report(uint64_t completedFence, double gpuMs, const char* preCleanState) {
+bool PushHudGuardPass::reportDue() const { return !lastReportMs_ || steadyMsNow() - lastReportMs_ >= 1000; }
+
+void PushHudGuardPass::report(uint64_t completedFence, double gpuMs, const char* preCleanState, const std::string& extra) {
     // The newest completed slot not read yet.
     unsigned best = kReadbackSlots;
     for (unsigned i = 0; i < kReadbackSlots; ++i)
@@ -265,13 +285,16 @@ void PushHudGuardPass::report(uint64_t completedFence, double gpuMs, const char*
     const double pixels = double(width_) * double(height_);
     veyra::log::info("hud-guard", std::format(
         "state={} updates={} cleans={} composes={} preClean={} protectPx={} cleanPx={} protectPerMille={:.3f} cleanPerMille={:.3f} centreProtectPx={} "
-        "centreCleanPx={} aimProtectPx={} aimCleanPx={} aimRunMax={} gpuHudGuardMs={} (counts: newest completed real frame, before the 1-px growth; "
-        "centre = middle tenth each way, aim = 128 x 128 px at the exact centre; gpuHudGuardMs: update + pre-clean in the real frame's base list, which "
-        "every frame of the pair waits for: every frame is shown up to that much later; each generated frame's compose is inside gpu_fg1/fg2)",
+        "centreCleanPx={} aimProtectPx={} aimCleanPx={} aimRunMax={} gpuHudGuardMs={} {} (the ...Px counts are what the MASK of the newest completed real "
+        "frame holds, before the 1-px growth: what was learned, not what the passes wrote (every pixel is still checked against the pair, and the tiles "
+        "the pre-clean and the composes visited are cleanTiles / guardTiles); cleans / composes count dispatches recorded this second; "
+        "centre = middle tenth each way, aim = 128 x 128 px at the exact centre; gpuHudGuardMs: the HUD work in the real frame's own list (GPU stage "
+        "hudGuard); the ...Ms pairs are mean/max GPU time per pass over this second, criticalPathMs = the passes the first generated frame waits for, "
+        "lock and guard together)",
         updates_ ? (composes_ ? "executing" : "updating-no-generated-frames") : "idle", updates_, cleans_, composes_, preCleanState ? preCleanState : "?",
         lastCounts_.protect, lastCounts_.clean, pushHudGuardPerMille(lastCounts_.protect, uint64_t(pixels)), pushHudGuardPerMille(lastCounts_.clean, uint64_t(pixels)),
         lastCounts_.centreProtect, lastCounts_.centreClean, lastCounts_.aimProtect, lastCounts_.aimClean, lastCounts_.aimRunMax,
-        gpuMs >= 0 ? std::format("{:.3f}", gpuMs) : std::string("-1")));
+        gpuMs >= 0 ? std::format("{:.3f}", gpuMs) : std::string("-1"), extra));
     updates_ = cleans_ = composes_ = 0;
 }
 

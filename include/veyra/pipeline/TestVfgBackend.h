@@ -14,6 +14,9 @@
 // "first,later" ms for the first and every later request of a pair (default 2.0,2.2: the owner's VFG at 4K HDR, his log of
 // 24 Nov 2026), VEYRA_TEST_FAKE_VFG_ALONE_COST_MS for an index-2-alone request (default: the first cost). The start-up
 // log names it ("vfg" lines with TEST-ONLY, with the size and DXGI format).
+// Stream "s13-turn": VEYRA_TEST_FAKE_VFG_MOTION_LIMIT=N (1-64) replaces the blend by shaders/TestVfgMotion.hlsl, a stand-in
+// with a hard motion limit (it follows horizontal motion up to N pixels exactly and cross-fades everything else): a model
+// of "large motion is out of range", for the tests of Turn assist. It is not NVIDIA's model either.
 #include "veyra/pipeline/VfgBackend.h"
 #include <d3d12.h>
 #include <cstdint>
@@ -29,13 +32,15 @@ public:
     ~TestVfgBackend();
     TestVfgBackend(const TestVfgBackend&)=delete;
     TestVfgBackend& operator=(const TestVfgBackend&)=delete;
-    bool initialize(gfx::D3D12DeviceContext&,unsigned width,unsigned height,DXGI_FORMAT,unsigned multiplier,unsigned quality,bool asynchronousSubmission);
+    bool initialize(gfx::D3D12DeviceContext&,unsigned width,unsigned height,DXGI_FORMAT,unsigned multiplier,unsigned quality,bool asynchronousSubmission,bool alignedInput=false);
     bool created() const;
     bool capture(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned parity,bool comparePrevious);
-    bool generate(unsigned parity,unsigned subframe,unsigned multiplier,bool reset,bool fast,bool alone);
+    bool generate(unsigned parity,unsigned subframe,unsigned multiplier,bool reset,bool fast,bool alone,bool aligned=false);
     bool takePredictRefused();
     VfgBackend::SubmissionState submissionState(unsigned slot) const;
-    bool copyOutput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned slot);
+    bool copyOutput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned slot,VfgOutputWriter* writer=nullptr);
+    ID3D12Resource* alignedBuffer() const;
+    uint64_t gpuShotChangeCuts() const;
     bool copyInput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned parity,bool onlyOnCut);
     ID3D12Resource* shotChangeResults() const;
     ID3D12Resource* inputBuffer(unsigned parity) const;

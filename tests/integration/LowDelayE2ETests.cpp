@@ -9,6 +9,8 @@
 //   veyra_lowdelay_e2e_tests --make-clip <file.y4m> <width> <height> <seconds>
 //   veyra_lowdelay_e2e_tests --run <clip> <outdir> <seconds> [--low-delay] [--multiplier N] [--hud-lock] [--exclusion]
 //                            [--smoothness] [--adaptive] [--sync tearing|vsync|auto] [--toggle-at S]
+//                            [--hud-guard-toggle-at S ...] [--hud-mark]
+//                            [--smaa]   (stream "s13-lat": SMAA ultra as the source-size pass, as the owner plays)
 //
 // --run writes <outdir>/engine.log (the app's own log, verbose frame lines on) and <outdir>/states.csv (every 50 ms: the
 // engine snapshot and the "Lower delay" row state the interface reads, pushLowDelayShared()). The assertions are made
@@ -16,6 +18,7 @@
 #include "veyra/engine/EngineController.h"
 #include "veyra/engine/PushLowDelay.h"
 #include "veyra/engine/PushSmoothness.h"
+#include "veyra/pipeline/PushHudSwitches.h"
 #include "veyra/pipeline/PushPredict.h"
 #include "veyra/Log.h"
 #include <Windows.h>
@@ -73,14 +76,19 @@ int wmain(int argc,wchar_t** argv){
         return makeClip(argv[2],unsigned(_wtoi(argv[3])),unsigned(_wtoi(argv[4])),unsigned(_wtoi(argv[5])),argc==6||std::wstring(argv[6])!=L"30");
     if(argc<5||std::wstring(argv[1])!=L"--run"){std::cout<<"usage: see the file header"<<std::endl;return 2;}
     const std::wstring clip=argv[2];const std::filesystem::path dir=argv[3];const int seconds=std::clamp(_wtoi(argv[4]),3,120);
-    bool lowDelay=false,hudLock=false,exclusion=false,adaptive=false,nvLowLatency=false,smoothPacing=false;
+    bool lowDelay=false,hudLock=false,exclusion=false,adaptive=false,nvLowLatency=false,smoothPacing=false,turnAssist=false,smaa=false;
     unsigned multiplier=3,quality=0;int smoothTarget=0;bool contentAuto=false;
     DisplaySync sync=DisplaySync::Tearing;double syncAutoAt=-1;std::vector<double> toggles;
+    // Stream "s13-hud" review 1 MUST 1: HUD Guard's own switch flipped while playing (preference pushHudGuard), and the
+    // soft-edge rule (preference pushHudGuardMark) on from the start, as ui/bridge/Preferences.cpp sets them.
+    std::vector<double> guardToggles;bool hudMark=false;
     for(int i=5;i<argc;++i){
         const std::wstring a=argv[i];
         if(a==L"--low-delay")lowDelay=true;
         else if(a==L"--hud-lock")hudLock=true;
+        else if(a==L"--turn-assist")turnAssist=true;   // stream "s13-turn"
         else if(a==L"--exclusion")exclusion=true;
+        else if(a==L"--smaa")smaa=true;
         else if(a==L"--smoothness")smoothTarget=90;
         else if(a==L"--smooth-target"&&i+1<argc)smoothTarget=_wtoi(argv[++i]);
         else if(a==L"--adaptive")adaptive=true;
@@ -90,11 +98,13 @@ int wmain(int argc,wchar_t** argv){
         else if(a==L"--multiplier"&&i+1<argc)multiplier=unsigned(std::clamp(_wtoi(argv[++i]),2,4));
         else if(a==L"--quality"&&i+1<argc)quality=unsigned(std::clamp(_wtoi(argv[++i]),0,5));
         else if(a==L"--toggle-at"&&i+1<argc)toggles.push_back(_wtof(argv[++i]));
+        else if(a==L"--hud-guard-toggle-at"&&i+1<argc)guardToggles.push_back(_wtof(argv[++i]));
+        else if(a==L"--hud-mark")hudMark=true;
         else if(a==L"--sync-auto-at"&&i+1<argc)syncAutoAt=_wtof(argv[++i]);
         else if(a==L"--sync"&&i+1<argc){const std::wstring v=argv[++i];sync=v==L"vsync"?DisplaySync::Vsync:v==L"auto"?DisplaySync::Automatic:DisplaySync::Tearing;}
         else{std::cout<<"unknown argument"<<std::endl;return 2;}
     }
-    std::sort(toggles.begin(),toggles.end());
+    std::sort(toggles.begin(),toggles.end());std::sort(guardToggles.begin(),guardToggles.end());
     // The capture-card replay and the fake VFG are the caller's (environment); refuse to run without them, so a run can
     // never silently test something else (a file's own pacing, or no frame generation at all).
     if(GetEnvironmentVariableW(L"VEYRA_TEST_REPLAY_AS_CARD",nullptr,0)==0||GetEnvironmentVariableW(L"VEYRA_TEST_FAKE_VFG",nullptr,0)==0){
@@ -115,6 +125,11 @@ int wmain(int argc,wchar_t** argv){
         pushLowDelayShared().state.store(uint8_t(lowDelay?PushLowDelayState::Starting:PushLowDelayState::Idle),std::memory_order_relaxed);
         // Smoothness Mode as the interface sets it (pref pushSmoothTarget -> pushSmoothShared().targetFps; the owner: 90).
         pushSmoothShared().targetFps.store(smoothTarget,std::memory_order_relaxed);
+        // The switches under Live HUD Lock as the interface loads them: the guard on, the soft-edge rule as asked, the
+        // evidence crops on (the engine decides from the source whether any are taken: a replay as a card counts as one).
+        veyra::pipeline::pushHudSwitches().guard.store(true,std::memory_order_relaxed);
+        veyra::pipeline::pushHudSwitches().mark.store(hudMark,std::memory_order_relaxed);
+        veyra::pipeline::pushHudSwitches().evidence.store(true,std::memory_order_relaxed);
         EngineController engine;engine.setVolume(0,true);
         // Low queue always (the owner's lowQueue=1); NVIDIA low latency requested (Reflex does not exist on WARP: the engine
         // reports it unavailable); smooth pacing = Vsync + variable refresh + output cap following the display, as
@@ -124,9 +139,12 @@ int wmain(int argc,wchar_t** argv){
         if(smoothPacing){p.display=DisplaySync::Vsync;p.variableRefresh=true;p.outputRate=OutputRateMode::FollowDisplay;}
         engine.requestPresentation(p);
         EnhancementSettings effects;effects.multiplier=multiplier;effects.frameGenerationBackend=FrameGenerationBackend::Vfg;effects.vfgQuality=quality;
-        effects.lowDelay=lowDelay;effects.hudLock=hudLock;effects.fgAdaptive=adaptive;
+        effects.lowDelay=lowDelay;effects.hudLock=hudLock;effects.fgAdaptive=adaptive;effects.turnAssist=turnAssist;
         if(contentAuto)effects.content=ContentRate::Auto;   // content-rate detection: repeated pictures removed (59.94 Hz with repeats)
         if(exclusion){effects.exclusion.enabled=true;effects.exclusion.regions[0]={0.8f,0.05f,0.95f,0.15f,false};}
+        // Stream "s13-lat" (review 1 MUST 1): the owner's anti-aliasing (SMAA ultra, list mode: a source-size pass without
+        // the enhancement), so the engine runs the work picture without its 1:1 copy (or with it: VEYRA_TEST_RP_LEGACY_BASE_COPY=1).
+        if(smaa){effects.antiAlias.enabled=true;effects.antiAlias.method=AntiAliasMethod::Smaa;effects.antiAlias.quality=3;}
         auto options=PlayerOptions::from(effects);options.captureReplayForTest=true;
         engine.open(window,clip,options);
         auto pump=[]{MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}};
@@ -135,7 +153,7 @@ int wmain(int argc,wchar_t** argv){
         check(wait([](auto& s){return s.frames>10;},60000),"first frames");
         std::ofstream states(dir/L"states.csv");
         states<<"wall,frames,generated,fgActive,previewFgMultiplier,softwareLatencyMs,softwareLatencyP95Ms,realPresentFps,generatedPresentFps,captureAgeMs,schedulingWaitP95Ms,previewSkipped,rowWanted,rowState,rowRefusal,rowSuspend,vfgRefused,failed,presentationEnabled,display,smoothTarget,smoothChosen,sourceHdr\n";
-        const auto start=Clock::now();size_t nextToggle=0;bool rowOn=lowDelay,syncSwitched=false;auto last=engine.snapshot();const auto first=last;
+        const auto start=Clock::now();size_t nextToggle=0,nextGuardToggle=0;bool rowOn=lowDelay,syncSwitched=false,guardOn=true;auto last=engine.snapshot();const auto first=last;
         while(Clock::now()-start<std::chrono::seconds(seconds)&&!last.failed){
             pump();last=engine.snapshot();
             const double wall=std::chrono::duration<double>(Clock::now()-start).count();
@@ -148,6 +166,13 @@ int wmain(int argc,wchar_t** argv){
                 effects.lowDelay=rowOn;check(engine.requestSettings(effects),"row switch accepted by the engine");
                 std::cout<<"toggleAt="<<wall<<" lowDelay="<<rowOn<<std::endl;
                 veyra::log::info("e2e-host",std::format("toggle wall={:.3f} lowDelay={}",wall,rowOn));
+            }
+            if(nextGuardToggle<guardToggles.size()&&wall>=guardToggles[nextGuardToggle]){
+                // HUD Guard's switch while playing, as the preference does: live, no settings request, no rebuild.
+                ++nextGuardToggle;guardOn=!guardOn;
+                veyra::pipeline::pushHudSwitches().guard.store(guardOn,std::memory_order_relaxed);
+                std::cout<<"hudGuardToggleAt="<<wall<<" guard="<<guardOn<<std::endl;
+                veyra::log::info("e2e-host",std::format("hud guard switch wall={:.3f} guard={}",wall,guardOn?1:0));
             }
             if(syncAutoAt>=0&&!syncSwitched&&wall>=syncAutoAt){
                 // The owner switched smooth frame pacing off while playing: display sync Automatic, no VRR request, no cap.

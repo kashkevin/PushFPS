@@ -70,6 +70,8 @@ Text {
         case "no-faster-model": return qsTr("“低”档没有更快的模型")
         case "needs-dedup-off": return qsTr("开启去除重复帧时不起作用")
         case "needs-dedup-on": return qsTr("需要开启去除重复帧")
+        case "needs-hud-lock": return qsTr("需要开启实时 HUD 锁定")
+        case "restored-by-switch": return qsTr("已被测试开关关闭（恢复旧版行为）")
         case "not-loaded": return qsTr("更快的模型没有加载（显存不足）")
         case "unavailable": return qsTr("没能在这台电脑上启动")
         case "unknown": return qsTr("已开启；最近几秒没有测到它在运行")

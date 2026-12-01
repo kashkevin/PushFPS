@@ -479,6 +479,9 @@ TEST(keyboard_mouse_states_coalesce_in_the_controller_queue){
 #include "StallWitnessTests.inc"
 #include "SettingsEffectTests.inc"
 #include "HudGuardTests.inc"
+#include "HudFastTests.inc"   // stream "s13-hud"
+#include "TurnAssistTests.inc"
+#include "StageCostTests.inc"   // stream "s13-lat"
 int main(int argc,char**argv){
     std::string filter;
     if(argc==2&&std::string_view(argv[1])=="--list"){for(auto [name,f]:tests()){(void)f;std::cout<<name<<'\n';}return 0;}

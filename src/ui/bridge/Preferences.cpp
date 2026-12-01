@@ -1,6 +1,7 @@
 // QML bridge: Preferences responsibilities.
 #include "../QmlPlayerBridge_p.h"
 #include "veyra/engine/PushNrRuntime.h"
+#include "veyra/pipeline/PushHudSwitches.h"
 #include "veyra/engine/PushStreamOverlay.h"
 #include "veyra/engine/PushAudioMix.h"
 #include "veyra/Brand.h"
@@ -301,6 +302,9 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
                                    "pushUnfocusedNotice",
                                    // PushFPS (stream s12-pace): "Steadier fine detail" when the picture shrinks (engine/PushDownscale.h; unset = off).
                                    "pushSteadyDetail",
+                                   // PushFPS (stream s13-hud): HUD Guard's own switch under Live HUD Lock (unset = on), the soft-edge rule
+                                   // for the crosshair (unset = off) and the evidence crops (unset = on); pipeline/PushHudSwitches.h.
+                                   "pushHudGuard", "pushHudGuardMark", "pushEvidence",
                                    // PushFPS: smooth frame pacing (quick setup); set once by the 2.9.7 default.
                                    "pushSmoothPacing", "pushSmoothPacing2",
                                    // PushFPS: the quick setup's G-SYNC row was used (driver profile checked, nothing left to set).
@@ -650,6 +654,10 @@ void QmlPlayerBridge::applyPreference(const QString& key) {
     else if (key == QLatin1String("pushSmartLink")) applyPushSmartLink();
     else if (key.startsWith(QLatin1String("kbm"))) applyPushKbm();
     else if (key == QLatin1String("pushSteadyDetail")) engine::setPushSteadyDetail(impl_->prefBool("pushSteadyDetail", false));   // stream s12-pace, live
+    // Stream s13-hud, live (the graph reads them for every real frame; no rebuild).
+    else if (key == QLatin1String("pushHudGuard")) pipeline::pushHudSwitches().guard.store(impl_->prefBool("pushHudGuard", true));
+    else if (key == QLatin1String("pushHudGuardMark")) pipeline::pushHudSwitches().mark.store(impl_->prefBool("pushHudGuardMark", false));
+    else if (key == QLatin1String("pushEvidence")) pipeline::pushHudSwitches().evidence.store(impl_->prefBool("pushEvidence", true));
     else if (key == QLatin1String("nisSharpness"))
         pipeline::setNisSharpness(float(impl_->prefInt("nisSharpness", int(pipeline::kNisDefaultSharpness * 100))) / 100.0f);
     else if (key == QLatin1String("pushClean") || key == QLatin1String("pushCleanHud") || key == QLatin1String("pushCleanParts")) {

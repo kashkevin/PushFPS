@@ -286,6 +286,18 @@ void QmlPlayerBridge::setHudLock(bool value) {
     if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "HUD lock not saved");
     emit settingsChanged();
 }
+// Stream "s13-turn" Turn assist: a third generator input and its passes in the graph, so switching it with NVIDIA VFG
+// rebuilds the graph. Off unless the preference turnAssist is true.
+bool QmlPlayerBridge::turnAssist() const { return settings().turnAssist; }
+void QmlPlayerBridge::setTurnAssist(bool value) {
+    auto s = settings();
+    if (s.turnAssist == value) return;
+    s.turnAssist = value;
+    if (!impl_->commit(std::move(s))) { emit notice(tr("引擎未接受转向辅助，原设置保留"), true); return; }
+    impl_->prefs[QStringLiteral("turnAssist")] = value;
+    if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "turn assist not saved");
+    emit settingsChanged();
+}
 bool QmlPlayerBridge::dlssgLiteAvailable() const {
     static const bool present = ngx::dlssgLiteRuntimePresent(runtime::localRuntimeDirectory());
     return present;
@@ -445,6 +457,8 @@ QVariantMap QmlPlayerBridge::pushSettingsEffect() const {
         e.dedupOn = settingsNow.content != engine::ContentRate::Transport && settingsNow.content != engine::ContentRate::Capture60To30;   // EngineController dedupContent
         e.pacingRepairOn = settingsNow.pacingRepair;
         e.hudLockState = settingsNow.hudLock ? 1 : 0;
+        e.hudGuardWanted = impl_->prefBool("pushHudGuard", true);   // stream s13-hud: the guard's own switch (the engine's facts carry it while playing)
+        e.turnAssistState = settingsNow.turnAssist ? (e.vfg ? 1 : 3) : 0;
         e.vfgQuality = settingsNow.vfgQuality;
         e.vfgAutoRegulateOn = settingsNow.vfgAutoRegulate;
         e.strictOn = impl_->chain.fgStrictAdmission;
@@ -501,6 +515,15 @@ QVariantMap QmlPlayerBridge::pushSettingsEffect() const {
     out["vfgQuality"] = int(e.vfgQuality);
     out["vfgModels"] = QString::fromStdString(engine::pushVfgModelsText(e));
     out["hudLockState"] = e.hudLockState;
+    // Stream "s13-hud" review 1: what the rows under Live HUD Lock follow in Professional mode (PushHudGuardRow / PushHudMarkRow).
+    out["hudGuardState"] = e.hudGuardState;
+    out["hudFastPath"] = e.hudFastPath;
+    out["hudMark"] = e.hudMark;
+    out["hudPreCleaned"] = e.hudPreCleaned;
+    out["hudCentreOnly"] = e.hudCentreOnly;
+    out["turnAssistState"] = e.turnAssistState;
+    out["turnAssistPairs"] = qulonglong(e.turnAssistPairs);
+    out["turnAssisted"] = qulonglong(e.turnAssisted);
     out["dedupOn"] = e.dedupOn;
     out["driverLowLatency"] = e.driverLowLatency;
     out["enhanceWidth"] = int(e.enhanceWidth);

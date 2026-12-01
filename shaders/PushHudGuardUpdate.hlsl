@@ -9,12 +9,19 @@ Texture2D<float2> changeTex : register(t0);
 Texture2D<uint> tileTex : register(t1);
 Texture2D<uint> maskTex : register(t2);   // the previous frame's mask (bit 0 protected)
 RWTexture2D<uint> stateTex : register(u0);
+// Stream "s13-hud", the mark rule (pushHudGuardAccumulate / pushHudGuardAttenuated): the running means of own and
+// surround change of the centre window's pixels (window-sized, own change in the low 16 bits). Untouched while markOn = 0.
+RWTexture2D<uint> accTex : register(u1);
 cbuffer Constants : register(b0) {
     uint width, height, reset, tilesX;
     uint tilesY, reach, shareMille, holdFrames;
     float still, hold, move, edge;
-    uint recentFrames, pad0, pad1, pad2;
+    uint recentFrames, markOn, winX, winY;
+    uint winW, winH, ring, strongMille;
+    uint cap8, minSurround, minEvidence, clearMeans;   // clearMeans: the rule was just switched on, its means start from zero
 };
+uint code8(float v) { return uint(floor(saturate(v) * 255.0 + 0.5)); }
+static const int2 kRing[8] = {int2(4, 0), int2(-4, 0), int2(0, 4), int2(0, -4), int2(3, 3), int2(-3, -3), int2(3, -3), int2(-3, 3)};
 bool movingAt(int2 q) {
     if (q.x < 0 || q.y < 0 || q.x >= int(width) || q.y >= int(height)) return false;
     return changeTex[q].x > move;
@@ -34,13 +41,38 @@ bool surroundMoving(int2 t) {
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
     if (id.x >= width || id.y >= height) return;
-    if (reset != 0) { stateTex[id.xy] = 0; return; }
+    // Review 1 SHOULD 4 (b): the running means are cleared at every reset, whether or not the rule is on, and when the
+    // rule is switched on (they were not kept up while it was off).
+    const bool inWin = id.x >= winX && id.x < winX + winW && id.y >= winY && id.y < winY + winH;
+    const bool inWindow = markOn != 0 && inWin;
+    if (reset != 0) {
+        stateTex[id.xy] = 0;
+        if (inWin) accTex[id.xy - uint2(winX, winY)] = 0;
+        return;
+    }
+    bool relative = false;
+    if (inWindow) {
+        const uint c8 = code8(changeTex[id.xy].x);
+        uint s8 = 0;
+        [unroll] for (int ringIndex = 0; ringIndex < 8; ++ringIndex)
+            s8 += code8(changeTex[clamp(int2(id.xy) + kRing[ringIndex] * int(ring) / 4, int2(0, 0), int2(width - 1, height - 1))].x);
+        uint acc = clearMeans != 0 ? 0u : accTex[id.xy - uint2(winX, winY)];
+        if (clearMeans != 0) accTex[id.xy - uint2(winX, winY)] = 0u;
+        if (s8 >= minSurround) {
+            uint own = acc & 0xffffu, around = acc >> 16;
+            own = own - (own >> 3) + min(c8, 255u);
+            around = around - (around >> 3) + (min(s8, 2040u) >> 3);
+            acc = own | (around << 16);
+            accTex[id.xy - uint2(winX, winY)] = acc;
+        }
+        relative = c8 <= cap8 && (acc >> 16) >= minEvidence && (acc & 0xffffu) * 1000u <= strongMille * (acc >> 16);
+    }
     const uint w = stateTex[id.xy];
     uint run = w & 255u, nearby = (w >> 8) & 15u, thin = (w >> 12) & 15u, edges = (w >> 16) & 15u, held = (w >> 20) & 3u, recent = (w >> 22) & 63u;
     const bool was = (maskTex[id.xy] & 1u) != 0;
     const float2 ck = changeTex[id.xy];
     if (!was && recent > 0) --recent;
-    if (ck.x <= still) {
+    if (ck.x <= still || relative) {
         run = min(run + 1u, 255u);
         held = 0;
     } else if (was && ck.x <= hold && held < holdFrames) {

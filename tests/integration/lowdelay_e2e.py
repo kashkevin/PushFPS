@@ -418,7 +418,10 @@ STATIC_EXPECTED = {"hud": "hud-lock-or-exclusion", "excl": "hud-lock-or-exclusio
 # Optional runs that need ffmpeg on the runner: 4K correctness and the owner's HDR10 path (a 10-bit PQ clip).
 OPTIONAL = {
     "ownerUhd": ("uhd", OWNER + ["--low-delay"], OWNER_ENV, "uhd"),
-    "ownerHdr": ("hdr", OWNER + ["--low-delay"], dict(OWNER_ENV, VEYRA_TEST_ASSUME_HDR_DISPLAY="1"), "main"),
+    # VEYRA_TEST_REPLAY_HDR10_CONTRACT (stream "s12-hud"): the replayed file opens as HDR10, as the capture card does. Without it
+    # the replay opened as SDR whatever the clip said: ownerHdr ran the SDR path (fake VFG format=28) on every branch, and with a
+    # clip whose frames are tagged PQ the SDR graph refused them (e2e-quick 46552846081). Stream "s13-lat", review 1 MUST 3.
+    "ownerHdr": ("hdr", OWNER + ["--low-delay"], dict(OWNER_ENV, VEYRA_TEST_ASSUME_HDR_DISPLAY="1", VEYRA_TEST_REPLAY_HDR10_CONTRACT="1"), "main"),
 }
 # Diagnostic variants of the row-off owner run (no assertions beyond the common ones; a NOTE with the numbers): which of
 # his settings makes WARP fall behind (build 45517046834: ownerOff generatedPerReal 0.51, Smoothness Mode stepping to 2X,
@@ -1110,10 +1113,14 @@ def make_clips(exe: Path, out: Path, size: str, seconds: int, uhd_seconds: int, 
             clips["uhd"] = clip
     if ffmpeg and "hdr" in wanted_kinds:
         # 10-bit, tagged PQ / BT.2020, so the source is an HDR path (the owner's card delivers HDR10).
-        clip = out / f"hdr-{w}x{h}-30.mkv"
+        # Stream "s13-lat" (review 1 MUST 3): written as hudguard_e2e.py make_hdr_clip writes its clip (MP4 with the colr atom and
+        # x265's own colour parameters), so the frames themselves say PQ; the run sets VEYRA_TEST_REPLAY_HDR10_CONTRACT (above).
+        clip = out / f"hdr-{w}x{h}-30.mp4"
         r = subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate=30", "-t", str(seconds + 10),
-                            "-vf", "format=yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
-                            "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", str(clip)])
+                            "-vf", "format=yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast",
+                            "-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:log-level=error",
+                            "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", "-color_range", "tv",
+                            "-movflags", "+write_colr", "-tag:v", "hvc1", str(clip)])
         if r.returncode == 0:
             clips["hdr"] = clip
         else:

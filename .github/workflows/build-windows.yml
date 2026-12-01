@@ -505,7 +505,7 @@ jobs:
           & .\veyra_push_in_picture_tests.exe -platform offscreen 2>&1 | Out-Host
           Write-Host "veyra_push_in_picture_tests exit $LASTEXITCODE"
           if ($LASTEXITCODE -ne 0) { $failed++ }
-          foreach ($t in 'tst_push_quick_setup', 'tst_push_smoothness', 'tst_push_picture_sound', 'tst_push_nis', 'tst_push_optimize', 'tst_push_presets', 'tst_push_appearance', 'tst_push_hud', 'tst_push_plug_and_play', 'tst_push_intro', 'tst_push_stream', 'tst_push_ps5_pairing', 'tst_push_compare', 'tst_push_studio', 'tst_push_watch', 'tst_push_layout', 'tst_push_frame_input', 'tst_push_slipstream', 'tst_push_calibration', 'tst_push_latency_test', 'tst_push_smartlink', 'tst_push_profiles', 'tst_push_kbm', 'tst_push_neural', 'tst_push_network', 'tst_push_in_picture', 'tst_push_lowdelay', 'tst_push_settings_effect') {
+          foreach ($t in 'tst_push_quick_setup', 'tst_push_smoothness', 'tst_push_picture_sound', 'tst_push_nis', 'tst_push_optimize', 'tst_push_presets', 'tst_push_appearance', 'tst_push_hud', 'tst_push_plug_and_play', 'tst_push_intro', 'tst_push_stream', 'tst_push_ps5_pairing', 'tst_push_compare', 'tst_push_studio', 'tst_push_watch', 'tst_push_layout', 'tst_push_frame_input', 'tst_push_slipstream', 'tst_push_calibration', 'tst_push_latency_test', 'tst_push_smartlink', 'tst_push_profiles', 'tst_push_kbm', 'tst_push_neural', 'tst_push_network', 'tst_push_in_picture', 'tst_push_lowdelay', 'tst_push_settings_effect', 'tst_push_hud_rows') {
             & .\veyra_qml_quick_tests.exe -platform offscreen -input "qml-tests\$t.qml" -o "$t.txt,txt" 2>&1 | Out-Host
             $code = $LASTEXITCODE
             Get-Content "$t.txt" -ErrorAction SilentlyContinue | Out-Host
@@ -593,6 +593,10 @@ jobs:
           & D:\pf-zip\Install-PushFPS.ps1 -Gpu NVIDIA -InstallDir D:\pf-install -NoShortcuts -NoLaunch -ExperimentalExtras No -NeuralRuntime No
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path D:\pf-install\PushFPS.exe)) { throw "PushFPS.exe missing after install" }
+          # Stream "s13-hud" review 1 SHOULD 8: without one of these the fast path of Live HUD Lock falls back to the earlier order with one warning.
+          foreach ($s in 'PushHudPlan', 'PushHudArgs', 'PushHudList', 'PushHudVote', 'PushHudApply', 'PushHudCleanSparse') {
+            if (-not (Get-ChildItem D:\pf-install -Recurse -Filter "$s.dxil" | Select-Object -First 1)) { throw "shader $s.dxil missing after install" }
+          }
           # The neural layer's runtime is optional: not installed unless chosen, and the installer says so.
           if (Test-Path D:\pf-install\runtime\experimental\nr-original) { throw 'the optional neural runtime was installed without being chosen' }
           if (-not (Select-String -Path D:\pf-install\PushFPS-VERSION.txt -Pattern 'nr-original' -Quiet)) { throw 'the installer did not say that the neural runtime was left out' }

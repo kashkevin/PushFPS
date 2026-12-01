@@ -82,6 +82,30 @@ struct PushHudGuardParams {
     std::uint32_t reach = 8;           // px searched along each axis for moving pixels
     std::uint32_t grow = 1;            // px the masks are grown by (anti-aliased edges)
     std::uint32_t fillReach = 12;      // px searched for unmasked pixels by the pre-clean
+    // Stream "s13-hud": the mark at the aim point (a crosshair with a soft rim, an outline or a glow, or one that is not
+    // fully opaque: its pixels change with the background in a turn, but LESS than the background). Off (false) =
+    // Package 17's rule exactly. Inside the markWindow x markWindow px square at the exact centre:
+    //   - per pixel two running means over about 8 real frames of moving surround: its own change and the mean change of
+    //     8 points markRing px around it (pushHudGuardAccumulate). Their ratio is about 1 - opacity for a mark's pixel and
+    //     about 1 for the picture behind it;
+    //   - a pixel whose ratio is at most markStrong counts as still (while it changes by at most markCap), so a mark of
+    //     opacity 0.55 and more is armed and protected by the usual rule (thin, an edge, motion around);
+    //   - the mark's core (protected + thin now, or within the last recentFrames) and every pixel within markReach px of
+    //     it whose ratio is at most markShare (its soft rim) are the zone: the pre-clean removes the whole zone and
+    //     rebuilds it from the pixels outside, and the compose puts every zone pixel back;
+    //   - both only while at least 60 % of the core pixels within markReach change less than markVote of their
+    //     surround in the pair at hand (and there are at least markMinCore), and only pixels that changed by at most
+    //     markCap: a mark that has gone, or a cut, is never restored or removed.
+    bool mark = false;
+    std::uint32_t markWindow = 256;
+    std::uint32_t markReach = 4;
+    std::uint32_t markSoft = 2;
+    std::uint32_t markRing = 12;
+    float markStrong = 0.2f;
+    float markShare = 0.5f;
+    float markVote = 0.6f;
+    float markCap = 0.12f;
+    std::uint32_t markMinCore = 3;
 };
 inline constexpr std::uint32_t kPushHudGuardMaxRun = 255, kPushHudGuardMaxCount = 15, kPushHudGuardMaxRecent = 63;
 inline constexpr std::uint32_t kPushHudGuardTile = 16;   // tiles of moving-pixel counts (>= reach is required)
@@ -90,8 +114,71 @@ inline constexpr std::uint32_t kPushHudGuardAim = 128;   // the aim window: 128 
 
 // The thresholds the passes use for an output mode (0 sRGB, 1 scRGB, 2 HDR10 PQ).
 inline PushHudGuardParams pushHudGuardModeParams(PushHudGuardParams p, unsigned outputMode) {
-    if (outputMode == 2) { p.still *= p.pqScale; p.hold *= p.pqScale; p.move *= p.pqScale; p.edge *= p.pqScale; p.backgroundMatch *= p.pqScale; }
+    if (outputMode == 2) { p.still *= p.pqScale; p.hold *= p.pqScale; p.move *= p.pqScale; p.edge *= p.pqScale; p.backgroundMatch *= p.pqScale; p.markCap *= p.pqScale; }
     return p;
+}
+// Stream "s13-hud": the plan of a real frame (R8: what the NEXT pair's pre-clean and compose do per pixel; the sparse
+// passes of pipeline/PushHudFastPass.h read it instead of the mask). Bits:
+inline constexpr std::uint8_t kPushHudPlanProtect = 1;     // protected (mask bit 0): composed when it holds still in the pair
+inline constexpr std::uint8_t kPushHudPlanRing = 2;        // within `grow` px of a protected pixel: composed when it barely moves
+inline constexpr std::uint8_t kPushHudPlanClean = 4;       // the pre-clean area (mask bit 1 grown by `grow`)
+inline constexpr std::uint8_t kPushHudPlanZone = 8;        // the mark's zone (its core grown by markReach)
+inline constexpr std::uint8_t kPushHudPlanCleanCore = 16;  // cleaned itself (mask bit 1)
+inline constexpr std::uint8_t kPushHudPlanMarkCore = 32;   // the mark's core (cleaned now or protected and thin within recentFrames)
+// Stream "s13-hud" (the owner, 30 Nov: the guard's cost must not grow without bound with the protected area; review 1
+// MUST 2). The pre-clean, the one pass whose cost grew with the protected area, has a ceiling: a budget of cleaned
+// pixels (mask bit 1, the cleanPx of the [hud-guard] line). It is a rule of the PLAN, decided for a plan from that
+// plan's own count (never by cutting a list): while more pixels want a pre-clean than kPushHudGuardCleanBudget, only
+// the kPushHudGuardCentreTiles x kPushHudGuardCentreTiles 16 x 16 tiles in the middle of the picture (the aim point)
+// are kept for the pre-clean, until the count is below three quarters of the budget again. A tile that is not kept is
+// "restore only": nothing of it is rebuilt in the generator's input, and the compose treats its pixels as not cleaned,
+// so protected pixels that hold still in the pair are still written from the real frames at full strength (the guard
+// without its pre-clean there, as under Lower delay). The composes are sparse too, but not budgeted: their worst case
+// is every tile of the picture once, with one plan load per pixel.
+// The value (review 1 MUST 2 b): a safety ceiling, not a working state. The owner's Package 17 session (1 673 lines,
+// one a second): cleanPx 33.8k (p50), 138k (p90), 407k (p99), 417k (max). 600 000 is 44 % above that maximum, and the
+// restriction ends below 450 000, above it too. In pixels, not tiles, because the pre-clean's cost follows the pixels
+// it rebuilds; the tiles it visits are bounded by the picture (32 400 at 3840 x 2160) whatever they hold, and a count
+// of tiles would say little: tools/hud_guard_eval --tiles (SIMULATED pictures) finds 30 to 71 protected pixels per
+// tile for thin strokes and text, but single stray pixels fill a tile each.
+inline constexpr std::uint32_t kPushHudGuardCleanBudget = 600000, kPushHudGuardCentreTiles = 40;
+// The restriction of a plan: the state of the plan before it, the cleaned pixels of THIS plan.
+constexpr bool pushHudGuardRestricted(bool restricted, std::uint32_t wanted, std::uint32_t budget) {
+    return wanted > budget ? true : (std::uint64_t(wanted) * 4u < std::uint64_t(budget) * 3u ? false : restricted);
+}
+// What a pixel's plan bits are worth in a tile that is not kept: protect and ring only (nothing was rebuilt there).
+inline constexpr std::uint8_t kPushHudPlanRestoreOnly = kPushHudPlanProtect | kPushHudPlanRing;
+// Whether tile (tx, ty) of tilesX x tilesY lies in the centre square of `side` tiles.
+constexpr bool pushHudGuardCentreTile(std::uint32_t tx, std::uint32_t ty, std::uint32_t tilesX, std::uint32_t tilesY, std::uint32_t side) {
+    const std::int64_t dx = 2 * std::int64_t(tx) + 1 - std::int64_t(tilesX), dy = 2 * std::int64_t(ty) + 1 - std::int64_t(tilesY);
+    return (dx < 0 ? -dx : dx) <= std::int64_t(side) && (dy < 0 ? -dy : dy) <= std::int64_t(side);
+}
+// The 8 surround points of the mark rule, in units of markRing (diagonals at 3/4).
+inline constexpr int kPushHudGuardRing[8][2] = {{4, 0}, {-4, 0}, {0, 4}, {0, -4}, {3, 3}, {-3, -3}, {3, -3}, {-3, 3}};
+inline std::uint32_t pushHudGuardCode8(float quantized) { return std::uint32_t(std::floor(std::clamp(quantized, 0.0f, 1.0f) * 255.0f + 0.5f)); }
+// "Changes less than its surround" in one pair: c8 = the pixel's change, s8 = the sum of the 8 surround points' changes
+// (all in 1/255); integers so the GPU decides the same.
+inline bool pushHudGuardRelativeStill(std::uint32_t c8, std::uint32_t s8, const PushHudGuardParams& p) {
+    const std::uint32_t share = std::uint32_t(std::floor(double(p.markVote) * 1000.0 + 0.5));
+    return c8 * 8000u <= share * s8 && c8 <= pushHudGuardCode8(p.markCap);
+}
+// The running means of the mark rule in one word: own change (low 16 bits, about 8 x the mean) and surround change (high
+// 16 bits, about 8 x the mean of the 8 points). Updated only while the surround moves (a still camera teaches nothing).
+inline std::uint32_t pushHudGuardAccumulate(std::uint32_t acc, std::uint32_t c8, std::uint32_t s8, const PushHudGuardParams& p) {
+    if (s8 < 8u * pushHudGuardCode8(p.move)) return acc;
+    std::uint32_t own = acc & 0xffffu, around = acc >> 16;
+    own = own - (own >> 3) + std::min(c8, 255u);
+    around = around - (around >> 3) + (std::min(s8, 2040u) >> 3);
+    return own | (around << 16);
+}
+// The pixel's ratio is at most `share` (and there is enough evidence: the surround mean has reached half of `move`).
+inline bool pushHudGuardAttenuated(std::uint32_t acc, float share, const PushHudGuardParams& p) {
+    const std::uint32_t own = acc & 0xffffu, around = acc >> 16;
+    return around >= 4u * pushHudGuardCode8(p.move) && own * 1000u <= std::uint32_t(std::floor(double(share) * 1000.0 + 0.5)) * around;
+}
+inline bool pushHudGuardMarkWindow(std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, const PushHudGuardParams& p) {
+    const std::int64_t half = std::int64_t(p.markWindow / 2), cx = std::int64_t(w / 2), cy = std::int64_t(h / 2);
+    return std::int64_t(x) >= cx - half && std::int64_t(x) < cx + half && std::int64_t(y) >= cy - half && std::int64_t(y) < cy + half;
 }
 
 // A value as the GPU stores it (R8_UNORM): clamped and rounded to 1/255.
@@ -153,9 +240,11 @@ inline bool pushHudGuardSurroundMoving(std::uint64_t moved, std::uint64_t pixels
 // One step of a pixel's state. wasProtected: the pixel's mask bit of the previous frame; scan results and contrast
 // from this frame.
 inline PushHudGuardCell pushHudGuardStep(PushHudGuardCell c, float change, float contrast, bool nearMoving, bool thinMoving, bool wasProtected,
-                                         const PushHudGuardParams& p) {
+                                         const PushHudGuardParams& p, bool relativeStill = false) {
     if (!wasProtected && c.recent > 0) --c.recent;
-    if (change <= p.still) {
+    // relativeStill (stream "s13-hud", the mark window only): a pixel that has been changing far less than its surround
+    // (pushHudGuardAttenuated at markStrong, change at most markCap) counts as still: a mark over a turning background.
+    if (change <= p.still || relativeStill) {
         c.run = std::min(c.run + 1u, kPushHudGuardMaxRun);
         c.held = 0;
     } else if (wasProtected && change <= p.hold && c.held < p.holdFrames) {
@@ -202,9 +291,19 @@ class PushHudGuardReference {
 public:
     PushHudGuardReference(std::uint32_t w, std::uint32_t h, PushHudGuardParams rules = {})
         : w_(w), h_(h), base_(rules), p_(rules), cells_(std::size_t(w) * h), change_(std::size_t(w) * h, 0.0f), contrast_(std::size_t(w) * h, 0.0f),
-          mask_(std::size_t(w) * h, 0) {}
+          mask_(std::size_t(w) * h, 0), plan_(std::size_t(w) * h, 0), acc_(std::size_t(w) * h, 0) {}
 
     const PushHudGuardParams& params() const { return p_; }
+    // The mark rule switched live (PushHudGuardPass::setMark): switched on, its running means start from zero.
+    // Review 2 NEW MUST 1: switched off, the plan in force still holds the mark's zone, and A's input of the next pair
+    // had it rebuilt. That one pair (until update()) restores the zone without rebuilding it in B (restoreZone false:
+    // tests only, the behaviour before the fix).
+    void setMark(bool on, bool restoreZone = true) {
+        if (on && !p_.mark) std::fill(acc_.begin(), acc_.end(), 0u);
+        zoneRestore_ = !on && p_.mark && restoreZone;
+        base_.mark = p_.mark = on;
+    }
+    bool zoneRestore() const { return zoneRestore_; }
     std::uint32_t width() const { return w_; }
     std::uint32_t height() const { return h_; }
     const PushHudGuardCell& cell(std::uint32_t x, std::uint32_t y) const { return cells_[std::size_t(y) * w_ + x]; }
@@ -224,6 +323,8 @@ public:
             std::fill(change_.begin(), change_.end(), 0.0f);
             std::fill(contrast_.begin(), contrast_.end(), 0.0f);
             std::fill(mask_.begin(), mask_.end(), std::uint8_t(0));
+            std::fill(plan_.begin(), plan_.end(), std::uint8_t(0));
+            std::fill(acc_.begin(), acc_.end(), 0u);
             return counts;
         }
         for (std::uint32_t y = 0; y < h_; ++y)
@@ -257,7 +358,13 @@ public:
                 bool nearMoving = false, thinMoving = false;
                 scan(x, y, nearMoving, thinMoving);
                 if (nearMoving && !surroundMoving(tiles, tx, ty, x / kPushHudGuardTile, y / kPushHudGuardTile)) nearMoving = thinMoving = false;
-                cells_[i] = pushHudGuardStep(cells_[i], change_[i], contrast_[i], nearMoving, thinMoving, (mask_[i] & 1u) != 0, p_);
+                bool relative = false;
+                if (p_.mark && pushHudGuardMarkWindow(x, y, w_, h_, p_)) {
+                    const std::uint32_t c8 = pushHudGuardCode8(change_[i]);
+                    acc_[i] = pushHudGuardAccumulate(acc_[i], c8, surround8(change_, int(x), int(y)), p_);
+                    relative = c8 <= pushHudGuardCode8(p_.markCap) && pushHudGuardAttenuated(acc_[i], p_.markStrong, p_);
+                }
+                cells_[i] = pushHudGuardStep(cells_[i], change_[i], contrast_[i], nearMoving, thinMoving, (mask_[i] & 1u) != 0, p_, relative);
             }
         for (std::uint32_t y = 0; y < h_; ++y)
             for (std::uint32_t x = 0; x < w_; ++x) {
@@ -275,7 +382,130 @@ public:
                 }
                 mask_[std::size_t(y) * w_ + x] = m;
             }
+        buildPlan();
+        zoneRestore_ = false;
         return counts;
+    }
+    // Stream "s13-hud": the plan of the last update (kPushHudPlan* bits), used for the NEXT pair by cleanPrior / composePrior.
+    std::uint8_t plan(std::uint32_t x, std::uint32_t y) const { return plan_[std::size_t(y) * w_ + x]; }
+    // The pre-clean's budget of cleaned pixels (see kPushHudGuardCleanBudget) and what the last plan made of it.
+    void setBudget(std::uint32_t cleanedPixels, std::uint32_t centreTiles) { budget_ = cleanedPixels; centreTiles_ = centreTiles; }
+    bool restricted() const { return restricted_; }
+    std::uint32_t cleanWanted() const { return cleanWanted_; }             // cleaned pixels of the plan (what the budget is compared with)
+    std::uint32_t cleanTilesAll() const { return cleanTilesAll_; }         // tiles with anything to rebuild, before the budget
+    std::uint32_t cleanTiles() const { return cleanTiles_; }               // ... that the pre-clean visits
+    std::uint32_t guardTiles() const { return guardTiles_; }               // tiles the guard's compose visits
+    // Whether the tile of this pixel is kept for the pre-clean in the last plan.
+    bool kept(int x, int y) const {
+        return !restricted_ || pushHudGuardCentreTile(std::uint32_t(x) / kPushHudGuardTile, std::uint32_t(y) / kPushHudGuardTile,
+                                                      (w_ + kPushHudGuardTile - 1) / kPushHudGuardTile, (h_ + kPushHudGuardTile - 1) / kPushHudGuardTile, centreTiles_);
+    }
+    // The plan bits the passes act on: outside the kept tiles only protect and ring.
+    std::uint8_t planInForce(int x, int y) const {
+        const std::uint8_t f = plan_[std::size_t(y) * w_ + std::size_t(x)];
+        return kept(x, y) ? f : std::uint8_t(f & kPushHudPlanRestoreOnly);
+    }
+    std::uint32_t accumulated(std::uint32_t x, std::uint32_t y) const { return acc_[std::size_t(y) * w_ + x]; }
+    // The pair's own evidence (nothing here was learned from B): the change of a pixel between A and B as the passes
+    // compute it, and the tests built on it.
+    float pairChange(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, bool tenBit, int x, int y) const {
+        const std::size_t i = std::size_t(std::clamp(y, 0, int(h_) - 1)) * w_ + std::size_t(std::clamp(x, 0, int(w_) - 1));
+        return pushHudGuardChange(a[i], b[i], tenBit);
+    }
+    // The mark test of one pixel in the pair: still, or changing less than markVote of its surround (never more than markCap).
+    bool pairMarkStill(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, bool tenBit, int x, int y) const {
+        const float c = pairChange(a, b, tenBit, x, y);
+        if (c <= p_.hold) return true;
+        std::uint32_t s8 = 0;
+        for (const auto& o : kPushHudGuardRing) {
+            const int r = int(p_.markRing);
+            s8 += pushHudGuardCode8(pairChange(a, b, tenBit, x + o[0] * r / 4, y + o[1] * r / 4));
+        }
+        return pushHudGuardRelativeStill(pushHudGuardCode8(c), s8, p_);
+    }
+    // The mark is there in this pair: at least 60 % of its core pixels within markReach pass the mark test.
+    bool pairZoneAlive(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, bool tenBit, int x, int y) const {
+        const int r = int(p_.markReach);
+        std::uint32_t n = 0, good = 0;
+        for (int dy = -r; dy <= r; ++dy)
+            for (int dx = -r; dx <= r; ++dx) {
+                const int qx = x + dx, qy = y + dy;
+                if (qx < 0 || qy < 0 || qx >= int(w_) || qy >= int(h_) || !(plan_[std::size_t(qy) * w_ + std::size_t(qx)] & kPushHudPlanMarkCore)) continue;
+                ++n;
+                good += pairMarkStill(a, b, tenBit, qx, qy) ? 1u : 0u;
+            }
+        return n >= p_.markMinCore && good * 5u >= n * 3u;
+    }
+    // A cleaned pixel within `grow` px holds still in the pair (the element is still there).
+    bool pairRingAlive(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, bool tenBit, int x, int y) const {
+        const int g = int(p_.grow);
+        for (int dy = -g; dy <= g; ++dy)
+            for (int dx = -g; dx <= g; ++dx) {
+                const int qx = x + dx, qy = y + dy;
+                if (qx < 0 || qy < 0 || qx >= int(w_) || qy >= int(h_)) continue;
+                if ((plan_[std::size_t(qy) * w_ + std::size_t(qx)] & kPushHudPlanCleanCore) && pairChange(a, b, tenBit, qx, qy) <= p_.hold) return true;
+            }
+        return false;
+    }
+    // Whether the pre-clean of the pair A -> B rebuilds this pixel of B (plan of A; decided from A and B alone).
+    bool cleansPrior(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, bool tenBit, int x, int y) const {
+        const std::uint8_t f = planInForce(x, y);
+        return ((f & kPushHudPlanClean) && pairRingAlive(a, b, tenBit, x, y)) || (p_.mark && (f & kPushHudPlanZone) && pairZoneAlive(a, b, tenBit, x, y));
+    }
+    // Stream "s13-hud": the pre-clean of B with the plan learned up to A (call BEFORE update(a, b)). A pixel is rebuilt
+    // only while its element is still there in this pair, from the nearest pixels outside the clean area and the zone.
+    std::vector<std::uint32_t> cleanPrior(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, bool tenBit) const {
+        std::vector<std::uint32_t> out = b;
+        const std::uint8_t area = kPushHudPlanClean | kPushHudPlanZone;
+        for (std::uint32_t y = 0; y < h_; ++y)
+            for (std::uint32_t x = 0; x < w_; ++x) {
+                if (!(plan_[std::size_t(y) * w_ + x] & area) || !cleansPrior(a, b, tenBit, int(x), int(y))) continue;
+                float r = 0, g = 0, bl = 0, sum = 0;
+                for (const auto& d : kPushHudGuardFill)
+                    for (std::uint32_t k = 1; k <= p_.fillReach; ++k) {
+                        const int qx = int(x) + d[0] * int(k), qy = int(y) + d[1] * int(k);
+                        if (qx < 0 || qy < 0 || qx >= int(w_) || qy >= int(h_)) break;
+                        if (plan_[std::size_t(qy) * w_ + std::size_t(qx)] & area) continue;
+                        const auto c = pushHudGuardUnpack(b[std::size_t(qy) * w_ + std::size_t(qx)], tenBit);
+                        const float wgt = 1.0f / float(k);
+                        r += wgt * c.r; g += wgt * c.g; bl += wgt * c.b; sum += wgt;
+                        break;
+                    }
+                if (sum <= 0) continue;
+                auto c = pushHudGuardUnpack(b[std::size_t(y) * w_ + x], tenBit);
+                c.r = r / sum; c.g = g / sum; c.b = bl / sum;
+                out[std::size_t(y) * w_ + x] = pushHudGuardPack(c, tenBit);
+            }
+        return out;
+    }
+    // Whether the compose of the pair A -> B writes this pixel (plan of A; decided from A, B and the cleaned copy alone).
+    // Every pixel it writes changed by at most `hold` between A and B, or (the mark's zone) by at most markCap: nothing
+    // that was replaced by other content between A and B is ever written (no stale patch).
+    bool composesPrior(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, bool tenBit, int x, int y,
+                       const std::vector<std::uint32_t>* bClean) const {
+        const std::size_t i = std::size_t(y) * w_ + std::size_t(x);
+        const std::uint8_t f = planInForce(x, y);
+        if (!(f & (kPushHudPlanProtect | kPushHudPlanRing | kPushHudPlanZone))) return false;
+        const float c = pairChange(a, b, tenBit, x, y);
+        // The zone acts while the rule is on, and in the pair after it was switched off (zoneRestore_): there B's zone was
+        // not rebuilt, so B equals its "cleaned" copy and the background test below would skip every zone pixel.
+        const bool zoneOn = p_.mark || zoneRestore_;
+        const bool hit = ((f & kPushHudPlanProtect) && c <= p_.hold) || ((f & kPushHudPlanRing) && c <= p_.move) ||
+                         (zoneOn && (f & kPushHudPlanZone) && pushHudGuardCode8(c) <= pushHudGuardCode8(p_.markCap) && pairZoneAlive(a, b, tenBit, x, y));
+        if (!hit) return false;
+        if (bClean && (f & (kPushHudPlanClean | (zoneRestore_ ? 0 : kPushHudPlanZone))) &&
+            std::fabs(pushHudGuardWordLuma(b[i], tenBit) - pushHudGuardWordLuma((*bClean)[i], tenBit)) <= p_.backgroundMatch) return false;
+        return true;
+    }
+    void composePrior(std::vector<std::uint32_t>& generated, const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, float t, bool tenBit,
+                      const std::vector<std::uint32_t>* bClean = nullptr) const {
+        for (std::uint32_t y = 0; y < h_; ++y)
+            for (std::uint32_t x = 0; x < w_; ++x) {
+                if (!composesPrior(a, b, tenBit, int(x), int(y), bClean)) continue;
+                const std::size_t i = std::size_t(y) * w_ + x;
+                const auto ca = pushHudGuardUnpack(a[i], tenBit), cb = pushHudGuardUnpack(b[i], tenBit);
+                generated[i] = pushHudGuardPack({ca.r + t * (cb.r - ca.r), ca.g + t * (cb.g - ca.g), ca.b + t * (cb.b - ca.b), ca.a + t * (cb.a - ca.a)}, tenBit);
+            }
     }
     // The pre-clean mask: any cleaned pixel within `grow` px.
     bool cleanMask(int x, int y) const { return grownAny(x, y, 2u); }
@@ -326,6 +556,80 @@ public:
     }
 
 private:
+    // The sum of the change (1/255) at the 8 surround points of the mark rule, edges clamped.
+    std::uint32_t surround8(const std::vector<float>& change, int x, int y) const {
+        std::uint32_t s8 = 0;
+        const int r = int(p_.markRing);
+        for (const auto& o : kPushHudGuardRing) {
+            const int qx = std::clamp(x + o[0] * r / 4, 0, int(w_) - 1), qy = std::clamp(y + o[1] * r / 4, 0, int(h_) - 1);
+            s8 += pushHudGuardCode8(change[std::size_t(qy) * w_ + std::size_t(qx)]);
+        }
+        return s8;
+    }
+    void buildPlan() {
+        std::vector<std::uint8_t> core(plan_.size(), 0);
+        for (std::uint32_t y = 0; y < h_; ++y)
+            for (std::uint32_t x = 0; x < w_; ++x) {
+                const std::size_t i = std::size_t(y) * w_ + x;
+                const std::uint8_t m = mask_[i];
+                std::uint8_t f = 0;
+                if (m & 1u) f |= kPushHudPlanProtect;
+                else if (grownAny(int(x), int(y), 1u)) f |= kPushHudPlanRing;
+                if (grownAny(int(x), int(y), 2u)) f |= kPushHudPlanClean;
+                if (m & 2u) f |= kPushHudPlanCleanCore;
+                if (p_.mark && pushHudGuardMarkWindow(x, y, w_, h_, p_) && ((m & 2u) || (cells_[i].recent > 0 && cells_[i].thin >= 1))) {
+                    f |= kPushHudPlanMarkCore;
+                    core[i] = 1;
+                }
+                plan_[i] = f;
+            }
+        if (p_.mark) buildZone(core);
+        // The tiles of this plan and its restriction (review 1 MUST 2: decided from this plan's own count).
+        const std::uint32_t tx = (w_ + kPushHudGuardTile - 1) / kPushHudGuardTile, ty = (h_ + kPushHudGuardTile - 1) / kPushHudGuardTile;
+        std::vector<std::uint8_t> tiles(std::size_t(tx) * ty, 0);
+        for (std::uint32_t y = 0; y < h_; ++y)
+            for (std::uint32_t x = 0; x < w_; ++x) {
+                const std::uint8_t f = plan_[std::size_t(y) * w_ + x];
+                std::uint8_t& t = tiles[std::size_t(y / kPushHudGuardTile) * tx + x / kPushHudGuardTile];
+                if (f & (kPushHudPlanProtect | kPushHudPlanRing | kPushHudPlanZone)) t |= 1u;
+                if (f & (kPushHudPlanClean | kPushHudPlanZone)) t |= 2u;
+            }
+        cleanTilesAll_ = guardTiles_ = cleanTiles_ = cleanWanted_ = 0;
+        for (const std::uint8_t t : tiles) { guardTiles_ += t & 1u; cleanTilesAll_ += (t >> 1) & 1u; }
+        for (const std::uint8_t f : plan_) cleanWanted_ += (f & kPushHudPlanCleanCore) ? 1u : 0u;
+        restricted_ = pushHudGuardRestricted(restricted_, cleanWanted_, budget_);
+        for (std::uint32_t y = 0; y < ty; ++y)
+            for (std::uint32_t x = 0; x < tx; ++x)
+                if ((tiles[std::size_t(y) * tx + x] & 2u) && (!restricted_ || pushHudGuardCentreTile(x, y, tx, ty, centreTiles_))) ++cleanTiles_;
+    }
+    void buildZone(const std::vector<std::uint8_t>& core) {
+        // The zone: the core, and every pixel within markSoft px of a pixel OUTSIDE the core (and not protected) that has
+        // been changing less than its surround (the soft rim: its inner part is found by the ratio, its faint outer part
+        // by being next to it), near the core. A mark without a rim has no such pixel: its zone is its core, as Package 17.
+        const int soft = int(p_.markSoft), r = int(p_.markReach) + soft;
+        for (std::uint32_t y = 0; y < h_; ++y)
+            for (std::uint32_t x = 0; x < w_; ++x) {
+                if (!pushHudGuardMarkWindow(x, y, w_, h_, p_)) continue;
+                const std::size_t i = std::size_t(y) * w_ + x;
+                if (core[i]) { plan_[i] |= kPushHudPlanZone; continue; }
+                bool rim = false, nearCore = false;
+                for (int dy = -soft; dy <= soft && !rim; ++dy)
+                    for (int dx = -soft; dx <= soft && !rim; ++dx) {
+                        const int qx = int(x) + dx, qy = int(y) + dy;
+                        if (qx < 0 || qy < 0 || qx >= int(w_) || qy >= int(h_) || !pushHudGuardMarkWindow(std::uint32_t(qx), std::uint32_t(qy), w_, h_, p_)) continue;
+                        const std::size_t q = std::size_t(qy) * w_ + std::size_t(qx);
+                        rim = !core[q] && !(mask_[q] & 1u) && pushHudGuardAttenuated(acc_[q], p_.markShare, p_);
+                    }
+                if (!rim) continue;
+                for (int dy = -r; dy <= r && !nearCore; ++dy)
+                    for (int dx = -r; dx <= r && !nearCore; ++dx) {
+                        const int qx = int(x) + dx, qy = int(y) + dy;
+                        if (qx < 0 || qy < 0 || qx >= int(w_) || qy >= int(h_)) continue;
+                        nearCore = core[std::size_t(qy) * w_ + std::size_t(qx)] != 0;
+                    }
+                if (nearCore) plan_[i] |= kPushHudPlanZone;
+            }
+    }
     bool moving(int x, int y) const {
         if (x < 0 || y < 0 || x >= int(w_) || y >= int(h_)) return false;
         return change_[std::size_t(y) * w_ + std::size_t(x)] > p_.move;
@@ -379,7 +683,12 @@ private:
     PushHudGuardParams base_, p_;
     std::vector<PushHudGuardCell> cells_;
     std::vector<float> change_, contrast_;
-    std::vector<std::uint8_t> mask_;
+    std::vector<std::uint8_t> mask_, plan_;
+    std::vector<std::uint32_t> acc_;   // the mark rule's running means (window pixels only)
+    std::uint32_t budget_ = kPushHudGuardCleanBudget, centreTiles_ = kPushHudGuardCentreTiles;
+    std::uint32_t cleanWanted_ = 0, cleanTilesAll_ = 0, cleanTiles_ = 0, guardTiles_ = 0;
+    bool restricted_ = false;
+    bool zoneRestore_ = false;   // the pair after the mark rule was switched off (cleared by update())
 };
 
 // The evidence line (one a second; pipeline/PushHudGuardPass.cpp): shares in per mille of the picture.

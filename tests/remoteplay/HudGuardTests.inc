@@ -327,3 +327,334 @@ TEST(hud_guard_still_noisy_scene_protects_nothing) {
             CHECK(protect == 0);
         }
 }
+
+// ---- Stream "s13-hud": the fast path (the plan learned up to A, every pixel checked in the pair) and the mark rule ----
+
+TEST(hud_guard_plan_bits_follow_the_mask_and_the_mark_rule_is_off_unless_asked) {
+    using namespace hud_guard_tests;
+    const Scene s(128, 96, kCross2, {true, 24});
+    PushHudGuardReference g(128, 96);
+    auto prev = s.frame(0, true);
+    g.update(prev, prev, false, true);
+    for (int k = 1; k < 12; ++k) { const auto b = s.frame(k, true); g.update(prev, b, false, false); prev = b; }
+    int bad = 0, protectedPx = 0, markBits = 0;
+    for (std::uint32_t y = 0; y < 96; ++y)
+        for (std::uint32_t x = 0; x < 128; ++x) {
+            const std::uint8_t f = g.plan(x, y);
+            protectedPx += g.isProtected(x, y);
+            bad += ((f & kPushHudPlanProtect) != 0) != g.isProtected(x, y);
+            bad += ((f & kPushHudPlanCleanCore) != 0) != g.isCleaned(x, y);
+            bad += ((f & kPushHudPlanClean) != 0) != g.cleanMask(int(x), int(y));
+            bad += (f & kPushHudPlanRing) && g.isProtected(x, y);
+            markBits += (f & (kPushHudPlanZone | kPushHudPlanMarkCore)) != 0;
+        }
+    CHECK(protectedPx > 40);
+    CHECK((bad) == (0));
+    CHECK((markBits) == (0));
+}
+
+TEST(hud_guard_fast_path_gives_package17s_result_on_opaque_marks) {
+    using namespace hud_guard_tests;
+    for (bool hdr : {false, true}) {
+        const Scene s(128, 96, kCross2, {true, 24}, {}, {}, hdr);
+        const auto p17 = run(s, 3, Mode::CleanAndCompose, 14, 8), fast = run(s, 3, Mode::Prior, 14, 8), raw = run(s, 3, Mode::Raw, 14, 8);
+        CHECK(raw.mean.ghostPixels > 60);
+        CHECK(fast.mean.ghostPixels <= p17.mean.ghostPixels + 2);
+        CHECK((fast.mean.overlayExact) == (p17.mean.overlayExact));
+        CHECK(fast.mean.wrongPixels <= p17.mean.wrongPixels + 2);
+    }
+}
+
+TEST(hud_guard_fast_path_starts_one_real_frame_later_and_never_earlier) {
+    using namespace hud_guard_tests;
+    const Scene s(128, 96, kCross2, {true, 24});
+    PushHudGuardReference g(128, 96);
+    const int kAppears = 4;
+    auto prev = s.frame(0, false);
+    g.update(prev, prev, false, true);
+    int firstP17 = -1, firstFast = -1;
+    for (int k = 1; k < 20; ++k) {
+        const auto b = s.frame(k, k >= kAppears);
+        int fastHere = 0, p17Here = 0;
+        for (int y = 0; y < 96; ++y) for (int x = 0; x < 128; ++x) fastHere += g.composesPrior(prev, b, false, x, y, nullptr);
+        g.update(prev, b, false, false);
+        for (int y = 0; y < 96; ++y) for (int x = 0; x < 128; ++x) p17Here += g.protectMask(x, y);
+        if (firstP17 < 0 && p17Here > 20) firstP17 = k;
+        if (firstFast < 0 && fastHere > 20) firstFast = k;
+        prev = b;
+    }
+    CHECK(firstP17 > kAppears);
+    CHECK((firstFast) == (firstP17 + 1));
+}
+
+TEST(hud_guard_fast_path_never_writes_or_rebuilds_content_that_changed_in_the_pair) {
+    using namespace hud_guard_tests;
+    // 12 frames with a crosshair and text-like strokes protected, then the next real frame: (a) the overlay is gone,
+    // (b) a cut to another picture, (c) another overlay at other pixels. With the plan of the frame before, no pixel
+    // that changed by more than the bound may be written, and what the generator's cut policy would show (its own
+    // input B, then the compose) must be B itself to within the bound.
+    for (bool mark : {false, true})
+        for (bool hdr : {false, true}) {
+            PushHudGuardParams rules;
+            rules.mark = mark;
+            Overlay rimmed = kCross2;
+            rimmed.rim = 2;
+            const Scene s(128, 96, mark ? rimmed : kCross2, {true, 24}, {}, {}, hdr);
+            const Scene other(128, 96, {Overlay::Kind::Text, 2, 14, 1.0f}, {false, 31}, {World::Kind::SkyTrunks}, {}, hdr);
+            for (int variant = 0; variant < 3; ++variant) {
+                PushHudGuardReference g(128, 96, rules);
+                auto prev = s.frame(0, true);
+                g.update(prev, prev, hdr, true);
+                for (int k = 1; k < 12; ++k) { const auto b = s.frame(k, true); g.update(prev, b, hdr, false); prev = b; }
+                const auto b = variant == 0 ? s.frame(12, false) : variant == 1 ? other.frame(40, false) : other.frame(12, true);
+                const auto cleaned = g.cleanPrior(prev, b, hdr);
+                const float bound = mark ? std::max(g.params().hold, g.params().markCap) : g.params().hold;
+                int written = 0, writtenChanged = 0, rebuilt = 0, shownOff = 0;
+                auto shown = cleaned;
+                g.composePrior(shown, prev, b, 1.0f / 3.0f, hdr, &cleaned);
+                for (int y = 0; y < 96; ++y)
+                    for (int x = 0; x < 128; ++x) {
+                        const std::size_t i = std::size_t(y) * 128 + std::size_t(x);
+                        if (g.composesPrior(prev, b, hdr, x, y, &cleaned)) { ++written; writtenChanged += g.pairChange(prev, b, hdr, x, y) > bound + 0.5f / 255.0f; }   // the cap is compared in 1/255 steps
+                        rebuilt += cleaned[i] != b[i];
+                        // Shown instead of B: at most the bound away (a composed pixel) or the background match (kept).
+                        const float d = std::fabs(pushHudGuardWordLuma(shown[i], hdr) - pushHudGuardWordLuma(b[i], hdr));
+                        shownOff += d > std::max(bound, g.params().backgroundMatch) + 2.0f / 255.0f;
+                    }
+                CHECK((writtenChanged) == (0));
+                // (b), the cut: nothing of the old picture and nothing rebuilt. (In (a) and (c) a pixel beside a core pixel
+                // that happens to keep its value is still rebuilt and left to the generator, as in Package 17.)
+                if (variant == 1 && !mark) CHECK(shownOff == 0 && rebuilt == 0);
+                // The mark's vote is statistical: a few rebuilt pixels of B's own neighbours at most, never A.
+                if (variant == 1 && mark) CHECK(shownOff <= 4);
+                (void)written;
+            }
+        }
+}
+
+TEST(hud_guard_mark_running_means_separate_a_mark_from_the_picture_behind_it) {
+    using namespace hud_guard_tests;
+    PushHudGuardParams p;
+    p.mark = true;
+    // A pixel that changes by 5 codes while its surround changes by 30 each (sum 240): the ratio settles at 1/6.
+    std::uint32_t acc = 0;
+    for (int i = 0; i < 40; ++i) acc = pushHudGuardAccumulate(acc, 5, 240, p);
+    CHECK(pushHudGuardAttenuated(acc, p.markStrong, p) && pushHudGuardAttenuated(acc, p.markShare, p));
+    // As much as its surround: never.
+    std::uint32_t same = 0;
+    for (int i = 0; i < 40; ++i) same = pushHudGuardAccumulate(same, 30, 240, p);
+    CHECK(!pushHudGuardAttenuated(same, p.markShare, p));
+    // 40 % of it: the rim (markShare 0.5), not the armed core (markStrong 0.2).
+    std::uint32_t rim = 0;
+    for (int i = 0; i < 40; ++i) rim = pushHudGuardAccumulate(rim, 12, 240, p);
+    CHECK(pushHudGuardAttenuated(rim, p.markShare, p) && !pushHudGuardAttenuated(rim, p.markStrong, p));
+    // A still camera teaches nothing and forgets nothing; no evidence yet is never "attenuated".
+    CHECK((pushHudGuardAccumulate(acc, 0, 0, p)) == (acc));
+    CHECK(!pushHudGuardAttenuated(0u, p.markShare, p));
+    CHECK(!pushHudGuardAttenuated(pushHudGuardAccumulate(0u, 0, 64, p), p.markShare, p));
+    // One pair: 60 % of the surround's mean at most, and never above the cap.
+    CHECK(pushHudGuardRelativeStill(10, 240, p) && !pushHudGuardRelativeStill(25, 240, p) && !pushHudGuardRelativeStill(40, 2000, p));
+    // HDR10: the cap follows the other thresholds.
+    CHECK(pushHudGuardModeParams(p, 2).markCap < p.markCap);
+}
+
+TEST(hud_guard_mark_removes_a_soft_rims_copies_and_protects_nothing_without_a_mark) {
+    using namespace hud_guard_tests;
+    PushHudGuardParams rules;
+    rules.mark = true;
+    Overlay rimmed = kCross2;
+    rimmed.rim = 3;
+    const Scene soft(128, 96, rimmed, {true, 24});
+    const auto raw = run(soft, 3, Mode::Raw, 16, 8), p17 = run(soft, 3, Mode::CleanAndCompose, 16, 8), mark = run(soft, 3, Mode::Prior, 16, 8, Generator::Simulated, {}, rules);
+    // Package 17's rule leaves a soft-rimmed mark's copies nearly as they are (what was seen on the real card); the mark
+    // rule removes more than half of them (SIMULATED generator).
+    CHECK(p17.mean.ghostPixels * 10 >= raw.mean.ghostPixels * 8);
+    CHECK(mark.mean.ghostPixels * 2 < p17.mean.ghostPixels);
+    // An opaque mark keeps most of Package 17's gain.
+    const Scene opaque(128, 96, kCross2, {true, 24});
+    const auto rawO = run(opaque, 3, Mode::Raw, 16, 8), markO = run(opaque, 3, Mode::Prior, 16, 8, Generator::Simulated, {}, rules);
+    CHECK(markO.mean.ghostPixels * 2 < rawO.mean.ghostPixels);
+    CHECK((markO.mean.overlayExact) == (markO.mean.overlayPixels));
+    // No overlay at all: nothing is touched (PERFECT generator: any wrong pixel would be the guard's).
+    for (const World w : {World{}, World{World::Kind::SkyTrunks}}) {
+        const Scene none(128, 96, kNone, {true, 24}, w);
+        CHECK((run(none, 3, Mode::Prior, 16, 8, Generator::Perfect, {}, rules).mean.wrongPixels) == (0u));
+    }
+}
+
+// Stream "s13-hud" review 1 MUST 2: the pre-clean's budget as a rule of the plan. A crosshair at the centre for the
+// whole run, a first block of thin strokes away from it for frames 0-41 and a second one for frames 12-29
+// (HudGuardScene.h paintBudgetStrokes); a budget of 500 cleaned pixels and a centre square of 4 x 4 tiles. The first
+// block is pre-cleaned without a restriction; the second takes the count over the budget, and its removal brings it
+// back under it, both while the first is on the screen. A second reference without a budget runs beside it. The generator's stand-in blends its two inputs, so a
+// mark that reached only one input shows at part strength unless the compose restores it. For EVERY pair:
+//   - a pixel is rebuilt only in a tile kept by the plan in force (the same plan composes it with its clean bits);
+//   - the tiles of the centre square are treated exactly as without a budget (every pixel, both generated frames);
+//   - outside the centre while restricted - the pair in which the restriction starts included - every still, protected
+//     pixel of the strokes is shown at exactly the real frame's value (restored, never part strength);
+//   - in the one pair after the restriction ends, they stay within the background-match threshold of it;
+//   - while restricted the pre-clean visits only tiles of the centre square, and the compose's tiles do not depend on
+//     the budget at all.
+TEST(hud_guard_clean_budget_is_a_rule_of_the_plan_never_a_cut_list) {
+    using namespace hud_guard_tests;
+    constexpr std::uint32_t W = 256, H = 160, kBudget = 500, kCentre = 4;
+    constexpr int kFrames = 56;
+    const Scene s(W, H, kCross2, {true, 24});
+    auto frameOf = [&](int k) {
+        auto f = s.frame(k, true);
+        paintBudgetStrokes(f, W, k, false, 0.96f);
+        return f;
+    };
+    auto blend = [](const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, float t) {
+        std::vector<std::uint32_t> out(a.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto ca = pushHudGuardUnpack(a[i], false), cb = pushHudGuardUnpack(b[i], false);
+            out[i] = pushHudGuardPack({ca.r + t * (cb.r - ca.r), ca.g + t * (cb.g - ca.g), ca.b + t * (cb.b - ca.b), 1.0f}, false);
+        }
+        return out;
+    };
+    const std::uint32_t tx = (W + 15) / 16, ty = (H + 15) / 16;
+    std::uint32_t centreTiles = 0;
+    for (std::uint32_t y = 0; y < ty; ++y) for (std::uint32_t x = 0; x < tx; ++x) centreTiles += pushHudGuardCentreTile(x, y, tx, ty, kCentre) ? 1u : 0u;
+    CHECK(centreTiles == 16);
+    PushHudGuardReference guard(W, H), free(W, H);
+    guard.setBudget(kBudget, kCentre);
+    free.setBudget(1u << 30, kCentre);
+    auto prev = frameOf(0), prevCleanG = prev, prevCleanF = prev;
+    guard.update(prev, prev, false, true);
+    free.update(prev, prev, false, true);
+    int rebuiltOutsideKept = 0, centreDiffers = 0, strokeNotRestored = 0, strokesChecked = 0, leaveOff = 0, leaveChecked = 0, tilesOver = 0, composeTilesDiffer = 0;
+    int enters = 0, leaves = 0, restrictedPairs = 0, centreRebuiltWhileRestricted = 0, rebuiltOutsideWhileFree = 0, maxWanted = 0, firstRestrictedChecked = 0;
+    bool was = false;
+    for (int k = 1; k < kFrames; ++k) {
+        const auto b = frameOf(k);
+        const bool restricted = guard.restricted();   // of the plan in force for this pair
+        if (restricted && !was) ++enters;
+        if (!restricted && was) ++leaves;
+        const bool leavePair = !restricted && was, enterPair = restricted && !was;
+        was = restricted;
+        restrictedPairs += restricted;
+        const auto cleanG = guard.cleanPrior(prev, b, false), cleanF = free.cleanPrior(prev, b, false);
+        for (std::uint32_t y = 0; y < H; ++y)
+            for (std::uint32_t x = 0; x < W; ++x) {
+                const std::size_t i = std::size_t(y) * W + x;
+                const bool centre = pushHudGuardCentreTile(x / 16, y / 16, tx, ty, kCentre);
+                if (cleanG[i] != b[i]) {
+                    rebuiltOutsideKept += !guard.kept(int(x), int(y)) || !(guard.planInForce(int(x), int(y)) & (kPushHudPlanClean | kPushHudPlanZone));
+                    centreRebuiltWhileRestricted += restricted && centre;
+                    rebuiltOutsideWhileFree += !restricted && !centre && k < kBudgetGone;
+                }
+            }
+        for (const float t : {1.0f / 3.0f, 2.0f / 3.0f}) {
+            auto genG = blend(prevCleanG, cleanG, t), genF = blend(prevCleanF, cleanF, t);
+            guard.composePrior(genG, prev, b, t, false, &cleanG);
+            free.composePrior(genF, prev, b, t, false, &cleanF);
+            for (std::uint32_t y = 0; y < H; ++y)
+                for (std::uint32_t x = 0; x < W; ++x) {
+                    const std::size_t i = std::size_t(y) * W + x;
+                    if (pushHudGuardCentreTile(x / 16, y / 16, tx, ty, kCentre)) { centreDiffers += genG[i] != genF[i]; continue; }
+                    const bool stroke = prev[i] == b[i] && budgetStrokeAt(k, int(x), int(y)) && (guard.plan(x, y) & kPushHudPlanProtect);
+                    if (!stroke) continue;
+                    if (restricted) { ++strokesChecked; firstRestrictedChecked += enterPair && prevCleanG[i] != prev[i]; strokeNotRestored += genG[i] != b[i]; }
+                    else if (leavePair) { ++leaveChecked; leaveOff += std::fabs(pushHudGuardWordLuma(genG[i], false) - pushHudGuardWordLuma(b[i], false)) > guard.params().backgroundMatch + 0.5f / 255.0f; }
+                }
+        }
+        guard.update(prev, b, false, false);
+        free.update(prev, b, false, false);
+        maxWanted = std::max(maxWanted, int(guard.cleanWanted()));
+        tilesOver += guard.restricted() ? guard.cleanTiles() > centreTiles : guard.cleanTiles() != guard.cleanTilesAll();
+        composeTilesDiffer += guard.guardTiles() != free.guardTiles() || guard.cleanTilesAll() != free.cleanTiles() || guard.cleanWanted() != free.cleanWanted();
+        prev = b; prevCleanG = cleanG; prevCleanF = cleanF;
+    }
+    CHECK(enters == 1 && leaves == 1);                 // crossed up once and down once: no flapping
+    CHECK(maxWanted > int(kBudget) && restrictedPairs >= 8);
+    CHECK(rebuiltOutsideKept == 0);
+    CHECK(centreRebuiltWhileRestricted > 100);         // the aim point keeps its pre-clean while restricted
+    CHECK(rebuiltOutsideWhileFree > 100);              // ... and the strokes had theirs before the budget bit
+    CHECK(centreDiffers == 0);
+    CHECK(strokesChecked > 2000 && strokeNotRestored == 0);
+    CHECK(firstRestrictedChecked > 200);               // ... of them in the pair in which the restriction starts (the first block was pre-cleaned in A)
+    CHECK(leaveChecked > 200 && leaveOff == 0);        // the pair in which the restriction ends (the first block was NOT pre-cleaned in A)
+    CHECK(tilesOver == 0 && composeTilesDiffer == 0);
+}
+
+// Review 2 NEW MUST 1: the soft-edge rule switched off. A's input of the next pair had the mark's zone rebuilt (the
+// rule was on), B's does not: that pair must restore the zone, or the soft rim shows at part strength and its copies
+// come back for one pair, exactly when he compares the switch. And switched on: B's zone rebuilt, A's not: restored too.
+// A rimmed crosshair over a circling camera, the rule on for 14 real frames, off at 14, on again at 18. A stand-in
+// generator that blends its two inputs. "Unrestored": a zone pixel (not in the plain clean area) rebuilt in exactly one
+// of the two inputs, by more than the background-match threshold (smaller rebuilds are background the rule leaves to
+// the generator, as Package 17 does), whose generated value is more than 2 codes from the real frames' blend. Without the fix
+// (setMark(false, false)) the switch-off pair has them; with it, that pair and the switch-on pairs have none that the
+// pair's own checks would write (still within markCap, the mark alive), and no other pair changes.
+TEST(hud_guard_mark_switch_restores_the_zone_in_the_pair_after_it) {
+    using namespace hud_guard_tests;
+    constexpr std::uint32_t W = 256, H = 160;
+    Overlay rimmed = kCross2;
+    rimmed.rim = 2;
+    const Scene s(W, H, rimmed, {true, 24});
+    auto blend = [](const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, float t) {
+        std::vector<std::uint32_t> out(a.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto ca = pushHudGuardUnpack(a[i], false), cb = pushHudGuardUnpack(b[i], false);
+            out[i] = pushHudGuardPack({ca.r + t * (cb.r - ca.r), ca.g + t * (cb.g - ca.g), ca.b + t * (cb.b - ca.b), 1.0f}, false);
+        }
+        return out;
+    };
+    auto codeDiff = [](std::uint32_t a, std::uint32_t b) {
+        const auto ca = pushHudGuardUnpack(a, false), cb = pushHudGuardUnpack(b, false);
+        return int(std::lround(std::max({std::fabs(ca.r - cb.r), std::fabs(ca.g - cb.g), std::fabs(ca.b - cb.b)}) * 255.0f));
+    };
+    // unrestored[k]: unrestored pixels in pair k; restorable[k]: zone pixels rebuilt in one input only that the pair's own
+    // checks pass (alive, within markCap) - the ones a restore can and must write.
+    auto runIt = [&](bool fix, std::vector<int>& unrestored, std::vector<int>& restorable) {
+        PushHudGuardParams rules;
+        rules.mark = true;
+        PushHudGuardReference g(W, H, rules);
+        unrestored.assign(24, 0); restorable.assign(24, 0);
+        auto prev = s.frame(0, true), prevClean = prev;
+        g.update(prev, prev, false, true);
+        for (int k = 1; k < 24; ++k) {
+            if (k == 14) g.setMark(false, fix);
+            if (k == 18) g.setMark(true);
+            const auto b = s.frame(k, true);
+            const auto bClean = g.cleanPrior(prev, b, false);
+            for (const float t : {1.0f / 3.0f, 2.0f / 3.0f}) {
+                auto gen = blend(prevClean, bClean, t);
+                g.composePrior(gen, prev, b, t, false, &bClean);
+                const auto real = blend(prev, b, t);
+                for (std::uint32_t y = 0; y < H; ++y)
+                    for (std::uint32_t x = 0; x < W; ++x) {
+                        const std::size_t i = std::size_t(y) * W + x;
+                        const std::uint8_t f = g.plan(x, y);
+                        if (!(f & kPushHudPlanZone) || (f & kPushHudPlanClean)) continue;
+                        if ((prevClean[i] != prev[i]) == (bClean[i] != b[i])) continue;   // rebuilt in both inputs or in neither
+                        // A rebuild that changed the pixel by at most backgroundMatch is background beside the mark: the
+                        // rule leaves it to the generator on purpose (as in Package 17), so it is not counted.
+                        const bool aSide = prevClean[i] != prev[i];
+                        if (std::fabs(pushHudGuardWordLuma(aSide ? prevClean[i] : bClean[i], false) - pushHudGuardWordLuma(aSide ? prev[i] : b[i], false)) <=
+                            g.params().backgroundMatch) continue;
+                        const float c = g.pairChange(prev, b, false, int(x), int(y));
+                        if (pushHudGuardCode8(c) > pushHudGuardCode8(g.params().markCap) || !g.pairZoneAlive(prev, b, false, int(x), int(y))) continue;
+                        ++restorable[std::size_t(k)];
+                        unrestored[std::size_t(k)] += codeDiff(gen[i], real[i]) > 2;
+                    }
+            }
+            g.update(prev, b, false, false);
+            prev = b; prevClean = bClean;
+        }
+    };
+    std::vector<int> fixedU, fixedR, oldU, oldR;
+    runIt(true, fixedU, fixedR);
+    runIt(false, oldU, oldR);
+    std::printf("[hud mark switch] restorable zone pixels, pair 14: %d (unrestored with the fix %d, without %d); pairs 18-19: %d+%d (unrestored %d+%d)\n",
+                fixedR[14], fixedU[14], oldU[14], fixedR[18], fixedR[19], fixedU[18], fixedU[19]);
+    CHECK(oldR[14] > 20 && oldU[14] > 20);   // the defect as reviewed: the zone rebuilt in A only, not put back
+    CHECK(fixedR[14] > 20 && fixedU[14] == 0);
+    CHECK(fixedR[19] > 20 && fixedU[18] == 0 && fixedU[19] == 0);   // switched on: B's zone rebuilt, A's not, restored
+    // The fix changes no other pair. (Steady pairs with the rule on leave 2-4 such pixels: pixels entering the zone,
+    // rebuilt in B first; the same with and without the fix, and not a switch effect.)
+    int changed = 0;
+    for (int k = 1; k < 24; ++k) changed += k != 14 && (fixedU[std::size_t(k)] != oldU[std::size_t(k)] || fixedR[std::size_t(k)] != oldR[std::size_t(k)]);
+    CHECK(changed == 0);
+}

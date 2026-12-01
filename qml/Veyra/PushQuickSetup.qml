@@ -834,14 +834,11 @@ VGroup {
     VRow {
         objectName: "pushfps-hudlock-row"
         label: qsTr("实时 HUD 锁定")
-        help: qsTr("补出来的帧会把画面上静止的文字、准星和血条跟着背景一起拉动，看起来发糊或抖动。开启后 PushFPS 每一帧都会找出静止的 HUD 像素，补帧时直接用主机原来的像素，不需要画框。画面周围在动约 0.2 秒后才开始；半透明的准星和文字不在其内。画面纹理很少（天空、黑暗、雾）时可能不起作用；会让每一帧晚约 0.5–0.9 毫秒显示（估计）；开启“更低延迟”时只放回准星，不去掉残影")
+        help: qsTr("补出来的帧会把画面上静止的文字、准星和血条跟着背景一起拉动，看起来发糊或抖动。开启后 PushFPS 每一帧都会找出静止的 HUD 像素，补帧时直接用主机原来的像素，不需要画框。限制：周围画面动起来约 0.2 秒后才开始；半透明的准星和文字不在其内；画面纹理很少（天空、黑暗、雾）时可能不起作用。它占用的显卡时间会让画面晚一点显示：日志里 [hud-guard] 一行的 criticalPathMs 是这台电脑上的实测值")
         // What actually runs (EnhanceGraph::hudLockState): a pass that could not start says so.
         readonly property int hudState: Number(quick.liveStats.hudLockState || 0)
-        // HUD Guard beside it (EnhanceGraph::hudGuardState): 2 = the lock runs but the guard could not start.
-        readonly property int guardState: Number(quick.liveStats.hudGuardState || 0)
         hint: !quick.ownTechPossible ? (quick.fgPossible ? qsTr("XeSS 自己生成画面，不能同时使用") : (Support.status(veyra, "frame-generation").reason || ""))
             : veyra.hudLock === true && hudState === 2 ? qsTr("实时 HUD 锁定没能在这台电脑上启动，补帧照常运行（原因见日志）")
-            : veyra.hudLock === true && hudState === 1 && guardState === 2 ? qsTr("准星残影保护没能启动，实时 HUD 锁定照常运行（原因见日志）")
             : veyra.hudLock === true && hudState === 1 ? qsTr("正在运行：静止的 HUD 像素在补出来的帧里用主机原来的像素")
             : qsTr("补帧时把静止的准星和文字留在原位（需要画面先转动起来）")
         VSwitch {
@@ -853,6 +850,39 @@ VGroup {
         }
     }
     PushEffectNote { objectName: "pushfps-note-hudLock"; effect: quickEffect.facts; setting: "hudLock"; pauseSeconds: 1 }
+
+    // Stream "s13-hud": HUD Guard's own switch under Live HUD Lock and the soft-edge rule (PushHudGuardRow / PushHudMarkRow,
+    // shared with Professional mode). Without the lock the guard cannot run: the row is disabled and says why.
+    PushHudGuardRow {
+        id: hudGuardRow
+        objectName: "pushfps-hudguard-row"
+        switchName: "pushfps-hudguard"
+        fgOn: quick.ownTechPossible && veyra.fgEnabled === true
+        lockOn: quick.ownTechPossible && veyra.fgEnabled === true && veyra.hudLock === true
+        live: quick.liveStats
+    }
+    PushEffectNote { objectName: "pushfps-note-hudGuard"; effect: quickEffect.facts; setting: "hudGuard"; pauseSeconds: 1 }
+    PushHudMarkRow {
+        objectName: "pushfps-hudmark-row"
+        switchName: "pushfps-hudmark"
+        visible: !quick.compact
+        possible: hudGuardRow.lockOn && hudGuardRow.guardOn
+        live: quick.liveStats
+    }
+
+    // Evidence crops (preference pushEvidence, unset = on; pipeline/PushEvidence.h).
+    VRow {
+        objectName: "pushfps-evidence-row"
+        visible: !quick.compact
+        label: qsTr("证据截图")
+        help: qsTr("使用采集卡或主机串流、画面在动时，最多每 20 秒把一组画面（两张真实帧、交给补帧的画面、补帧刚补出来的和最后显示的每一帧）正中间和左侧各一小块，按原始分辨率存到安装文件夹里的 logs\\evidence，最多保留 24 组（最多约 120 MB），旧的会被覆盖。用来查看准星和补出来的帧实际是什么样子。文件只留在这台电脑上，不会上传；由后台线程写入。录制屏幕、窗口或播放文件时不保存。每次尝试会让那一组画面多做几次小的拷贝，耗时记在日志 [hud-guard] 一行的 evidence…Ms 里")
+        hint: qsTr("只在这台电脑上保存小块画面，用来检查准星和补帧；不上传")
+        VSwitch {
+            objectName: "pushfps-evidence"
+            checked: veyra.preferences.pushEvidence !== false
+            onToggled: checked => veyra.setPreference("pushEvidence", checked)
+        }
+    }
 
     VRow {
         objectName: "pushfps-enhance-row"

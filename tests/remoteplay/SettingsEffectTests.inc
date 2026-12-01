@@ -262,3 +262,46 @@ TEST(driver_age_drift_is_not_a_queue){
     CHECK(queued.valid && std::fabs(queued.driftMsPerS) < 0.2 && queued.residualP95Ms > 15.0);
     CHECK(!pushDriverAgeFit({{0.0, 1.0}, {1.0, 2.0}}).valid);
 }
+
+// Stream "s13-hud": HUD Guard's own row (requested = its switch; applied / executing from the graph's state and the
+// compose counter; it cannot run without Live HUD Lock).
+TEST(settings_effect_hud_guard_row_follows_its_switch_the_lock_and_the_compose_counter) {
+    using namespace veyra::engine;
+    namespace T = settings_effect_tests;
+    auto f = T::his();
+    f.hudLockState = 1; f.hudLockComposes = 600; f.hudGuardWanted = true; f.hudGuardState = 1; f.hudGuardComposes = 600;
+    auto r = pushSettingsEffect(f);
+    CHECK(T::why(r, PushEffectSetting::HudGuard) == PushEffectWhy::Running && T::runs(r, PushEffectSetting::HudGuard));
+    CHECK(r[std::size_t(PushEffectSetting::HudGuard)].requested);
+    // Its switch off: the lock keeps running, the guard reads off and not requested.
+    f.hudGuardWanted = false; f.hudGuardState = 4; f.hudGuardComposes = 0;
+    r = pushSettingsEffect(f);
+    CHECK(T::why(r, PushEffectSetting::HudGuard) == PushEffectWhy::Off && !T::runs(r, PushEffectSetting::HudGuard) && !r[std::size_t(PushEffectSetting::HudGuard)].requested);
+    CHECK(T::why(r, PushEffectSetting::HudLock) == PushEffectWhy::Running && T::runs(r, PushEffectSetting::HudLock));
+    // The lock off: the guard is requested but cannot run, with the reason.
+    f.hudGuardWanted = true; f.hudLockState = 0; f.hudLockComposes = 0; f.hudGuardState = 0;
+    r = pushSettingsEffect(f);
+    CHECK(T::why(r, PushEffectSetting::HudGuard) == PushEffectWhy::NeedsHudLock && !T::runs(r, PushEffectSetting::HudGuard) && r[std::size_t(PushEffectSetting::HudGuard)].requested);
+    CHECK(pushEffectWhyName(PushEffectWhy::NeedsHudLock) == "needs-hud-lock" && !pushEffectWhyEffective(PushEffectWhy::NeedsHudLock));
+    // Could not start / restored by the legacy switch / asked but no compose counted yet (never shown as running).
+    f.hudLockState = 1; f.hudLockComposes = 600; f.hudGuardState = 2;
+    CHECK(T::why(pushSettingsEffect(f), PushEffectSetting::HudGuard) == PushEffectWhy::Unavailable);
+    f.hudGuardState = 3;   // review 1 SHOULD 5: a test switch keeps the earlier behaviour: said so, never "off" beside requested = on
+    CHECK(T::why(pushSettingsEffect(f), PushEffectSetting::HudGuard) == PushEffectWhy::RestoredBySwitch && !T::runs(pushSettingsEffect(f), PushEffectSetting::HudGuard));
+    CHECK(pushEffectWhyName(PushEffectWhy::RestoredBySwitch) == "restored-by-switch" && !pushEffectWhyEffective(PushEffectWhy::RestoredBySwitch));
+    f.hudGuardState = 4;
+    CHECK(T::why(pushSettingsEffect(f), PushEffectSetting::HudGuard) == PushEffectWhy::Off);
+    f.hudGuardState = 1; f.hudGuardComposes = 0;
+    r = pushSettingsEffect(f);
+    CHECK(T::why(r, PushEffectSetting::HudGuard) == PushEffectWhy::Unknown && !T::runs(r, PushEffectSetting::HudGuard));
+    f.playing = false;
+    CHECK(T::why(pushSettingsEffect(f), PushEffectSetting::HudGuard) == PushEffectWhy::NotPlaying);
+    // The line names the row, the state, the counter, the path and the mark rule.
+    f.playing = true; f.hudGuardComposes = 600; f.hudFastPath = true; f.hudMark = false;
+    const std::string line = pushSettingsEffectLine(f, "window");
+    CHECK(line.find(" hudGuard=on/run:running") != std::string::npos && line.find(" hudGuardState=1 hudGuardComposes=600 hudPath=fast hudMark=0 hudPreClean=0 hudCentreOnly=0") != std::string::npos);
+    // The window shown early takes the completed window's counter, as for the lock.
+    auto completed = f; completed.known = true; completed.revision = 7;
+    auto young = completed; young.realPresented = 2; young.hudGuardComposes = 0;
+    CHECK(pushEffectForDisplay(young, completed).hudGuardComposes == 600);
+}

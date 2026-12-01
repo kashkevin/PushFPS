@@ -338,6 +338,13 @@ veyra_add_compute_shader(veyra_shader_push_hud_guard_update PushHudGuardUpdate)
 veyra_add_compute_shader(veyra_shader_push_hud_guard_mask PushHudGuardMask)
 veyra_add_compute_shader(veyra_shader_push_hud_guard_clean PushHudGuardClean)
 veyra_add_compute_shader(veyra_shader_push_hud_guard_compose PushHudGuardCompose)
+# PushFPS Live HUD Lock + HUD Guard fast path (stream "s13-hud", pipeline/PushHudFastPass.h): plan, dispatch arguments, sparse compose, sparse pre-clean.
+veyra_add_compute_shader(veyra_shader_push_hud_plan PushHudPlan)
+veyra_add_compute_shader(veyra_shader_push_hud_args PushHudArgs)
+veyra_add_compute_shader(veyra_shader_push_hud_apply PushHudApply)
+veyra_add_compute_shader(veyra_shader_push_hud_clean_sparse PushHudCleanSparse)
+veyra_add_compute_shader(veyra_shader_push_hud_list PushHudList)
+veyra_add_compute_shader(veyra_shader_push_hud_vote PushHudVote)
 # PushFPS comparison clip, side-by-side layout (engine/RecordingCompare.cpp).
 veyra_add_compute_shader(veyra_shader_push_compare_sbs PushCompareSideBySide)
 veyra_add_compute_shader(veyra_shader_push_compare_vertical PushCompareVertical)
@@ -380,6 +387,11 @@ veyra_add_compute_shader(veyra_shader_flow_claim FlowClaim)
 veyra_add_compute_shader(veyra_shader_vfg_shot_change VfgShotChange)
 # TEST ONLY: the fake VFG's blend (TestVfgBackend, VEYRA_TEST_FAKE_VFG=1; CI's end-to-end engine test).
 veyra_add_compute_shader(veyra_shader_test_vfg_blend TestVfgBlend)
+veyra_add_compute_shader(veyra_shader_test_vfg_motion TestVfgMotion)   # TEST ONLY (stream "s13-turn": a stand-in with a motion limit)
+# PushFPS Turn assist (stream "s13-turn", pipeline/PushTurnAssistPass.h): estimate, aligned input, generated frame put back.
+veyra_add_compute_shader(veyra_shader_push_turn_estimate PushTurnEstimate)
+veyra_add_compute_shader(veyra_shader_push_turn_align PushTurnAlign)
+veyra_add_compute_shader(veyra_shader_push_turn_resolve PushTurnResolve)
 veyra_add_compute_shader(veyra_shader_rgb_nv12 RgbToNv12)
 
 # ---------------------------------------------------------------------------
@@ -449,6 +461,9 @@ add_library(veyra_pipeline STATIC
   src/pipeline/NisPass.cpp
   src/pipeline/PushHudLock.cpp
   src/pipeline/PushHudGuardPass.cpp
+  src/pipeline/PushHudFastPass.cpp
+  src/pipeline/PushEvidence.cpp
+  src/pipeline/PushTurnAssistPass.cpp
   src/pipeline/PushCleanPass.cpp
   src/pushflow/PushFlowBackend.cpp
   src/pipeline/SmaaLookupTables.cpp
@@ -593,7 +608,7 @@ add_executable(veyra_push_gpu_tests tests/integration/PushGpuTests.cpp src/engin
 target_compile_features(veyra_push_gpu_tests PRIVATE cxx_std_20)
 target_compile_options(veyra_push_gpu_tests PRIVATE /utf-8)
 target_link_libraries(veyra_push_gpu_tests PRIVATE veyra_pipeline)
-add_dependencies(veyra_push_gpu_tests veyra_shader_push_hud_lock_update veyra_shader_push_hud_lock_compose veyra_shader_push_hud_guard_change veyra_shader_push_hud_guard_update veyra_shader_push_hud_guard_mask veyra_shader_push_hud_guard_clean veyra_shader_push_hud_guard_compose veyra_shader_push_compare_sbs veyra_shader_push_compare_vertical veyra_shader_push_compare_raw veyra_shader_push_compare_overlay veyra_shader_push_layer_blend veyra_shader_push_canvas_convert veyra_shader_push_flow_pack veyra_shader_push_flow_unpack veyra_shader_push_flow_reconstruct veyra_shader_push_stream_change)
+add_dependencies(veyra_push_gpu_tests veyra_shader_push_hud_lock_update veyra_shader_push_hud_lock_compose veyra_shader_push_hud_guard_change veyra_shader_push_hud_guard_update veyra_shader_push_hud_guard_mask veyra_shader_push_hud_guard_clean veyra_shader_push_hud_guard_compose veyra_shader_push_hud_plan veyra_shader_push_hud_args veyra_shader_push_hud_apply veyra_shader_push_hud_clean_sparse veyra_shader_push_hud_list veyra_shader_push_hud_vote veyra_shader_push_compare_sbs veyra_shader_push_compare_vertical veyra_shader_push_compare_raw veyra_shader_push_compare_overlay veyra_shader_push_layer_blend veyra_shader_push_canvas_convert veyra_shader_push_flow_pack veyra_shader_push_flow_unpack veyra_shader_push_flow_reconstruct veyra_shader_push_stream_change)
 add_dependencies(veyra_push_gpu_tests veyra_shader_push_clean_sdr veyra_shader_push_clean_pq veyra_shader_scale_blit)
 add_dependencies(veyra_push_gpu_tests veyra_shader_push_video_overlay veyra_shader_push_frame_thumb veyra_shader_present_blit)   # present_blit: compiled by gpu-quick too (s12-pace area filter)
 
@@ -798,10 +813,11 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
 
   # veyra_sources: product input sources (Playbook R3/R7). MediaFileSource
   # composes veyra_media; no second decode implementation exists.
-  add_dependencies(veyra_pipeline veyra_shader_push_hud_lock_update veyra_shader_push_hud_lock_compose veyra_shader_push_hud_guard_change veyra_shader_push_hud_guard_update veyra_shader_push_hud_guard_mask veyra_shader_push_hud_guard_clean veyra_shader_push_hud_guard_compose veyra_shader_push_compare_sbs veyra_shader_push_compare_vertical veyra_shader_push_compare_raw veyra_shader_push_compare_overlay veyra_shader_push_layer_blend veyra_shader_push_canvas_convert veyra_shader_effect_exclusion veyra_shader_sr_resolve veyra_shader_nr_downsample veyra_shader_nr_residual veyra_shader_nr_temporal veyra_shader_nr_hold veyra_shader_nr_reuse_compose veyra_shader_nr_reuse_warp veyra_shader_flow_adapt veyra_shader_flow_refine veyra_shader_flow_fill veyra_shader_flow_claim veyra_shader_vfg_shot_change)
+  add_dependencies(veyra_pipeline veyra_shader_push_hud_lock_update veyra_shader_push_hud_lock_compose veyra_shader_push_hud_guard_change veyra_shader_push_hud_guard_update veyra_shader_push_hud_guard_mask veyra_shader_push_hud_guard_clean veyra_shader_push_hud_guard_compose veyra_shader_push_hud_plan veyra_shader_push_hud_args veyra_shader_push_hud_apply veyra_shader_push_hud_clean_sparse veyra_shader_push_hud_list veyra_shader_push_hud_vote veyra_shader_push_compare_sbs veyra_shader_push_compare_vertical veyra_shader_push_compare_raw veyra_shader_push_compare_overlay veyra_shader_push_layer_blend veyra_shader_push_canvas_convert veyra_shader_effect_exclusion veyra_shader_sr_resolve veyra_shader_nr_downsample veyra_shader_nr_residual veyra_shader_nr_temporal veyra_shader_nr_hold veyra_shader_nr_reuse_compose veyra_shader_nr_reuse_warp veyra_shader_flow_adapt veyra_shader_flow_refine veyra_shader_flow_fill veyra_shader_flow_claim veyra_shader_vfg_shot_change)
   # PushFPS experiment VEYRA_EXP_RP_STREAM_DEDUP: change of the decoded stream picture (pipeline/StreamChangePass.h).
   add_dependencies(veyra_pipeline veyra_shader_push_stream_change)
-  add_dependencies(veyra_pipeline veyra_shader_test_vfg_blend)   # TEST ONLY (TestVfgBackend)
+  add_dependencies(veyra_pipeline veyra_shader_test_vfg_blend veyra_shader_test_vfg_motion)   # TEST ONLY (TestVfgBackend)
+  add_dependencies(veyra_pipeline veyra_shader_push_turn_estimate veyra_shader_push_turn_align veyra_shader_push_turn_resolve)
   add_library(veyra_sources STATIC
     src/source/NativeCaptureSink.cpp
     src/source/MediaFileSource.cpp

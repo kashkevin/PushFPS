@@ -9,6 +9,10 @@
 #include "veyra/pipeline/PushCleanPass.h"
 #include "veyra/pipeline/PushHudLock.h"
 #include "veyra/pipeline/PushHudGuardPass.h"
+#include "veyra/pipeline/PushHudFastPass.h"
+#include "veyra/pipeline/PushHudSwitches.h"
+#include "veyra/pipeline/PushEvidence.h"
+#include "veyra/pipeline/PushTurnAssistPass.h"
 #include "veyra/pipeline/BeautyPass.h"
 #include "veyra/beauty/FaceTracker.h"
 #include "veyra/pipeline/NrInstance.h"
@@ -166,6 +170,7 @@ struct EnhanceGraphDesc {
     // DLSS-G performance mode (ngx/DlssgLite.h): DLSS frame generation only.
     bool dlssgLite=false;
     bool hudLock=false; // PushFPS Live HUD Lock (PushHudLock.h), graph frame generation only
+    bool turnAssist=false; // stream "s13-turn": dominant-motion pre-compensation around NVIDIA VFG (PushTurnAssistPass.h); off by default
     bool lowDelay=false; // Package 15 "Lower delay" row (EnhancementSettings::lowDelay): create the predicted-frame pass (initPredict)
     uint8_t clean=0; // PushFPS restoration (PushCleanPass.h): above 0 the stage exists; its strength is read live
     engine::ContentRate contentRate=engine::ContentRate::Transport;
@@ -757,6 +762,8 @@ public:
     void recordGpuTimings(){gpuTimer_.recordCompleted();}
     ID3D12Fence* contextFence() const;
     ID3D12Resource* baseReference(unsigned slot=0)const{return baseReferences_[slot%2].Get();}
+    // Stream "s13-lat": this graph reads the source-size pass's result as its work picture (no 1:1 copy); the [base-path] line says the same.
+    bool workCopyRemoved()const{return workAliasesSourcePost_;}
     ID3D12Resource* sourceReference(unsigned slot=0)const{return sourceReferences_[slot%2].Get();}
     ID3D12Resource* exclusionUi(unsigned slot)const{return exclusionUi_[slot%2].Get();}
     ID3D12Resource* unmaskedVideo(unsigned slot)const{return videoFrame_[slot%2].Get();}
@@ -803,7 +810,29 @@ public:
     // Stream "s12-hud" (review 2 SHOULD 4), beside hudLockState (whose values stay as they are): HUD Guard while the lock
     // runs: 0 the lock does not run, 1 running, 2 its pass could not be created (the lock runs as in Package 16),
     // 3 restored to Package 16 by VEYRA_TEST_RP_LEGACY_HUD_GUARD (or PACKAGE16).
-    int hudGuardState() const { if(!desc_.hudLock||!hudLock_)return 0; if(hudGuard_)return 1; return hudGuardLegacy_?3:2; }
+    // Stream "s13-hud": 4 = switched off (preference pushHudGuard): the lock runs alone.
+    int hudGuardState() const { if(!desc_.hudLock||!hudLock_)return 0; if(hudGuard_)return hudGuardOn_||realFrameIndex_==0?1:4; return hudGuardLegacy_?3:2; }
+    // Stream "s13-hud": the guard's compose dispatches recorded since the graph was built (as hudLockComposes), whether
+    // the fast path runs (PushHudFastPass.h; false: Package 17's order), whether the mark rule is in force.
+    uint64_t hudGuardComposes() const { return hudGuardComposes_; }
+    bool hudFastPath() const { return hudFast_!=nullptr; }
+    // Review 1 MUST 4 / SHOULD 4 (c): what the interface's hints follow. The last pair's generator input was pre-cleaned;
+    // the newest plan was restricted to the centre square (more pixels wanted a pre-clean than its budget).
+    bool hudPreCleaned() const { return hudGuardCleanedPair_; }
+    bool hudCentreOnly() const { return hudFast_&&hudGuardOn_&&hudFast_->restricted(); }
+    bool hudMarkApplied() const { return hudMarkOn_; }
+    // Stream "s13-turn": Turn assist as it actually runs: 0 not asked for, 1 its passes exist (pairs are offered to the
+    // estimate), 2 asked for but it could not be created on this PC (frame generation runs without it), 3 asked for but
+    // this frame generation is not NVIDIA VFG in the graph (nothing to assist).
+    int turnAssistState() const { if(!desc_.turnAssist)return 0; if(turnAssist_)return 1; return vfgBackend_?2:3; }
+    // Pairs offered to the estimate and generated frames written by its pass since the graph was built (CPU counters),
+    // and the pairs the estimate assisted (read back from the GPU some frames later).
+    uint64_t turnAssistPrepared() const { return turnAssist_?turnAssist_->prepared():0; }
+    uint64_t turnAssistWritten() const { return turnAssist_?turnAssist_->written():0; }
+    uint64_t turnAssistAssisted() const { return turnAssist_?turnAssist_->assisted():0; }
+    // Evidence (30 Nov 2026): pairs VFG's GPU shot-change test called a cut since the graph was built (their generated
+    // frames are copies of B); 0 for other generators.
+    uint64_t vfgGpuShotChangeCuts() const;
     // PushFPS experiment VEYRA_EXP_RP_STREAM_DEDUP (pipeline/StreamChangePass.h): how much a
     // hardware-decoded (D3D12VA, 8-bit NV12) picture differs from the one measured before it.
     // Called by the engine before it decides whether to keep the frame; waits for the GPU until
@@ -987,6 +1016,10 @@ private:
     uint8_t* mappedRgb_[2]={};
     size_t rgbPitch_=0;
     ComPtr<ID3D12Resource> workRgba_;
+    // Stream "s13-lat" (Package 18; EnhanceGraph::createResources and engine/PushStageCost.h): with a source-size pass and no upscaler the work picture IS
+    // that pass's result (no 1:1 copy per real frame); the work-size motion field is adapted only when something reads
+    // it; the extra GPU timestamps of [base-cost] / [enhance-cost]. Each has its PushLegacy.h part.
+    bool workAliasesSourcePost_=false,workFlowRead_=true,stageCost_=true;
     ComPtr<ID3D12Resource> videoSrInput_,videoSrOutput_;
     ComPtr<ID3D12Resource> srPrescaled_; // linear second-SR input: the double SR reduction of the first result
     ComPtr<ID3D12Resource> firstSrInput_,firstSrOutput_,firstSrLinear_;
@@ -997,6 +1030,8 @@ private:
     UINT secondSrFlowSet()const{return 4+UINT(nrInstances_.size());}
     UINT dlaaFlowSet(UINT index)const{return secondSrFlowSet()+1+index;}
     ComPtr<ID3D12Resource> videoHdrInput_,videoHdrOutput_;
+    // baseFlow_ (the motion adapted to the work size) is WRITTEN ONLY while workFlowRead_ is true: its readers are named
+    // in engine::pipeWorkFlowRead (PushPipelinePlan.h). Add a new reader there first (stream "s13-lat", review 1 S1).
     ComPtr<ID3D12Resource> residualRgba_,nrFlow_,baseFlow_;
     ComPtr<ID3D12Resource> preSrProtectionRgba_;
     ComPtr<ID3D12Resource> interNrProtectionRgba_;
@@ -1246,8 +1281,22 @@ private:
     ComPtr<ID3D12Resource> hudReal_[2];   // stream "s12-hud": private copies of the real frames for HUD Lock / Guard (D3D12_1047.md)
     std::unique_ptr<PushHudGuardPass> hudGuard_;   // stream "s12-hud": HUD Guard, part of Live HUD Lock (PushHudGuardPass.h)
     const char* hudGuardPreClean_="off-no-pair";  // why the last pair's generator input was or was not cleaned ([hud-guard])
+    std::unique_ptr<PushTurnAssistPass> turnAssist_;   // stream "s13-turn": only with VFG and EnhanceGraphDesc::turnAssist
+    bool turnPair_=false;                              // this pair's generator input is the aligned copy; its frames are written by the pass
     bool hudGuardLegacy_=false;                   // not created: the restoring switch (hudGuardState 3)
     bool hudGuardCleanedPair_=false;              // this pair's VFG input is the cleaned copy (never predicted then)
+    // Stream "s13-hud" (PushHudFastPass.h): the fast path (null: Package 17's order), the per-pass GPU timer, the
+    // switches as applied to the pair being recorded, where that pair's passes read its second real frame from, and the
+    // evidence crops (PushEvidence.h).
+    std::unique_ptr<PushHudFast> hudFast_;
+    PushHudTimer hudTimer_;
+    bool hudTimerReady_=false,hudGuardOn_=false,hudGuardWasOn_=false,hudGuardRestart_=false,hudGuardLastPair_=false,hudMarkOn_=false,hudCopiedEarly_=false;
+    uint64_t evidenceTriesLogged_=0;
+    PushHudFast::Source hudBSource_=PushHudFast::Video;
+    uint64_t hudGuardComposes_=0;
+    int64_t hudCostLogMs_=0;
+    std::unique_ptr<PushEvidence> evidence_;
+    unsigned evidenceGenerated_=0;
     // Stream "predict": created only when the "Lower delay" row (desc_.lowDelay) or VEYRA_EXP_RP_FG_SCHEDULE=onepredicted
     // asks for it and VFG can feed it (initPredict).
     std::unique_ptr<PushPredictPass> predict_;
@@ -1295,6 +1344,13 @@ private:
     void composeHudLock(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned heldParity);
     // HUD Guard's compose of a generated frame at time t between A = real[1 - parity] and B = real[parity] (after the lock's).
     void composeHudGuard(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t,unsigned source=0);
+    // Stream "s13-hud": the lock's and the guard's work on one generated frame, in the order that is in force (the fast
+    // path's one sparse pass, or Package 17's composes), timed; then the evidence crop of the finished frame.
+    // generatedIndex: 1 = the first generated frame shown of the pair (what the delay readout waits for).
+    enum class HudCompose { Interpolated, Reset, Predicted };
+    void composeHud(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t,HudCompose kind,unsigned generatedIndex);
+    // The fast path's learning list of a real frame, after the pair's generated frames (false: a list could not be had).
+    bool learnHud(uint32_t& slot,unsigned parity,bool reset);
     // Double SR first passes on DLSS SR / FSR (the final pass keeps the members above).
     std::unique_ptr<ngx::DlssSrBackend> firstDlssSrBackend_;
     std::unique_ptr<gfx::FsrSrBackend> firstFsrSrBackend_;

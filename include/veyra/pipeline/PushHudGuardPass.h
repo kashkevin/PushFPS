@@ -23,6 +23,7 @@ namespace veyra::pipeline {
 class PushHudGuardPass {
 public:
     static constexpr UINT kConstants = 16;
+    static constexpr UINT kUpdateConstants = 24;   // the state pass also carries the mark rule's values
     static constexpr unsigned kMaxGenerated = 32;
     static constexpr unsigned kHeld = 2;   // compose source "both from the predicted frame's held copy of B"
     // Bytes the guard's textures take at a size (change 2 + state 4 + mask 1, cleaned copy 4 with the pre-clean): the
@@ -53,21 +54,38 @@ public:
     // Reads the newest completed counters (no wait) and, at most once a second, logs the [hud-guard] line. gpuMs: the
     // HudGuard stage of the newest timed frame (< 0 unknown); preCleanState: whether the last pair's generator input
     // was cleaned, and why not.
-    void report(uint64_t completedFence, double gpuMs, const char* preCleanState);
+    // extra (stream "s13-hud"): appended to the line (the per-pass GPU times and the path's state).
+    void report(uint64_t completedFence, double gpuMs, const char* preCleanState, const std::string& extra = {});
+    // Stream "s13-hud": the fast path's sparse passes count as this guard's cleans and composes in the line.
+    void countFast(unsigned cleans, unsigned composes) { cleans_ += cleans; composes_ += composes; }
+    // Whether the next report() writes the line (one a second): the caller builds `extra` only then.
+    bool reportDue() const;
+    // The mark rule on or off, live (PushHudGuardParams::mark; preference pushHudGuardMark).
+    // Switched on, its running means start from zero with the next update (they were not kept up while it was off).
+    void setMark(bool on) { if (on && !params_.mark) clearMeans_ = true; params_.mark = on; }
     const PushHudGuardParams& params() const { return params_; }   // as used for this output mode
     ID3D12Resource* state() const { return state_.Get(); }
     ID3D12Resource* mask() const { return mask_.Get(); }
+    // Stream "s13-hud": the mark rule's running means (window-sized; exists always, written only with rules.mark) and
+    // the window (the markWindow square at the exact centre, clipped to the picture).
+    ID3D12Resource* accumulated() const { return acc_.Get(); }
+    uint32_t windowX() const { return winX_; }
+    uint32_t windowY() const { return winY_; }
+    uint32_t windowWidth() const { return winW_; }
+    uint32_t windowHeight() const { return winH_; }
+    uint64_t updates() const { return updatesTotal_; }
     std::string describe() const;
     // What the last completed readback said (tests and the line).
     PushHudGuardCounts lastCounts() const { return lastCounts_; }
 
 private:
-    uint32_t width_ = 0, height_ = 0, tilesX_ = 0, tilesY_ = 0;
+    uint32_t width_ = 0, height_ = 0, tilesX_ = 0, tilesY_ = 0, winX_ = 0, winY_ = 0, winW_ = 1, winH_ = 1;
     unsigned outputMode_ = 0, generatedCount_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     PushHudGuardParams params_{};
     ComputePass change_pass_, update_pass_, mask_pass_, clean_pass_, compose_pass_;
-    ComPtr<ID3D12Resource> change_, tiles_, state_, mask_, cleaned_, counters_, readback_;
+    ComPtr<ID3D12Resource> change_, tiles_, state_, mask_, cleaned_, counters_, readback_, acc_;
+    uint64_t updatesTotal_ = 0;
     ID3D12Resource* real_[3]{};
     ID3D12Resource* generated_[kMaxGenerated]{};
     static constexpr unsigned kReadbackSlots = 4;
@@ -77,6 +95,7 @@ private:
     PushHudGuardCounts lastCounts_{};
     uint64_t updates_ = 0, cleans_ = 0, composes_ = 0;
     int64_t lastReportMs_ = 0;
+    bool clearMeans_ = false;
 };
 
 }  // namespace veyra::pipeline

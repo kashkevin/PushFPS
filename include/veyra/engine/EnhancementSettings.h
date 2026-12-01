@@ -489,6 +489,10 @@ struct EnhancementSettings {
     // PushFPS "实时 HUD 锁定": a per-pixel HUD mask found every frame, kept out of
     // frame generation (pipeline/PushHudLock.h).
     bool hudLock=false;
+    // Stream "s13-turn" "转向辅助" (Turn assist, pipeline/PushTurnAssist.h): the picture's common shift between two real
+    // frames is taken out before NVIDIA VFG sees the pair and put back into each generated frame. Off by default (it
+    // changes how frames are made and is unproven on NVIDIA's generator); its passes exist only while it is on with VFG.
+    bool turnAssist=false;
     // Package 15 "Lower delay" (engine/PushLowDelay.h, pref pushLowDelay): the predicted-frame pass exists in the graph
     // while it is on with VFG at 3X (lowDelayShapesGraph), so switching it there rebuilds the graph; the engine reads the
     // row itself once a pair (pushLowDelayShared). A global control kept in shell preferences. Package 16: the bridge
@@ -576,6 +580,7 @@ struct EnhancementSettings {
             active.fgMotionRefine=defaults.fgMotionRefine;
         if(!(multiplier>1&&frameGenerationBackend==FrameGenerationBackend::Dlss))active.dlssgLite=defaults.dlssgLite;
         if(!(multiplier>1&&frameGenerationBackend==FrameGenerationBackend::Vfg))active.vfgAutoRegulate=defaults.vfgAutoRegulate;
+        if(!(multiplier>1&&frameGenerationBackend==FrameGenerationBackend::Vfg))active.turnAssist=defaults.turnAssist;   // VFG only
         return active;
     }
     bool sameActiveVideoParameters(const EnhancementSettings& other) const {

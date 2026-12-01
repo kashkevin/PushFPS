@@ -177,6 +177,21 @@ struct PushSmoothConfig {
     double highLoad = 0.92;                    // predicted GPU time / pair interval above this: trouble
     double lowLoad = 0.75;                     // the level above predicted under this: room to step up
     double rejectedShare = 0.10;               // more than 10 % of the tick's pairs rejected by admission: trouble
+    // Package 18 (stream "s13-lat"): a capture stall is not GPU trouble. A tick that holds a pair of a capture-card stall
+    // (PushSmoothInput::captureStall, from PushSmoothCardStall: the card's own callback more than 3 intervals late, its
+    // burst, one grace pair), or that begins within stallQuiet100ns of one (1 s: the window the base cost's P95 is taken
+    // over, FgRecoveryBudget.h; about 30 pairs at 30 FPS), is neither trouble nor calm: the trouble count stays as it is
+    // and the calm run for a step up starts again. 0 = Package 17 (every tick counts).
+    // Bounded (review 1 MUST 2, review 2 NEW-M1): at most stallQuietMaxTicks undecided ticks (3 s; his worst burst was
+    // 1.5 s of stall + the 1 s after it) until stallDecideTicks ticks in a row have decided; a decided tick between two
+    // quiet runs does not start the count again (it did in the first bounded version: 2 card gaps every 46 pairs held 3X
+    // for 367 pairs). After 12 undecided ticks the next 4 decide as in Package 17 whatever the capture does. Every tick
+    // that decides under a real overload is trouble, so the mode steps down within 12 + 4 ticks = 4 s plus the tick in
+    // progress: at most 4 x Package 17's pairs (132 at 30 FPS; unit test with every card-gap pattern of review 1 and 2),
+    // even when the card stalls all the time.
+    std::int64_t stallQuiet100ns = 10000000;
+    unsigned stallQuietMaxTicks = 12;
+    unsigned stallDecideTicks = 4;
 };
 
 // GPU time of one generation group by how many frames it generates (multiplier - 1), kept per level as a low-weight
@@ -188,15 +203,38 @@ struct PushSmoothConfig {
 // into the interpolated level; while the predicted schedule runs (preferPredicted(true), set by the engine from
 // PushLowDelaySchedule::active()) the level's prediction is the predicted pairs' time when measured, otherwise the
 // interpolated one. Nothing is recorded there and nothing changes with the row off (preferPredicted stays false).
+// Package 18 (stream "s13-lat", the owner's log of 30 Nov 2026): a level's cost was kept for ever while another level
+// ran. At 19:30:39 a capture stall doubled the GPU spans, Smoothness Mode stepped 3X -> 2X, and 3X's cost, an average
+// taken in the stall, stayed in the model: the step back up needs a predicted 3X load under 0.75, and
+// (11.7 + 10.9 + 1.05) / 33.3 = 0.71 left room for only 1.4 ms of inflation, so the mode sat at 2X until a graph rebuild
+// cleared the costs 23 s later. Now, with a clock (setClock, once per pair by the engine; without one nothing changes):
+// a level not measured for kStale100ns while another level IS being measured is predicted as the smaller of its old
+// value and the estimate from the fresh levels (the same estimate an unmeasured level gets). It never raises a cost.
+// One retry only: a level that trouble lowered a second time (noteStepDown) keeps its measured value until reset()
+// (a new settings revision), as in Package 17, so a level that really is too dear is not tried again and again.
 class PushSmoothCostModel {
 public:
     static constexpr unsigned kLevels = 32;
+    static constexpr std::int64_t kStale100ns = 30000000;   // 3 s without a sample of its own
     PushSmoothCostModel() { reset(); }
-    void reset() { ms_.fill(-1.0); predictedMs_.fill(-1.0); }
+    void reset() { ms_.fill(-1.0); predictedMs_.fill(-1.0); at_.fill(0); falls_.fill(0); }
+    void setClock(std::int64_t now100ns) { now_ = now100ns; }
     void record(unsigned generated, double ms) {
         if (generated == 0 || generated >= kLevels || !std::isfinite(ms) || ms < 0) return;
         double& c = ms_[generated];
         c = c >= 0 ? c + 0.1 * (ms - c) : ms;
+        at_[generated] = now_;
+    }
+    // Sustained trouble lowered the multiplier from the level that generates `generated` frames a pair.
+    void noteStepDown(unsigned generated) {
+        if (generated > 0 && generated < kLevels && falls_[generated] < 255) ++falls_[generated];
+    }
+    bool fresh(unsigned generated) const {
+        return generated < kLevels && ms_[generated] >= 0 && (now_ <= 0 || at_[generated] <= 0 || now_ - at_[generated] <= kStale100ns);
+    }
+    // The old value of a stale level may be lowered to the fresh levels' estimate (see above).
+    bool refreshable(unsigned generated) const {
+        return generated > 0 && generated < kLevels && ms_[generated] >= 0 && !fresh(generated) && falls_[generated] < 2;
     }
     void recordPredicted(unsigned generated, double ms) {
         if (generated == 0 || generated >= kLevels || !std::isfinite(ms) || ms < 0) return;
@@ -211,10 +249,20 @@ public:
         if (generated == 0) return 0.0;
         if (generated >= kLevels) return -1.0;
         if (preferPredicted_ && predictedMs_[generated] >= 0) return predictedMs_[generated];
+        if (refreshable(generated)) {
+            const double estimate = fromOthers(generated, true);
+            return estimate >= 0 ? std::min(ms_[generated], estimate) : ms_[generated];
+        }
         if (ms_[generated] >= 0) return ms_[generated];
-        unsigned first = 0, second = 0;   // the two measured levels nearest to `generated`
+        return fromOthers(generated, false);
+    }
+
+private:
+    // The estimate from the two measured levels nearest to `generated` (freshOnly: among the fresh ones). -1: none.
+    double fromOthers(unsigned generated, bool freshOnly) const {
+        unsigned first = 0, second = 0;
         for (unsigned j = 1; j < kLevels; ++j) {
-            if (ms_[j] < 0) continue;
+            if (j == generated || ms_[j] < 0 || (freshOnly && !fresh(j))) continue;
             const auto distance = [generated](unsigned level) { return level > generated ? level - generated : generated - level; };
             if (!first || distance(j) < distance(first)) { second = first; first = j; }
             else if (!second || distance(j) < distance(second)) second = j;
@@ -226,9 +274,10 @@ public:
         const double fixed = std::max(0.0, ms_[lo] - perFrame * double(lo));
         return fixed + perFrame * double(generated);
     }
-
-private:
     std::array<double, kLevels> ms_{}, predictedMs_{};
+    std::array<std::int64_t, kLevels> at_{};      // when each level was last measured (the engine's clock; 0 = no clock)
+    std::array<std::uint8_t, kLevels> falls_{};   // step-downs from each level since reset()
+    std::int64_t now_ = 0;
     bool preferPredicted_ = false;
 };
 
@@ -244,6 +293,7 @@ struct PushSmoothInput {
     double blitMs = 0;             // presenter's blit P95
     std::uint64_t admitted = 0, rejected = 0;  // cumulative admission counts of this session
     std::int64_t now100ns = 0;
+    bool captureStall = false;     // Package 18: this pair belongs to a capture-card stall (PushSmoothStall.h; never the engine's own lag)
 };
 struct PushSmoothDecision {
     unsigned multiplier = 0;       // to use for this pair (0 = the mode does not apply: keep the existing rules)
@@ -292,6 +342,7 @@ public:
     PushSmoothReason reason() const { return reason_; }
     std::uint64_t stepDowns() const { return stepDowns_; }
     std::uint64_t stepUps() const { return stepUps_; }
+    std::uint64_t quietTicks() const { return quietTicks_; }   // ticks left undecided because of a capture stall
 
     PushSmoothDecision update(const PushSmoothInput& in) {
         PushSmoothDecision d;
@@ -341,6 +392,10 @@ public:
             } else {
                 pendingUp_ = 0;
             }
+            if (c_.stallQuiet100ns > 0) {
+                if (in.captureStall) quietUntil_ = in.now100ns + c_.stallQuiet100ns;
+                if (in.captureStall || in.now100ns < quietUntil_) quietTick_ = true;
+            }
             if (in.now100ns - lastTick_ >= c_.tick100ns) tick(d, in, want, floorM);
         }
         if (capFor_[want] >= want) capFor_[want] = 0;   // the GPU limit no longer binds
@@ -383,6 +438,17 @@ private:
         lastAdmitted_ = in.admitted;
         lastRejected_ = in.rejected;
         const std::uint64_t pairs = admitted + rejected;
+        // Package 18: a tick with a capture-stall pair, or within a second of one, decides nothing (its rejected pairs and
+        // the base cost's inflated P95 are the stall's, at any multiplier): the trouble count stays, the calm run for a
+        // step up starts again. Bounded: after stallQuietMaxTicks undecided ticks the next stallDecideTicks ticks decide
+        // normally, stall or not; the undecided count starts again only after stallDecideTicks decided ticks in a row.
+        if (quietTick_) {
+            quietTick_ = false;
+            decidedRun_ = 0;
+            if (!decideLeft_ && quietRun_ < c_.stallQuietMaxTicks) { ++quietRun_; ++quietTicks_; okSince_ = 0; return; }
+            if (!decideLeft_) decideLeft_ = c_.stallDecideTicks;
+        } else if (!decideLeft_ && ++decidedRun_ >= c_.stallDecideTicks) quietRun_ = 0;
+        if (decideLeft_ && --decideLeft_ == 0) quietRun_ = 0;
         const bool rejecting = pairs >= 4 && double(rejected) > c_.rejectedShare * double(pairs);
         const double load = pushSmoothLoad(applied_, in.contentFps, in.baseMs, in.costs, in.blitMs);
         const bool heavy = load > c_.highLoad;
@@ -423,7 +489,10 @@ private:
     unsigned applied_ = 0, lastWant_ = 0, troubleTicks_ = 0, pendingUp_ = 0;
     PushSmoothReason reason_ = PushSmoothReason::Off;
     std::int64_t lastTick_ = 0, okSince_ = 0, lastDown_ = 0, pendingSince_ = 0;
-    std::uint64_t lastAdmitted_ = 0, lastRejected_ = 0, stepDowns_ = 0, stepUps_ = 0;
+    std::uint64_t lastAdmitted_ = 0, lastRejected_ = 0, stepDowns_ = 0, stepUps_ = 0, quietTicks_ = 0;
+    std::int64_t quietUntil_ = 0;
+    unsigned quietRun_ = 0, decideLeft_ = 0, decidedRun_ = 0;
+    bool quietTick_ = false;
 };
 
 // --- process-wide state between the interface and the engine ------------------------------------------------

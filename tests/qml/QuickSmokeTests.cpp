@@ -79,6 +79,7 @@ QtObject {
     property bool fgAdaptive: false
     property bool pacingRepair: false
     property bool hudLock: false
+    property bool turnAssist: false
     property int contentRate: 0
     property string version: ""
     property var nvidiaVrrProfile: null

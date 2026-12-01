@@ -26,6 +26,7 @@ constexpr unsigned kOutputs=2*(FrameBatch::Capacity-1);   // as VfgBackend
 constexpr unsigned kShotChangeConstants=12;                 // VfgShotChange.hlsl cbuffer
 constexpr UINT64 kShotChangeBytes=256;
 constexpr unsigned kBlendConstants=6;                       // TestVfgBlend.hlsl cbuffer
+constexpr unsigned kMotionConstants=8;                      // TestVfgMotion.hlsl cbuffer (stream "s13-turn")
 constexpr unsigned kLists=kOutputs+2;                       // command lists of the fake queue, reused in turn
 void transition(D3D12_RESOURCE_BARRIER& barrier,ID3D12Resource* resource,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
     barrier={};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;barrier.Transition={resource,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
@@ -49,6 +50,13 @@ struct TestVfgBackend::Impl {
     uint64_t bytes=0;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,2> inputs;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,kOutputs> outputs;
+    Microsoft::WRL::ComPtr<ID3D12Resource> alignedInput;   // stream "s13-turn": as VfgBackend's
+    // VEYRA_TEST_FAKE_VFG_MOTION_LIMIT (0: the plain blend): the pixels of horizontal motion the stand-in follows.
+    unsigned motionLimit=0;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> motionRoot;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> motionPso;
+    Microsoft::WRL::ComPtr<ID3D12Resource> cutReadback;
+    const uint32_t* cutCounts=nullptr;unsigned cutSlot=0;
     // producer: signalled by the graph's queue when this pair's inputs are copied (as VfgBackend's);
     // completion: signalled by the fake queue when the generated frame is written (the graph's queue waits for it).
     Microsoft::WRL::ComPtr<ID3D12Fence> producer,completion,listFence;
@@ -71,7 +79,7 @@ struct TestVfgBackend::Impl {
     uint64_t signalValue=0,inputRevision=0,pairProducerValue=0,pairProducerRevision=0;
     std::chrono::steady_clock::time_point lastEnd{},nextStatLog{};
     double statProducerMs=0,statCostMs=0;uint64_t statJobs=0;
-    struct Job {unsigned parity,sub,multiplier;bool reset;uint64_t value,wait;bool alone;double costMs;std::chrono::steady_clock::time_point queued;};
+    struct Job {unsigned parity,sub,multiplier;bool reset;uint64_t value,wait;bool alone;double costMs;std::chrono::steady_clock::time_point queued;bool aligned=false;};
     std::array<std::atomic<VfgBackend::SubmissionState>,kOutputs> states{};
     std::atomic<bool> failed=false,predictRefused=false;
     std::atomic<uint64_t> runs=0,refusals=0,aloneRuns=0;
@@ -139,8 +147,17 @@ struct TestVfgBackend::Impl {
         list->Dispatch(1,1,1);
         transition(barriers[0],current,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         transition(barriers[1],previous,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
-        transition(barriers[2],cutResults.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PREDICATION);
-        list->ResourceBarrier(UINT(barriers.size()),barriers.data());cutState=D3D12_RESOURCE_STATE_PREDICATION;
+        if(cutReadback){   // as VfgBackend: the running cut count into the next read-back slot
+            transition(barriers[2],cutResults.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(UINT(barriers.size()),barriers.data());
+            list->CopyBufferRegion(cutReadback.Get(),UINT64(cutSlot)*4,cutResults.Get(),48,4);cutSlot=(cutSlot+1)%4;
+            transition(barriers[2],cutResults.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PREDICATION);
+            list->ResourceBarrier(1,&barriers[2]);
+        }else{
+            transition(barriers[2],cutResults.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PREDICATION);
+            list->ResourceBarrier(UINT(barriers.size()),barriers.data());
+        }
+        cutState=D3D12_RESOURCE_STATE_PREDICATION;
     }
     // The fake "Run": the blend on the fake queue, then completion. A refused request writes nothing and only signals.
     bool runJob(const Job& job,bool refuse){
@@ -150,10 +167,14 @@ struct TestVfgBackend::Impl {
         if(!hr(allocators[index]->Reset(),"allocator Reset")||!hr(list->Reset(allocators[index].Get(),nullptr),"list Reset"))return false;
         if(!refuse){
             // Buffers promote from COMMON implicitly and decay back after the list: no explicit barriers (as CUDA's use).
-            const std::array<uint32_t,kBlendConstants> constants={width,height,footprint.Footprint.RowPitch,format==DXGI_FORMAT_R10G10B10A2_UNORM?1u:0u,job.sub,job.multiplier};
-            auto* a=inputs[job.reset?job.parity:1-job.parity].Get();auto* b=inputs[job.parity].Get();
-            list->SetComputeRootSignature(blendRoot.Get());list->SetPipelineState(blendPso.Get());
-            list->SetComputeRoot32BitConstants(0,kBlendConstants,constants.data(),0);
+            // The last two constants are read by TestVfgMotion.hlsl only (the limit; a mean luma difference of 2 codes).
+            const std::array<uint32_t,kMotionConstants> constants={width,height,footprint.Footprint.RowPitch,format==DXGI_FORMAT_R10G10B10A2_UNORM?1u:0u,job.sub,job.multiplier,motionLimit,2u};
+            auto* a=inputs[job.reset?job.parity:1-job.parity].Get();
+            // Stream "s13-turn": an aligned pair's second input, as the real backend binds it (never on a reset).
+            auto* b=job.aligned&&!job.reset&&alignedInput?alignedInput.Get():inputs[job.parity].Get();
+            const bool motion=motionLimit>0&&motionPso;
+            list->SetComputeRootSignature(motion?motionRoot.Get():blendRoot.Get());list->SetPipelineState(motion?motionPso.Get():blendPso.Get());
+            list->SetComputeRoot32BitConstants(0,motion?kMotionConstants:kBlendConstants,constants.data(),0);
             list->SetComputeRootShaderResourceView(1,a->GetGPUVirtualAddress());
             list->SetComputeRootShaderResourceView(2,b->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(3,outputs[job.parity+2*(job.sub-1)]->GetGPUVirtualAddress());
@@ -215,7 +236,7 @@ struct TestVfgBackend::Impl {
         pairProducerValue=sub==1?value:0;pairProducerRevision=inputRevision;
         return value;
     }
-    bool handoff(unsigned parity,unsigned sub,unsigned multiplier,bool reset,bool alone){
+    bool handoff(unsigned parity,unsigned sub,unsigned multiplier,bool reset,bool alone,bool aligned){
         const unsigned slot=parity+2*(sub-1);
         std::lock_guard lock(jobsMutex);
         if(stopping||failed.load()||outstanding>=kOutputs){log::error("vfg","TEST-ONLY fake VFG: bounded submission rejected; no GPU wait queued");return false;}
@@ -224,7 +245,7 @@ struct TestVfgBackend::Impl {
         if(!waitValue)return false;
         orderInPair=inputRevision!=lastJobRevision?0u:orderInPair+1;lastJobRevision=inputRevision;
         const double cost=alone?(aloneCostMs>=0?aloneCostMs:costFirstMs):orderInPair==0?costFirstMs:costLaterMs;
-        jobs.push_back({parity,sub,multiplier,reset,value,waitValue,alone,cost,std::chrono::steady_clock::now()});
+        jobs.push_back({parity,sub,multiplier,reset,value,waitValue,alone,cost,std::chrono::steady_clock::now(),aligned});
         if(!hr(context->directQueue()->Wait(completion.Get(),value),"queue wait completion")){jobs.pop_back();return false;}
         // The real synchronous path knows the verdict when generate() returns; the fake's refusal is decided by the switch.
         states[slot].store(asynchronous?VfgBackend::SubmissionState::Pending:
@@ -245,7 +266,7 @@ bool TestVfgBackend::requested(){
 TestVfgBackend::TestVfgBackend():impl_(std::make_unique<Impl>()){}
 TestVfgBackend::~TestVfgBackend(){shutdown();}
 
-bool TestVfgBackend::initialize(gfx::D3D12DeviceContext& context,unsigned width,unsigned height,DXGI_FORMAT format,unsigned multiplier,unsigned quality,bool asynchronousSubmission){
+bool TestVfgBackend::initialize(gfx::D3D12DeviceContext& context,unsigned width,unsigned height,DXGI_FORMAT format,unsigned multiplier,unsigned quality,bool asynchronousSubmission,bool alignedInput){
     shutdown();
     auto& p=*impl_;
     if(!width||!height||multiplier<2||multiplier>FrameBatch::Capacity||(format!=DXGI_FORMAT_R8G8B8A8_UNORM&&format!=DXGI_FORMAT_R10G10B10A2_UNORM)){
@@ -267,6 +288,8 @@ bool TestVfgBackend::initialize(gfx::D3D12DeviceContext& context,unsigned width,
     p.bytes=uint64_t(p.footprint.Footprint.RowPitch)*height;
     for(auto& input:p.inputs)if(!p.buffer(input,p.bytes,false))return false;
     for(unsigned i=0;i<2*(multiplier-1);++i)if(!p.buffer(p.outputs[i],p.bytes,true))return false;
+    if(alignedInput&&!p.buffer(p.alignedInput,p.bytes,true))return false;
+    {wchar_t limit[8]{};const DWORD n=GetEnvironmentVariableW(L"VEYRA_TEST_FAKE_VFG_MOTION_LIMIT",limit,8);if(n&&n<8)p.motionLimit=unsigned(std::clamp(_wtoi(limit),0,64));}
     auto* device=context.device();
     D3D12_COMMAND_QUEUE_DESC queueDesc{};queueDesc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
     if(!hr(device->CreateCommandQueue(&queueDesc,IID_PPV_ARGS(&p.queue)),"CreateCommandQueue")||
@@ -280,17 +303,28 @@ bool TestVfgBackend::initialize(gfx::D3D12DeviceContext& context,unsigned width,
            !hr(p.lists[i]->Close(),"initial Close"))return false;
     }
     if(!p.rootSignature(kBlendConstants,p.blendRoot)||!p.pipeline("TestVfgBlend.dxil",p.blendRoot.Get(),p.blendPso))return false;
+    if(p.motionLimit&&(!p.rootSignature(kMotionConstants,p.motionRoot)||!p.pipeline("TestVfgMotion.dxil",p.motionRoot.Get(),p.motionPso)))return false;
     if(p.gpuShotChange){
         if(!p.rootSignature(kShotChangeConstants,p.cutRoot)||!p.pipeline("VfgShotChange.dxil",p.cutRoot.Get(),p.cutPso)||
            !p.buffer(p.cutResults,kShotChangeBytes,true))return false;
         p.cutState=D3D12_RESOURCE_STATE_COMMON;
     }
+    if(p.gpuShotChange&&alignedInput){   // as VfgBackend: the cut count is read back only with Turn assist on (review 1 S2)
+        D3D12_HEAP_PROPERTIES readHeap{};readHeap.Type=D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC readDesc{};readDesc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;readDesc.Width=16;readDesc.Height=1;
+        readDesc.DepthOrArraySize=1;readDesc.MipLevels=1;readDesc.SampleDesc.Count=1;readDesc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if(SUCCEEDED(device->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&readDesc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&p.cutReadback)))){
+            void* mapped=nullptr;
+            if(SUCCEEDED(p.cutReadback->Map(0,nullptr,&mapped))&&mapped)p.cutCounts=static_cast<const uint32_t*>(mapped);
+            else p.cutReadback.Reset();
+        }
+    }
     try{p.worker=std::thread([&p]{p.work();});}
     catch(...){log::error("vfg","TEST-ONLY fake VFG: worker creation failed");return false;}
     p.ready=true;
     log::warn("vfg",std::format("TEST-ONLY fake VFG (VEYRA_TEST_FAKE_VFG=1): no NVIDIA model, no CUDA; generated frames are linear blends of A and B "
-        "after costMs={:.2f}/{:.2f} (first/later request of a pair; alone {:.2f}) on its own D3D12 queue; size={}x{} format={} multiplier={} quality={} shotChange={} submission={} rejectAlone={} backToBack={}",
-        p.costFirstMs,p.costLaterMs,p.aloneCostMs>=0?p.aloneCostMs:p.costFirstMs,width,height,unsigned(format),multiplier,quality,p.gpuShotChange?"gpu-pair-test":"none",p.asynchronous?"bounded worker":"graph owner",p.rejectAlone,p.backToBack));
+        "after costMs={:.2f}/{:.2f} (first/later request of a pair; alone {:.2f}) on its own D3D12 queue; size={}x{} format={} multiplier={} quality={} shotChange={} submission={} rejectAlone={} backToBack={} motionLimitPx={} alignedInput={}",
+        p.costFirstMs,p.costLaterMs,p.aloneCostMs>=0?p.aloneCostMs:p.costFirstMs,width,height,unsigned(format),multiplier,quality,p.gpuShotChange?"gpu-pair-test":"none",p.asynchronous?"bounded worker":"graph owner",p.rejectAlone,p.backToBack,p.motionLimit,p.alignedInput?1:0));
     return true;
 }
 bool TestVfgBackend::created()const{return impl_->ready;}
@@ -307,17 +341,17 @@ bool TestVfgBackend::capture(ID3D12GraphicsCommandList* list,ID3D12Resource* tex
     else{std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(1,&barrier);}
     ++p.inputRevision;return true;
 }
-bool TestVfgBackend::generate(unsigned parity,unsigned sub,unsigned multiplier,bool reset,bool fast,bool alone){
+bool TestVfgBackend::generate(unsigned parity,unsigned sub,unsigned multiplier,bool reset,bool fast,bool alone,bool aligned){
     (void)fast;   // no second model: fastReady() is false, the graph never asks for it
     auto& p=*impl_;if(!p.ready||p.failed.load()||parity>1||multiplier<2||multiplier>p.maxMultiplier||sub<1||sub>=multiplier)return false;
-    return p.handoff(parity,sub,multiplier,reset,alone);
+    return p.handoff(parity,sub,multiplier,reset,alone,aligned);
 }
 bool TestVfgBackend::takePredictRefused(){return impl_->predictRefused.exchange(false);}
 VfgBackend::SubmissionState TestVfgBackend::submissionState(unsigned slot)const{
     return slot<kOutputs?impl_->states[slot].load():VfgBackend::SubmissionState::Failed;
 }
 // Identical to VfgBackend::copyOutput (the same predicated choice on the shot-change result).
-bool TestVfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned slot){
+bool TestVfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned slot,VfgOutputWriter* writer){
     auto& p=*impl_;if(!p.ready||!list||!texture||slot>=2*(p.maxMultiplier-1))return false;
     const auto desc=texture->GetDesc();if(desc.Width!=p.width||desc.Height!=p.height||desc.Format!=p.format)return false;
     auto* buffer=p.outputs[slot].Get();
@@ -330,9 +364,10 @@ bool TestVfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* 
         std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(1,&barrier);return true;
     }
     auto* current=p.inputs[slot%2].Get();
+    const D3D12_RESOURCE_STATES readState=writer?D3D12_RESOURCE_STATE_COPY_SOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:D3D12_RESOURCE_STATE_COPY_SOURCE;
     std::array<D3D12_RESOURCE_BARRIER,3> barriers{};UINT count=2;
-    transition(barriers[0],buffer,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transition(barriers[1],current,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition(barriers[0],buffer,D3D12_RESOURCE_STATE_COMMON,readState);
+    transition(barriers[1],current,D3D12_RESOURCE_STATE_COMMON,readState);
     if(p.cutState!=D3D12_RESOURCE_STATE_PREDICATION){
         transition(barriers[2],p.cutResults.Get(),p.cutState,D3D12_RESOURCE_STATE_PREDICATION);count=3;p.cutState=D3D12_RESOURCE_STATE_PREDICATION;
     }
@@ -340,13 +375,19 @@ bool TestVfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* 
     const UINT64 flag=(slot%2)*8;
     list->SetPredication(p.cutResults.Get(),flag,D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    const bool written=!writer||writer->write(list,texture,slot,buffer,current);   // as VfgBackend: after the plain copy, before a cut's copy of B; a refusal fails
     src.pResource=current;
     list->SetPredication(p.cutResults.Get(),flag,D3D12_PREDICATION_OP_EQUAL_ZERO);
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
     list->SetPredication(nullptr,0,D3D12_PREDICATION_OP_EQUAL_ZERO);
-    transition(barriers[0],buffer,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
-    transition(barriers[1],current,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
-    list->ResourceBarrier(2,barriers.data());return true;
+    transition(barriers[0],buffer,readState,D3D12_RESOURCE_STATE_COMMON);
+    transition(barriers[1],current,readState,D3D12_RESOURCE_STATE_COMMON);
+    list->ResourceBarrier(2,barriers.data());return written;
+}
+ID3D12Resource* TestVfgBackend::alignedBuffer()const{return impl_->ready?impl_->alignedInput.Get():nullptr;}
+uint64_t TestVfgBackend::gpuShotChangeCuts()const{
+    const auto* counts=impl_->cutCounts;if(!counts)return 0;
+    return std::max(std::max(counts[0],counts[1]),std::max(counts[2],counts[3]));
 }
 // Identical to VfgBackend::copyInput.
 bool TestVfgBackend::copyInput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned parity,bool onlyOnCut){

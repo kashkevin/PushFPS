@@ -593,3 +593,17 @@ TEST(pipeline_plan_no_empty_reduction_before_scale_one){
     const auto* c = p.change(ppl::PipeStage::Upscale, ppl::PipeReason::AboveDisplay);
     CHECK(c != nullptr && c->from == 2160 && c->to == 1440);
 }
+
+// Stream "s13-lat" (review 1 S1): the work-size motion field is adapted exactly when one of its named readers exists.
+TEST(pipe_work_flow_is_adapted_only_for_its_named_readers) {
+    namespace ppl = veyra::engine;
+    // The owner's configuration (no upscaler, NVIDIA VFG with its own motion, SMAA): nobody reads it.
+    CHECK(!ppl::pipeWorkFlowRead(false, false, false, false, false));
+    // Each reader alone turns it on; the legacy part always.
+    CHECK(ppl::pipeWorkFlowRead(true, false, false, false, false));    // an upscaler in the description
+    CHECK(ppl::pipeWorkFlowRead(false, true, false, false, false));    // ... or running
+    CHECK(ppl::pipeWorkFlowRead(false, false, true, false, false));    // a generator that takes our motion
+    CHECK(ppl::pipeWorkFlowRead(false, false, false, true, false));    // DLAA
+    CHECK(ppl::pipeWorkFlowRead(false, false, false, false, true));    // VEYRA_TEST_RP_LEGACY_WORK_FLOW = 1
+    static_assert(!ppl::pipeWorkFlowRead(false, false, false, false, false) && ppl::pipeWorkFlowRead(false, false, true, false, false));
+}

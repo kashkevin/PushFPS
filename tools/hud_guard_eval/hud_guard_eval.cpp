@@ -18,6 +18,7 @@
 //   <dir>/<scene>/<raw|guard>-<m>x/<kind>-k<pair>-s<sub>.pgm
 #include "frames.h"
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
@@ -106,6 +107,101 @@ int main(int argc, char** argv) {
                 std::printf(" | %3.0f%% %4llu->%-4llu", 100.0 * armed / 8.0, (unsigned long long)raw.mean.ghostPixels, (unsigned long long)both.mean.ghostPixels);
             }
             std::printf("\n");
+        }
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--tiles") {
+        // Stream "s13-hud" review 1 MUST 2 (b): how many 16 x 16 tiles the pre-clean and the compose visit per protected
+        // pixel, for still HUD structures made of thin strokes over a panning picture (CPU reference, no generator). It
+        // shows why the pre-clean's budget (kPushHudGuardCleanBudget) counts cleaned pixels and not tiles: the ratio
+        // depends on the shape (and single stray pixels fill a tile each).
+        using hud_guard_scene::HudShape;
+        struct T { const char* name; HudShape shape; int x0, y0, x1, y1; };
+        const std::uint32_t W = 640, H = 360;
+        const T cases[] = {
+            {"vertical 2-px strokes every 8 px", HudShape::Bars, 40, 40, 360, 200},
+            {"text, 2-px strokes (12 x 16 glyphs)", HudShape::Text, 40, 40, 360, 200},
+            {"3-px rings r 30 (minimap, dials)", HudShape::Rings, 40, 40, 360, 200},
+            {"2-px outline of a 320 x 160 panel", HudShape::Frame, 40, 40, 360, 200},
+            {"2-px outline of a 320 x 12 bar", HudShape::Frame, 40, 40, 360, 52},
+            {"one 2-px line, 320 px", HudShape::Frame, 40, 40, 360, 42},
+        };
+        std::printf("%-40s %9s %9s %9s %9s %11s %11s %11s\n", "shape (SIMULATED picture, CPU reference)", "paintedPx", "protectPx", "cleanPx", "guardTile",
+                    "cleanTiles", "protPx/tile", "tiles/100k");
+        for (const auto& c : cases) {
+            const Scene s(W, H, {Overlay::Kind::None}, {false, 24});
+            veyra::pipeline::PushHudGuardReference guard(W, H);
+            guard.setBudget(1u << 30, veyra::pipeline::kPushHudGuardCentreTiles);
+            std::vector<std::uint32_t> prev;
+            std::uint64_t painted = 0;
+            veyra::pipeline::PushHudGuardCounts counts{};
+            for (int k = 0; k < 24; ++k) {
+                auto b = s.frame(k, false);
+                painted = hud_guard_scene::paintHud(b, W, H, c.shape, c.x0, c.y0, c.x1, c.y1, false);
+                counts = guard.update(k ? prev : b, b, false, k == 0);
+                prev = b;
+            }
+            const double perTile = guard.cleanTilesAll() ? double(counts.protect) / double(guard.cleanTilesAll()) : 0.0;
+            std::printf("%-40s %9llu %9u %9u %9u %11u %11.1f %11.0f\n", c.name, (unsigned long long)painted, unsigned(counts.protect), unsigned(counts.clean), guard.guardTiles(),
+                        guard.cleanTilesAll(), perTile, perTile > 0 ? 100000.0 / perTile : 0.0);
+        }
+        std::printf("tiles/100k: pre-clean tiles per 100 000 protected pixels. The owner's session (Package 17 log, 1 673 lines): protectPx p50 43.9k, "
+                    "p90 164k, max 517k; cleanPx p50 33.8k, p90 138k, max 417k.\n");
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--s13") {
+        // Stream "s13-hud": Package 17's guard (mask of the pair's own B) against the fast path (plan learned up to A, every
+        // pixel checked in the pair) without and with the mark rule, 3X. SIMULATED generator unless the name says PERFECT.
+        struct S13 { const char* name; Overlay o; Camera c; World w; Mover m; bool hdr; Generator g; };
+        const Overlay opaque{Overlay::Kind::Crosshair, 2, 14, 1.0f};
+        Overlay rim2 = opaque; rim2.rim = 2;
+        Overlay rim3 = opaque; rim3.rim = 3;
+        Overlay outline = opaque; outline.rim = 2; outline.rimValue = 0.05f;
+        Overlay soft9 = opaque; soft9.alpha = 0.9f; soft9.rim = 2;
+        Overlay soft8 = opaque; soft8.alpha = 0.8f; soft8.rim = 2;
+        const S13 cases[] = {
+            {"opaque 2px, circle 24", opaque, {true, 24}, {}, {}, false, Generator::Simulated},
+            {"opaque 2px, circle 24, HDR10", opaque, {true, 24}, {}, {}, true, Generator::Simulated},
+            {"opaque 2px, circle 48", opaque, {true, 48}, {}, {}, false, Generator::Simulated},
+            {"AA fringe 0.5, circle 24", {Overlay::Kind::Crosshair, 2, 14, 1.0f, 0.96f, -1, 0.55f, 0.5f}, {true, 24}, {}, {}, false, Generator::Simulated},
+            {"soft rim 2 px, circle 24", rim2, {true, 24}, {}, {}, false, Generator::Simulated},
+            {"soft rim 2 px, circle 24, HDR10", rim2, {true, 24}, {}, {}, true, Generator::Simulated},
+            {"soft rim 3 px, circle 24", rim3, {true, 24}, {}, {}, false, Generator::Simulated},
+            {"soft rim 3 px, circle 48", rim3, {true, 48}, {}, {}, false, Generator::Simulated},
+            {"dark outline 2 px, circle 24", outline, {true, 24}, {}, {}, false, Generator::Simulated},
+            {"alpha 0.9 + rim 2, circle 24", soft9, {true, 24}, {}, {}, false, Generator::Simulated},
+            {"alpha 0.8 + rim 2, circle 24", soft8, {true, 24}, {}, {}, false, Generator::Simulated},
+            {"alpha 0.6, circle 24", {Overlay::Kind::Crosshair, 2, 14, 0.6f}, {true, 24}, {}, {}, false, Generator::Simulated},
+            {"text 2px, pan 24", {Overlay::Kind::Text, 2, 14, 1.0f}, {false, 24}, {}, {}, false, Generator::Simulated},
+            {"minimap ring, pan 24", {Overlay::Kind::Minimap, 2, 14, 1.0f}, {false, 24}, {}, {}, false, Generator::Simulated},
+            {"PERFECT soft rim 3 px, circle 24", rim3, {true, 24}, {}, {}, false, Generator::Perfect},
+            {"PERFECT opaque, circle 24", opaque, {true, 24}, {}, {}, false, Generator::Perfect},
+            {"PERFECT sky + trunks + crosshair, pan 24", opaque, {false, 24}, {World::Kind::SkyTrunks}, {}, false, Generator::Perfect},
+            {"PERFECT dark bar behind crosshair, pan 24", opaque, {false, 24}, {}, {true, 30, 4, 60, 0.08f}, false, Generator::Perfect},
+            {"PERFECT dark bar behind rim-3 crosshair", rim3, {false, 24}, {}, {true, 30, 4, 60, 0.08f}, false, Generator::Perfect},
+            {"PERFECT no overlay, textured circle 24", {Overlay::Kind::None}, {true, 24}, {}, {}, false, Generator::Perfect},
+            {"PERFECT no overlay, sky + trunks pan 24", {Overlay::Kind::None}, {false, 24}, {World::Kind::SkyTrunks}, {}, false, Generator::Perfect},
+            {"PERFECT thin bar 12 px/f, still camera", {Overlay::Kind::None}, {false, 0}, {}, {true, 12}, false, Generator::Perfect},
+        };
+        veyra::pipeline::PushHudGuardParams markRules;
+        markRules.mark = true;
+        // Sweeps: --s13 [name filter] [strong share reach]
+        const std::string only = argc > 2 ? argv[2] : "";
+        if (argc > 5) { markRules.markStrong = float(std::atof(argv[3])); markRules.markShare = float(std::atof(argv[4])); markRules.markSoft = unsigned(std::atoi(argv[5])); }
+        std::printf("%-44s | %-26s | %-26s | %-26s | %-26s\n", "scene (3X; ghost ovl%% wrong/far ring)", "raw", "Package 17", "fast path", "fast path + mark");
+        for (const auto& c : cases) {
+            if (!only.empty() && std::string(c.name).find(only) == std::string::npos) continue;
+            const Scene s(256, 160, c.o, c.c, c.w, c.m, c.hdr);
+            const auto r = run(s, 3, Mode::Raw, 20, 8, c.g), p17 = run(s, 3, Mode::CleanAndCompose, 20, 8, c.g), fast = run(s, 3, Mode::Prior, 20, 8, c.g),
+                       mark = run(s, 3, Mode::Prior, 20, 8, c.g, {}, markRules);
+            auto cell = [](const Result& x) {
+                static char b[4][96]; static int i = 0; i = (i + 1) & 3;
+                std::snprintf(b[i], 96, "%4llu %3.0f%% %4llu/%4llu %4.1f", (unsigned long long)x.mean.ghostPixels,
+                              x.mean.overlayPixels ? 100.0 * double(x.mean.overlayExact) / double(x.mean.overlayPixels) : 100.0,
+                              (unsigned long long)x.mean.wrongPixels, (unsigned long long)x.mean.wrongFar, x.mean.ringMean);
+                return b[i];
+            };
+            std::printf("%-44s | %-26s | %-26s | %-26s | %-26s\n", c.name, cell(r), cell(p17), cell(fast), cell(mark));
         }
         return 0;
     }

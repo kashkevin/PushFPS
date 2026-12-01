@@ -53,6 +53,7 @@ $shaders = Join-Path $BuildDir 'shaders'
 if (-not (Test-Path $shaders)) { throw "Compiled shaders not found in $shaders" }
 Copy-Item $shaders $files -Recurse
 Remove-Item (Join-Path $files 'shaders\TestVfgBlend.dxil') -ErrorAction SilentlyContinue   # TEST ONLY shader (fake VFG of the CI engine test): never shipped
+Remove-Item (Join-Path $files 'shaders\TestVfgMotion.dxil') -ErrorAction SilentlyContinue   # TEST ONLY shader (the stand-in with a motion limit): never shipped
 foreach ($doc in 'LICENSE', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md') { Copy-Item (Join-Path $repo $doc) $files }
 Copy-Item (Join-Path $repo 'README.md') (Join-Path $files 'PushFPS-README.md')
 Copy-Item (Join-Path $repo 'licenses') $files -Recurse

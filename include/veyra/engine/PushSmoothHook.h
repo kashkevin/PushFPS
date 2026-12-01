@@ -15,6 +15,8 @@
 #include "veyra/engine/PushSmoothness.h"
 #include "veyra/engine/PushFgLatency.h"
 #include "veyra/engine/PushAdaptiveFg.h"
+#include "veyra/engine/PushSmoothStall.h"   // stream "s13-lat": which pairs are a capture-card stall
+#include "veyra/engine/PushLegacyEnv.h"
 #include "veyra/engine/DisplayFgBudget.h"
 #include "veyra/engine/EnhancementSettings.h"
 #include "veyra/diagnostics/FrameMetrics.h"
@@ -105,6 +107,10 @@ public:
         if (sw_.stats) window_ = std::make_unique<PushSmoothWindow>();  // about 70 KB, only with the statistics switch
         if (sw_.stats) latency_ = std::make_unique<PushFgLatencyWindow>();  // stream "fglat": about 40 KB, same switch
         clearShared();   // a stream that ended must not leave its "now 3x" for the next one's row
+        // Stream "s13-lat" (Package 18): Smoothness Mode's model follows the level that runs and ignores capture stalls
+        // (PushSmoothness.h). VEYRA_TEST_RP_LEGACY_SMOOTH_MODEL = 1 (or PACKAGE17 = 1) restores Package 17's.
+        modelLegacy_ = pushLegacyRestored(PushLegacyPart::SmoothModel18, pushEnvironment());
+        if (modelLegacy_) { PushSmoothConfig c; c.stallQuiet100ns = 0; mode_ = PushSmoothnessMode(c); }
     }
     ~PushSmoothHook() { clearShared(); }
     PushSmoothHook(const PushSmoothHook&) = delete;
@@ -202,13 +208,26 @@ public:
         const EnhancementSettings* settings = nullptr;
         std::int64_t now100ns = 0;
         bool phaseLearned = false;             // the pair phase is learned (LivePairLatency), not the fixed interval + base
+        std::int64_t cardArrival100ns = 0;     // stream "s13-lat": a capture card's callback time of this pair's real frame (0: not a card, or a re-read picture)
+        std::uint64_t cardFrameNumber = 0;     // the source's frame number of that frame (one per callback, replaced frames included)
     };
     // The multiplier for this pair: `multiplier` (the existing rules' choice) unless a switch or the mode decides.
     unsigned choose(unsigned multiplier, const Pair& p) {
         unsigned m = multiplier;
         const bool capRule = p.applies && !p.adaptive && p.ceiling > 2 && p.capFps > 0;
         std::string why = p.adaptive ? "adaptive" : capRule ? "cap" : "user";
-        if (p.revision != revision_) { revision_ = p.revision; costs_.reset(); capGate_.reset(); }
+        // A new revision: the costs start again (as before), and the first pair of the new graph has no capture gap
+        // (review 1 MUST 2 c: a rebuild's 0.9 s without a processed pair is not a stall of the card).
+        if (p.revision != revision_) { revision_ = p.revision; costs_.reset(); capGate_.reset(); cardStall_.reset(); }
+        // Stream "s13-lat": is this pair part of a stall of the capture CARD (PushSmoothStall.h: its callback more than 3
+        // content intervals after the previous callback, the burst, one grace pair; never the engine's own lag)? Its
+        // rejected pairs and GPU spans are not the multiplier's doing (PushSmoothConfig).
+        bool cardStall = false;
+        if (!modelLegacy_) {
+            costs_.setClock(p.now100ns);
+            if (p.contentFps > 0.01)
+                cardStall = cardStall_.pair(p.cardArrival100ns, p.cardFrameNumber, p.now100ns, static_cast<std::int64_t>(1e7 / p.contentFps));
+        }
         if (p.applies) {
             const PushFgMask mask = pushSmoothMask(p.backend);
             if (sw_.capFit && capRule && p.contentFps > 0.01) {
@@ -231,8 +250,13 @@ public:
                 in.admitted = p.admitted;
                 in.rejected = p.rejected;
                 in.now100ns = p.now100ns;
+                in.captureStall = cardStall;
                 const unsigned before = mode_.applied();
                 const PushSmoothDecision d = mode_.update(in);
+                // A level that trouble lowered twice keeps its measured cost (PushSmoothCostModel: one retry only).
+                if (!modelLegacy_ && d.changed && d.lowered && before >= 2 &&
+                    (d.reason == PushSmoothReason::GpuHeadroom || d.reason == PushSmoothReason::RejectedPairs))
+                    costs_.noteStepDown(before - 1);
                 if (d.multiplier >= 2) { m = std::min(d.multiplier, p.ceiling); why = "smooth"; }
                 auto& shared = pushSmoothShared();
                 shared.chosen.store(d.multiplier, std::memory_order_relaxed);
@@ -242,9 +266,14 @@ public:
                 shared.loadPermille.store(std::isfinite(d.load) && d.load >= 0 && d.load < 1e6 ? static_cast<std::int64_t>(d.load * 1000.0) : -1, std::memory_order_relaxed);
                 if (d.changed)
                     veyra::log::info("slipstream-smooth", std::format("event=change from={}X to={}X preferred={}X reason={} targetFps={} contentFps={:.2f} capFps={:.2f} "
-                        "refreshHz={:.3f} load={:.2f} groupMs={:.3f} baseMs={:.3f} stepDowns={} stepUps={} (Smoothness Mode; load and groupMs are a model)",
+                        "refreshHz={:.3f} load={:.2f} groupMs={:.3f} baseMs={:.3f} stepDowns={} stepUps={} blitMs={:.3f} loadBefore={:.2f} groupBeforeMs={:.3f} "
+                        "groupMeasuredMs={:.3f} stallQuietTicks={} cardStalls={} (Smoothness Mode; load and groupMs are a model for the NEW level, "
+                        "loadBefore / groupBeforeMs for the level left; groupMeasuredMs: the new level's own last average, above groupMs when it was not "
+                        "measured for 3 s and the level that ran predicts less; stallQuietTicks: 250 ms ticks left undecided because of a capture stall)",
                         before, d.multiplier, d.preferred, pushSmoothReasonName(d.reason), target, p.contentFps, p.capFps, p.refreshHz, d.load,
-                        d.multiplier >= 2 ? costs_.predict(d.multiplier - 1) : -1.0, p.baseMs, mode_.stepDowns(), mode_.stepUps()));
+                        d.multiplier >= 2 ? costs_.predict(d.multiplier - 1) : -1.0, p.baseMs, mode_.stepDowns(), mode_.stepUps(), p.blitMs,
+                        before >= 2 ? pushSmoothLoad(before, p.contentFps, p.baseMs, &costs_, p.blitMs) : -1.0, before >= 2 ? costs_.predict(before - 1) : -1.0,
+                        d.multiplier >= 2 ? costs_.measured(d.multiplier - 1) : -1.0, mode_.quietTicks(), cardStall_.stalls()));
             } else if (mode_.applied()) {
                 mode_.reset();
                 clearShared();
@@ -380,6 +409,8 @@ private:
     PushSmoothConfigInfo info_;
     PushSmoothLineInputs line_;
     PushSmoothCostModel costs_;
+    PushSmoothCardStall cardStall_;       // stream "s13-lat"
+    bool modelLegacy_ = false;
     std::uint64_t unique_ = 0, generated_ = 0, invalid_ = 0, holds_ = 0, revision_ = 0;
     std::int64_t lastHold_ = 0;
     std::uint32_t displayW_ = 0, displayH_ = 0;

@@ -6,58 +6,43 @@
 # so that no package ships with a blank. Plain ASCII, lines of at most 100 characters, two spaces of indent.
 # Rule: say what was compiled, run and tested and on which machine; anything that only passed checks on GitHub's
 # Windows machine has NOT run on a gaming PC. Never write "validated" or a latency figure here.
-  Experimental build: build-windows number 112 (run 46435790131), 30 November 2026, compiled by
-  MSVC with warnings as errors; its source is archived as archive/667db9b6. Every step passed
+  Experimental build: build-windows number 115 (run 46569674704), 1 December 2026, compiled by
+  MSVC with warnings as errors; its source is archived as archive/167ff7fa. Every step passed
   EXCEPT THE LAST ONE: the unit tests, the GPU tests on the software renderer, the going-live
-  and MP4 tests, all QML tests, the packaging and the install test passed. The last step, the
-  end-to-end engine test written for "Lower delay", FAILED: 517 of its checks passed, 19
-  failed. We looked for the cause instead of repeating the test until it passed:
-  - That test runs the real engine on GitHub's Windows machine with a SOFTWARE renderer (the
-    processor does the graphics card's work), a 160x90 picture and a stand-in for NVIDIA's
-    generator. About half of its runs use the owner's settings, with Live HUD Lock ON.
-  - With Live HUD Lock on, this package's new crosshair protection adds graphics passes. On
-    the software renderer they made the first generated frame take 11.3 ms instead of 3.4 ms
-    (a 160x90 picture: so this is the cost of starting each pass there, not of the pixels).
-    The engine's own guards then did their job: they skipped frame pairs and Smoothness mode
-    lowered the multiplier. The failed checks of those runs follow from that.
-  - Proof that this is the cause, from one extra test round (e2e-quick run 46470754668, same
-    build, same machine, 20 seconds each): owner's settings with Live HUD Lock on: 405
-    skipped pairs, 197 generated frames shown. The same with the row OFF: 0 skipped, 897
-    shown. The same with the undo line VEYRA_TEST_RP_LEGACY_PACKAGE16 = 1: 0 skipped, 939
-    shown, as in Package 16. Without the protection but with the row's new frame copies: 63
-    skipped, 682 shown. The parts that are on by themselves (thumbnails, the extra
-    screen-timing reading) made no difference outside the machine's own run-to-run spread.
-  - The remaining failed checks are timing checks of "Lower delay" runs of the kinds that
-    also failed in Package 16's own build (5 then), on a machine whose speed varies from run
-    to run. An earlier build of the pacing part alone had failed the same way for a real
-    reason (the extra screen-timing reading kept a processor core busy); a reviewer found that
-    defect in the code, it was repaired, and the extra round above shows no trace of it.
-  - What this does and does not show: it is NOT a logic defect of "Lower delay" or of frame
-    generation, and with Live HUD Lock off the build keeps up exactly as Package 16 did. It
-    DOES show that the crosshair protection is real extra work for the graphics card. On a
-    real card that work is estimated at 0.5 to 0.9 ms per frame, NOT measured. If it were much
-    more on your card you would see the delay number rise or the multiplier drop with the
-    row on: the "running now" block and the log (gpuHudGuardMs) show both, and switching the
-    row off or the undo line removes it (both proven in the round above).
+  and MP4 tests, all QML tests (with the new rows under Live HUD Lock), the import check, the
+  packaging and the install test passed. The last step, the end-to-end engine test written for
+  "Lower delay" (an opt-in row, off for you), failed 9 of its 552 checks, all of them timing
+  checks of "Lower delay" runs on the build machine. Package 17's own build failed 19 there.
+  The same test in the separate end-to-end run of this code (e2e-quick 69, run 46569684557):
+  581 passed, 7 failed; Package 17's code under the same expectations: 19 failed. 3 failures
+  are shared, 16 occur only on Package 17's code, 4 only here (the run "owner60" and one check
+  of "stallRideOn60", all "Lower delay" timing on a machine whose speed varies from run to run).
+  The new parts have their own end-to-end steps, all passed in that run:
+  - Live HUD Lock and HUD Guard in the new order, and Package 17's order under both undo lines:
+    188 checks passed, 0 failed, no graphics debug-layer error (2X, 3X, 4X, HDR10, "Lower
+    delay", the guard switched off and on while running, the soft-edge rule, evidence crops).
+  - Turn assist: 74 passed, 0 failed (off by default, fall-back pairs, assisted pairs shown).
+  - The removed 4K work copy: the same pictures byte for byte with and without it (SMAA ultra,
+    SMAA T2x, MLAA, SDR and HDR, 42 checks, 0 failed), and an engine run with SMAA, 3X, Live
+    HUD Lock, HUD Guard and an exclusion box both ways without an error.
   On GitHub's Windows machine (software renderer, no graphics card, no capture card, no PS5):
-  remoteplay-checks number 501 (1215 of 1215 core tests; Linux plain and with sanitizers, MSVC;
-  the kit's dry runs) and checks number 550: passed. 297 kit tests pass. The crosshair
-  protection's own engine test: 75 checks passed, 0 failed (2X, 3X, 4X, HDR10, with "Lower
-  delay", with the undo switch; in e2e-quick run 46470754668 on this build).
-  NOT tested anywhere, because it needs a real graphics card or a real screen: whether
-  NVIDIA's generator draws its crosshair copies the way our stand-in does; what the crosshair
-  protection and "Steadier fine detail" cost and how they look; the on-screen timing and the
-  thumbnail comparison with real frames; AMD's FidelityFX motion estimation ("Lower delay").
-  Independent reviews (reviewers who did not write the code). Settings readout: four rounds
-  (the first REJECTED it: it did not compile and called things "running" from settings alone;
-  all repaired). Pacing, thumbnails and the shrink filter: three rounds (found, among others:
-  a measurement that overstated even frames; a filter only half right in HDR; a reading that
-  could make frames late; all repaired; one opt-in idea rejected and left out). Crosshair
-  protection: three rounds (found: it erased thin fast objects; picture noise could arm it
-  and smear the start of a turn; both repaired). Then the merged package and this text: code
-  accepted without change; 4 false or misleading sentences and 9 weaker ones in the text
-  corrected. The sections "AT A GLANCE", "RECOMMENDED SETTINGS", the camera-turn section and
-  the test session were written after that review and were NOT reviewed.
+  gpu-quick number 77 (every HUD and Turn assist case, incl. 3840x2160 10-bit at your settings),
+  remoteplay-checks number 564 (core tests on Linux plain and with sanitizers, and MSVC; the
+  kit's dry runs) and checks number 613: passed. Translations: 0 missing.
+  NOT tested anywhere, because it needs a real graphics card or a real screen: what any of it
+  costs or looks like; whether NVIDIA's generator handles the cleaned or the shifted pictures
+  as the stand-in does; whether CUDA accepts Turn assist's extra buffer; RTX Video HDR and AI
+  picture enhancement (they cannot run on the build machine); the 600 000-pixel ceiling.
+  Independent reviews (reviewers who did not write the code), per part: Live HUD Lock / HUD
+  Guard three rounds (found: the old end-to-end test would fail and no test ran the new order;
+  the ceiling could leave cleaned parts unrestored for one pair; a row with the wrong label
+  and an inverted hint; texts that claimed a result your session contradicted; then switching
+  the soft-edge rule off could leave rim copies for one pair; all repaired and re-checked).
+  Turn assist two rounds (found: a pair could be shifted in but not back; the estimate never
+  checked at your picture size; a text that understated the risk to screen-fixed things;
+  repaired; accepted). Delay changes three rounds (found: the removed copy had never run in
+  any test; the stall rule could hold 3X too long, twice; repaired; accepted). This file's
+  and START-HERE's texts were not reviewed.
   What the figures marked SIMULATED in the older sections are: our own scheduling code run with
   made-up timings on a Linux machine. They say how the logic behaves, not how a graphics card
   behaves; Package 15's were never confirmed on the owner's PC.

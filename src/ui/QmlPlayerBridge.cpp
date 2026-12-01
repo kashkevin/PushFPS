@@ -202,6 +202,10 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
     engine::setPushLiveCanvas(pushCanvas(0));   // PushFPS layout (Recording.cpp)
     applyPreference(QStringLiteral("nisSharpness"));
     applyPreference(QStringLiteral("pushSteadyDetail"));   // PushFPS (stream s12-pace): "Steadier fine detail" -> the presenter (PushDownscale.h)
+    // PushFPS (stream s13-hud): HUD Guard's switch, the soft-edge rule and the evidence crops -> the graph (pipeline/PushHudSwitches.h)
+    applyPreference(QStringLiteral("pushHudGuard"));
+    applyPreference(QStringLiteral("pushHudGuardMark"));
+    applyPreference(QStringLiteral("pushEvidence"));
     applyPreference(QStringLiteral("pushFlowHalf"));
     applyPreference(QStringLiteral("pushLanProfile"));   // PushFPS LAN profile -> the switch the next PS5 connection reads (PushSlipstream.cpp)
     applyPreference(QStringLiteral("pushSmoothTarget"));   // PushFPS Smoothness Mode -> the engine's target (PushSlipstream.cpp)
@@ -334,6 +338,10 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
         if (p.contains(QStringLiteral("hudLock"))) {
             const bool on = p.value(QStringLiteral("hudLock")).toBool();
             if (s.hudLock != on) { s.hudLock = on; changed = true; }
+        }
+        if (p.contains(QStringLiteral("turnAssist"))) {   // stream "s13-turn": unset = off
+            const bool on = p.value(QStringLiteral("turnAssist")).toBool();
+            if (s.turnAssist != on) { s.turnAssist = on; changed = true; }
         }
         {
             // Package 15 "Lower delay" (PushLowDelay.h, pref pushLowDelay; unset = off): the engine's per-pair flag and the

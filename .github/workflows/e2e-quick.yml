@@ -198,6 +198,13 @@ jobs:
           cmake --build $env:BUILD --target veyra_lowdelay_e2e_tests --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # Stream "s13-lat" (review S13_LAT_REVIEW1 MUST 1): the anti-aliasing GPU cases link the engine, so they are built here.
+      - name: Build the anti-aliasing GPU tests
+        continue-on-error: true   # the run step below fails the job when the program is missing; the engine runs still happen
+        run: |
+          cmake --build $env:BUILD --target veyra_anti_alias_gpu_tests --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # The D3D12 debug layer (Windows "Graphics Tools") so a device removal on WARP names its cause; optional.
       - name: Graphics Tools (D3D12 debug layer), optional
         continue-on-error: true
@@ -216,8 +223,10 @@ jobs:
           choco install ffmpeg -y --no-progress | Select-Object -Last 3 | Out-Host
           Get-Command ffmpeg -ErrorAction SilentlyContinue | Format-Table Name, Source
 
+      # A check branch named ck/e2e-turn* runs only the Turn assist step below (its stream's quick loop).
       - name: HUD Guard end-to-end engine test
-        timeout-minutes: 30
+        if: ${{ !startsWith(github.ref_name, 'ck/e2e-turn') }}
+        timeout-minutes: 45
         env:
           E2E_D3D12_DEBUG: '1'
         run: |
@@ -230,7 +239,24 @@ jobs:
           Write-Host "hudguard e2e exit $code"
           if ($code -ne 0) { exit 1 }
 
+      # Stream "s13-turn": the graph hooks of Turn assist with the fake VFG (off by default; five short runs).
+      - name: Turn assist end-to-end engine test
+        if: always()
+        timeout-minutes: 25
+        env:
+          E2E_D3D12_DEBUG: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH;C:\ProgramData\chocolatey\bin"
+          $out = Join-Path $env:RUNNER_TEMP 'turnassist-e2e'
+          python "$env:GITHUB_WORKSPACE\tests\integration\turnassist_e2e.py" --exe $exe.FullName --out $out --seconds 24
+          $code = $LASTEXITCODE
+          Get-ChildItem $out -Include *.y4m, *.mp4, *.mkv, *.png -Recurse | Remove-Item -ErrorAction SilentlyContinue
+          Write-Host "turnassist e2e exit $code"
+          if ($code -ne 0) { exit 1 }
+
       - name: Lower delay end-to-end engine test
+        if: ${{ !startsWith(github.ref_name, 'ck/e2e-turn') }}
         timeout-minutes: 55
         env:
           E2E_RUNS: ${{ inputs.runs }}
@@ -261,11 +287,100 @@ jobs:
           Write-Host "lowdelay e2e exit $code"
           if ($code -ne 0) { exit 1 }
 
+      # Stream "s13-lat" (review S13_LAT_REVIEW1 MUST 1): the work picture without its 1:1 copy, executed.
+      # 1. `work-alias`: the real graph with a source-size pass and no upscaler (SMAA ultra, SMAA T2x, MLAA; SDR and HDR), four
+      #    frames each, rendered with and without VEYRA_TEST_RP_LEGACY_BASE_COPY=1: every output and every base reference
+      #    byte-equal, debug layer on. This step FAILS the job when a byte differs or the debug layer reports an error.
+      # 2. The other cases that need no NVIDIA runtime, as notes (their quality thresholds were set on real cards).
+      - name: Work picture without its copy (anti-aliasing GPU cases on WARP, debug layer)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        env:
+          VEYRA_TEST_ALLOW_WARP: '1'
+          VEYRA_AA_GPU_DEBUG: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_anti_alias_gpu_tests.exe' | Select-Object -First 1
+          if (-not $exe) { Write-Host '::error::veyra_anti_alias_gpu_tests.exe not built'; exit 1 }
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+          $out = & $exe.FullName --case work-alias 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $out | Where-Object { $_ -match '^(PASS|FAIL|METRIC|D3D12_ERROR|anti-alias gpu)' } | Out-Host
+          $out | Where-Object { $_ -match '^METRIC' } | ForEach-Object { Write-Host "::notice::$_" }
+          $pass = @($out | Where-Object { $_ -match '^PASS' }).Count
+          $fail = @($out | Where-Object { $_ -match '^FAIL' })
+          Write-Host "::notice::work-alias exit $code PASS $pass FAIL $($fail.Count)"
+          $fail | Select-Object -First 8 | ForEach-Object { Write-Host "::error::work-alias: $_" }
+          $out | Where-Object { $_ -match '^D3D12_ERROR' } | Select-Object -First 4 | ForEach-Object { Write-Host "::error::work-alias: $_" }
+          foreach ($case in 'sdr-smaa-ultra', 'hdr-smaa', 'temporal-t2x', 'mlaa-live', 'tiled-image') {
+            $o = & $exe.FullName --case $case 2>&1 | ForEach-Object { "$_" }
+            $f = @($o | Where-Object { $_ -match '^FAIL' })
+            Write-Host "::notice::anti-alias case $case exit $LASTEXITCODE FAIL $($f.Count) $(($f | Select-Object -First 2) -join ' | ')"
+          }
+          if ($code -ne 0 -or $fail.Count -gt 0 -or $pass -ne 42) { exit 1 }   # 3 methods x SDR/HDR x 7 checks
+
+      # 3. The real engine with the fake VFG and the source-size pass: 3X, Live HUD Lock (with HUD Guard), an exclusion box,
+      #    SMAA ultra, at the size and settings of the HUD Guard run hg3 (160x90, which WARP keeps up with; the first version
+      #    of this step ran 640x360 with Smoothness Mode and generated in 9 of 180 pairs). Once as built and once with the copy
+      #    restored. Both must generate frames (at least 40; WARP with SMAA ultra admits about one pair in six: run
+      #    46552846081 generated 156 / 136 frames for 427 / 431 real ones), create the lock and the guard and have the guard
+      #    executing, log no [ERROR] other than the runner's missing
+      #    hardware decoder ([media] av_hwdevice_ctx_init, in every engine run on WARP), have the debug layer on and silent
+      #    about errors, keep the device, and say which path they ran in [base-path].
+      - name: Engine run with a source-size pass, with and without the work copy (WARP, debug layer)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+          $out = Join-Path $env:RUNNER_TEMP 'smaa-e2e'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $clip = Join-Path $out 'card30-160x90.y4m'
+          & $exe.FullName --make-clip $clip 160 90 30 30 | Out-Host
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error::smaa e2e: clip not written'; exit 1 }
+          $env:VEYRA_TEST_REPLAY_AS_CARD = '1'; $env:VEYRA_TEST_FAKE_VFG = '1'; $env:VEYRA_TEST_ALLOW_WARP = '1'
+          $env:VEYRA_TEST_DISPLAY_HZ = '179.952'; $env:VEYRA_TEST_D3D12_DEBUG = '1'
+          $bad = 0; $seen = @{}
+          foreach ($run in @(@{ name = 'removed'; legacy = $null }, @{ name = 'kept'; legacy = '1' })) {
+            if ($run.legacy) { $env:VEYRA_TEST_RP_LEGACY_BASE_COPY = $run.legacy } else { Remove-Item Env:VEYRA_TEST_RP_LEGACY_BASE_COPY -ErrorAction SilentlyContinue }
+            $dir = Join-Path $out $run.name
+            $host_out = & $exe.FullName --run $clip $dir 14 --multiplier 3 --hud-lock --exclusion --smaa --quality 5 --sync tearing 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            $log = Get-Content (Join-Path $dir 'engine.log') -ErrorAction SilentlyContinue
+            $path = @($log | Where-Object { $_ -match '\[base-path\] workCopy=' } | ForEach-Object { if ($_ -match 'workCopy=(\w+)') { $Matches[1] } } | Select-Object -Unique) -join ','
+            $errors = @($log | Where-Object { $_ -match '\[ERROR\s*\]' -and $_ -notmatch '\[media\] decoder: av_hwdevice_ctx_init failed' })
+            $layerOn = @($log | Where-Object { $_ -match 'VEYRA_TEST_D3D12_DEBUG=1: debug layer messages are logged' }).Count
+            $processed = 0; $generated = 0
+            if (($host_out -join ' ') -match 'processedDelta=(\d+) generatedDelta=(\d+)') { $processed = [int]$Matches[1]; $generated = [int]$Matches[2] }
+            $debug = @($log | Where-Object { $_ -match '\[ERROR\s*\] \[d3d12-debug\]' })
+            # Every debug-layer message of any severity, by id: the run without the copy may not say anything the run with it does not.
+            $ids = @($log | Where-Object { $_ -match '\[d3d12-debug\] id=(\d+)' } | ForEach-Object { if ($_ -match '\[d3d12-debug\] id=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+            $seen[$run.name] = $ids
+            $removed = @($log | Where-Object { $_ -match '\[gpu-failure\]|removedReason=0x887A|DXGI_ERROR_DEVICE_REMOVED' })
+            $aa = @($log | Where-Object { $_ -match '\[node-dispatch\] recorded source-size' }).Count
+            $cost = @($log | Where-Object { $_ -match '\[base-cost\]' }).Count
+            $lock = @($log | Where-Object { $_ -match '\[hud-lock\] created HUD lock' }).Count
+            $guard = @($log | Where-Object { $_ -match '\[hud-guard\].*state=executing' }).Count
+            $delta = ($host_out | Where-Object { $_ -match '^processedDelta=' } | Select-Object -Last 1)
+            $hostFail = @($host_out | Where-Object { $_ -match '^FAIL' })
+            Write-Host "::notice::smaa e2e ($($run.name)): exit $code workCopy=$path sourceSizePassRecorded=$aa baseCostLines=$cost hudLockCreated=$lock hudGuardExecutingLines=$guard errors=$($errors.Count) debugLayerOn=$layerOn debugLayerErrors=$($debug.Count) deviceRemoved=$($removed.Count) debugLayerIds=[$($ids -join ' ')] $delta"
+            $errors | Select-Object -First 4 | ForEach-Object { Write-Host "::error::smaa e2e ($($run.name)): $($_.Substring(0, [Math]::Min(300, $_.Length)))" }
+            $hostFail | Select-Object -First 4 | ForEach-Object { Write-Host "::error::smaa e2e ($($run.name)): $_" }
+            if ($code -ne 0 -or $hostFail.Count -gt 0 -or $path -ne $run.name -or $aa -lt 1 -or $errors.Count -gt 0 -or $removed.Count -gt 0 -or $layerOn -lt 1 -or $processed -lt 100 -or $generated -lt 40 -or $lock -lt 1 -or $guard -lt 1) { $bad++ }
+          }
+          $onlyNew = @($seen['removed'] | Where-Object { $seen['kept'] -notcontains $_ })
+          if ($onlyNew.Count -gt 0) { Write-Host "::error::smaa e2e: debug-layer message ids only without the copy: $($onlyNew -join ' ')"; $bad++ }
+          Remove-Item Env:VEYRA_TEST_RP_LEGACY_BASE_COPY -ErrorAction SilentlyContinue
+          Get-ChildItem $out -Include *.y4m -Recurse | Remove-Item -ErrorAction SilentlyContinue
+          if ($bad -gt 0) { exit 1 }
+
       - name: Upload the logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: lowdelay-e2e-quick-${{ github.run_id }}
-          path: ${{ runner.temp }}/lowdelay-e2e
+          path: |
+            ${{ runner.temp }}/lowdelay-e2e
+            ${{ runner.temp }}/turnassist-e2e
+            ${{ runner.temp }}/smaa-e2e/*/engine.log
           if-no-files-found: ignore
           retention-days: 7

@@ -62,6 +62,8 @@ struct Overlay {
     int changeAt = -1;      // from this real frame on the overlay's grey is changedValue (aiming at a target)
     float changedValue = 0.55f;
     float fringe = 0.0f;    // coverage of a 1-px anti-aliased edge around the overlay (0: hard edge)
+    int rim = 0;            // stream "s13-hud": a soft rim this many px wide whose coverage falls evenly to 0 (a scaled or glowing mark)
+    float rimValue = -1.0f; // the rim's own grey (a dark outline); negative: the overlay's
 };
 struct Camera {
     bool circle = false;
@@ -95,12 +97,26 @@ public:
     // fringe, a pixel beside the overlay's core has fringe x alpha.
     float coverage(int x, int y, bool& insideMap) const {
         const float c = core(x, y, insideMap);
-        if (c > 0 || o_.fringe <= 0) return c;
+        if (c > 0) return c;
+        if (o_.rim > 0) {
+            const int d = rimDistance(x, y);
+            return d <= o_.rim ? o_.alpha * (1.0f - float(d) / float(o_.rim + 1)) : 0.0f;
+        }
+        if (o_.fringe <= 0) return c;
         bool unused = false;
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx)
                 if ((dx || dy) && core(x + dx, y + dy, unused) > 0) return o_.fringe * o_.alpha;
         return 0.0f;
+    }
+    // Chebyshev distance to the overlay's core within the rim (rim + 1: farther).
+    int rimDistance(int x, int y) const {
+        bool unused = false;
+        int best = o_.rim + 1;
+        for (int dy = -o_.rim; dy <= o_.rim; ++dy)
+            for (int dx = -o_.rim; dx <= o_.rim; ++dx)
+                if (core(x + dx, y + dy, unused) > 0) best = std::min(best, std::max(std::abs(dx), std::abs(dy)));
+        return best;
     }
     float core(int x, int y, bool& insideMap) const {
         insideMap = false;
@@ -186,7 +202,8 @@ private:
                     bool inside = false;
                     const float a = coverage(int(x), int(y), inside);
                     if (inside) v = 0.2f + 0.5f * noise(float(x) + 3.0f * time, float(y), 4.0f, 7u);   // the map scrolls by itself
-                    v = a * ov + (1 - a) * v;
+                    const float mark = o_.rimValue >= 0 && o_.rim > 0 && core(int(x), int(y), inside) <= 0 ? o_.rimValue : ov;
+                    v = a * mark + (1 - a) * v;
                 }
                 out[std::size_t(y) * w_ + x] = grey(v);
             }
@@ -281,7 +298,55 @@ inline Measure measure(const Scene& s, const std::vector<std::uint32_t>& r, cons
     return m;
 }
 
-enum class Mode { Raw, ComposeOnly, CleanAndCompose };
+// Prior (stream "s13-hud"): clean and compose of the pair k - 1 -> k with the plan learned up to k - 1 (cleanPrior /
+// composePrior before the update), as the fast path does it.
+// Stream "s13-hud" review 1: still, opaque HUD structures painted over a frame, for the tile-budget tests and for the
+// tiles-per-protected-pixel measurement (tools/hud_guard_eval --tiles). Every shape is made of thin strokes.
+enum class HudShape { Bars, Text, Rings, Frame };
+inline bool hudShapeAt(HudShape shape, int x, int y, int x0, int y0, int x1, int y1) {
+    if (x < x0 || y < y0 || x >= x1 || y >= y1) return false;
+    const int dx = x - x0, dy = y - y0;
+    switch (shape) {
+    case HudShape::Bars: return dx % 8 < 2;                                   // vertical 2-px strokes every 8 px
+    case HudShape::Text: {                                                    // glyph boxes of 2-px strokes, 12 x 16 in a 16 x 22 cell
+        const int gx = dx % 16, gy = dy % 22;
+        return gx < 12 && gy < 16 && (gx < 2 || gx >= 10 || gy < 2 || gy >= 14 || (gy >= 7 && gy < 9));
+    }
+    case HudShape::Rings: {                                                   // 3-px rings of radius 30 in 80 x 80 cells (minimap, dials)
+        const float rx = float(dx % 80) - 39.5f, ry = float(dy % 80) - 39.5f, r = std::sqrt(rx * rx + ry * ry);
+        return r >= 30.0f && r < 33.0f;
+    }
+    case HudShape::Frame: return dx < 2 || dy < 2 || x >= x1 - 2 || y >= y1 - 2;   // a 2-px outline of the box (a panel's border, a health bar)
+    }
+    return false;
+}
+// The scene of the budget tests (unit: HudGuardTests.inc; WARP: PushGpuTests.cpp hud-fast-budget): a first block of
+// thin strokes from the start to kBudgetGone, a second one from frame kBudgetSecond to kBudgetSecondGone. With the
+// crosshair at the centre the first block stays under a budget of 500 cleaned pixels (100 + 256), the second one takes
+// the count over it (676) and its removal brings it under three quarters of the budget again: the plan becomes
+// restricted, and free again, while marks of the first block are on the screen.
+inline constexpr int kBudgetSecond = 12, kBudgetSecondGone = 30, kBudgetGone = 42;
+inline bool budgetStrokeAt(int k, int x, int y) {
+    if (k >= kBudgetGone) return false;
+    return hudShapeAt(HudShape::Bars, x, y, 8, 8, 40, 40) || (k >= kBudgetSecond && k < kBudgetSecondGone && hudShapeAt(HudShape::Bars, x, y, 48, 8, 88, 40));
+}
+inline void paintBudgetStrokes(std::vector<std::uint32_t>& frame, std::uint32_t w, int k, bool tenBit, float value) {
+    const std::uint32_t word = veyra::pipeline::pushHudGuardPack({value, value, value, 1.0f}, tenBit);
+    for (int y = 8; y < 40; ++y)
+        for (int x = 8; x < 88; ++x)
+            if (budgetStrokeAt(k, x, y)) frame[std::size_t(y) * w + std::size_t(x)] = word;
+}
+inline std::uint64_t paintHud(std::vector<std::uint32_t>& frame, std::uint32_t w, std::uint32_t h, HudShape shape, int x0, int y0, int x1, int y1, bool tenBit,
+                              float value = 0.96f) {
+    std::uint64_t painted = 0;
+    const std::uint32_t word = veyra::pipeline::pushHudGuardPack({value, value, value, 1.0f}, tenBit);
+    for (int y = std::max(0, y0); y < std::min(int(h), y1); ++y)
+        for (int x = std::max(0, x0); x < std::min(int(w), x1); ++x)
+            if (hudShapeAt(shape, x, y, x0, y0, x1, y1)) { frame[std::size_t(y) * w + std::size_t(x)] = word; ++painted; }
+    return painted;
+}
+
+enum class Mode { Raw, ComposeOnly, CleanAndCompose, Prior };
 enum class Generator { Simulated, Perfect };
 // Runs `frames` real frames through the guard; for every pair from `from` on, generates the multiplier's frames in the
 // given mode and averages the measures over the generated frames. protectedFrames: sum of protected pixels per pair.
@@ -291,8 +356,8 @@ struct Result { Measure mean; unsigned generated = 0; std::uint64_t protectedPix
 // or "plain" (the generator's output on the overlay-free pictures). For tools/hud_guard_eval --write and its downscale.
 using FrameSink = std::function<void(int k, unsigned sub, float t, const char* kind, const std::vector<std::uint32_t>& words)>;
 inline Result run(const Scene& s, unsigned multiplier, Mode mode, int frames = 16, int from = 8, Generator gen = Generator::Simulated,
-                  const FrameSink& sink = {}) {
-    veyra::pipeline::PushHudGuardReference guard(s.width(), s.height());
+                  const FrameSink& sink = {}, const veyra::pipeline::PushHudGuardParams& rules = {}) {
+    veyra::pipeline::PushHudGuardReference guard(s.width(), s.height(), rules);
     const bool tenBit = s.hdr();
     Result res;
     std::vector<std::uint32_t> prev = s.frame(0, true), prevClean = prev, prevPlain = s.frame(0, false);
@@ -300,14 +365,25 @@ inline Result run(const Scene& s, unsigned multiplier, Mode mode, int frames = 1
     double sums[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int k = 1; k < frames; ++k) {
         const auto b = s.frame(k, true), bPlain = s.frame(k, false);
+        const bool prior = mode == Mode::Prior, cleaned = mode == Mode::CleanAndCompose || prior;
+        // Prior: everything of this pair is decided before the guard learns from B.
+        std::vector<std::vector<std::uint32_t>> priorFrames;
+        auto bClean = prior ? guard.cleanPrior(prev, b, tenBit) : b;
+        if (prior && k >= from)
+            for (unsigned sub = 1; sub < multiplier; ++sub) {
+                const float t = float(sub) / float(multiplier);
+                auto r = gen == Generator::Perfect ? s.truth(k, t, true) : s.interpolate(prevClean, bClean, k, t);
+                guard.composePrior(r, prev, b, t, tenBit, &bClean);
+                priorFrames.push_back(std::move(r));
+            }
         const auto counts = guard.update(prev, b, tenBit, false);
-        const auto bClean = mode == Mode::CleanAndCompose ? guard.clean(b, tenBit) : b;
+        if (mode == Mode::CleanAndCompose) bClean = guard.clean(b, tenBit);
         if (k >= from) {
             res.protectedPixels += counts.protect;
             for (unsigned sub = 1; sub < multiplier; ++sub) {
                 const float t = float(sub) / float(multiplier);
-                auto r = gen == Generator::Perfect ? s.truth(k, t, true) : s.interpolate(mode == Mode::CleanAndCompose ? prevClean : prev, bClean, k, t);
-                if (mode != Mode::Raw) guard.compose(r, prev, b, t, tenBit, mode == Mode::CleanAndCompose ? &bClean : nullptr);
+                auto r = prior ? priorFrames[sub - 1] : gen == Generator::Perfect ? s.truth(k, t, true) : s.interpolate(cleaned ? prevClean : prev, bClean, k, t);
+                if (mode != Mode::Raw && !prior) guard.compose(r, prev, b, t, tenBit, mode == Mode::CleanAndCompose ? &bClean : nullptr);
                 const auto g0 = gen == Generator::Perfect ? s.truth(k, t, false) : s.interpolate(prevPlain, bPlain, k, t);
                 const auto truthNow = s.truth(k, t, true);
                 const auto m = measure(s, r, g0, truthNow);

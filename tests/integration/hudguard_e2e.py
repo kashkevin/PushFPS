@@ -1,14 +1,25 @@
 #!/usr/bin/env python3
-"""End-to-end engine test of HUD Guard (stream "s12-hud", review S12_HUD_REVIEW1 MUST 2): runs the real engine
-(veyra_lowdelay_e2e_tests: EngineController, EnhanceGraph, presenter) with the TEST-ONLY fake VFG on WARP, Live HUD Lock on,
-and asserts from engine.log that the graph hooks run:
+"""End-to-end engine test of Live HUD Lock + HUD Guard (stream "s12-hud" review 1 MUST 2; stream "s13-hud" review 1 MUST 1):
+runs the real engine (veyra_lowdelay_e2e_tests: EngineController, EnhanceGraph, presenter) with the TEST-ONLY fake VFG on
+WARP, Live HUD Lock on, and asserts from engine.log that the graph hooks run, in the order that is in force:
 
-  hg2 / hg3 / hg4   multiplier 2, 3, 4 (SDR): [hud-guard] created; state=executing preClean=on in steady seconds, with
-                    cleans > 0 and composes close to (multiplier - 1) x cleans (each generated frame composed once);
+  hg2 / hg3 / hg4   multiplier 2, 3, 4 (SDR), the fast path (the default): [hud-guard] created; state=executing preClean=on
+                    path=fast in steady seconds, with cleans > 0, composes = the generated frames evaluated, timedFrames > 0,
+                    criticalPathMs >= 0 and the tile counts (lockTiles, guardTiles, cleanTiles) in the line;
   hgHdr             3X from a 10-bit PQ clip (HDR10 output, R10G10B10A2): the same, and the guard created with mode=2;
                     the clip carries the PQ / BT.2020 tags in its container (the file source decides HDR when it opens);
-  hgLowDelay        3X with the Lower delay row on (zero motion source): preClean=off-lower-delay, composes still counted;
-  hgLegacy          VEYRA_TEST_RP_LEGACY_HUD_GUARD=1: "not created", no [hud-guard] state lines (the restoring switch).
+  hgLowDelay        3X with the Lower delay row on (zero motion source): path=fast, preClean=off-lower-delay, composes
+                    still counted, the early private copy timed inside criticalPathMs (copyMs);
+  hgP17             VEYRA_TEST_RP_LEGACY_HUD_FAST=1: path=package17 with Package 17's expectations (the rollback, executed);
+  hgMaster17        VEYRA_TEST_RP_LEGACY_PACKAGE17=1: the same through the master switch; no evidence crops under either;
+  hgLegacy          VEYRA_TEST_RP_LEGACY_HUD_GUARD=1: the guard "not created", state=off-legacy path=package17 (Package 16's lock);
+  hgPan             a still crosshair over a panned texture: protected and cleaned; and one evidence group is written
+                    (an [evidence] line with mark=0 names a group-NN.slev that exists beside the host's logs);
+  hgPanCompose      the same without the pre-clean (VEYRA_TEST_RP_LEGACY_HUD_GUARD_CLEAN);
+  hgToggle          HUD Guard's own switch off at 5 s and on again at 9 s (as the preference): state=off-switch between,
+                    state=executing before and after;
+  hgMark            the soft-edge rule on (--hud-mark) over the pan clip: mark=1, the pair's mark test timed (guardVoteMs),
+                    the evidence group records mark=1.
 Every run: no device removal, no [d3d12-debug] error at all (the debug layer is on when E2E_D3D12_DEBUG=1; id=1047, a
 real frame used by two queues without a fence, was in every run with Live HUD Lock up to Package 16 and is fixed:
 /home/claude/out/research/D3D12_1047.md), no ERROR line of hud-guard / hud-lock. WARP proves the hooks run and are safe, not timing or picture quality.
@@ -23,6 +34,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,19 +42,31 @@ import lowdelay_e2e as base  # noqa: E402
 
 GUARD = re.compile(r"\[(?:INFO |WARN |ERROR)\] \[hud-guard\] (.*)$")
 QUALITY = ["--quality", "5", "--sync", "tearing"]
+# name: (clip kind, host arguments, environment, multiplier, expected preClean state or None when the guard is not
+# created, expectations: path "fast" / "package17"; evidence True (a group must be written) / False (none may be) /
+# None (not judged: the small test picture may not move enough); mark 0 / 1; toggle: the guard's switch is flipped).
+FAST = {"path": "fast", "evidence": None, "mark": 0}
+P17 = {"path": "package17", "evidence": False, "mark": 0}
 RUNS = {
-    "hg2": ("card30", ["--hud-lock", "--multiplier", "2"] + QUALITY, {}, 2, "on"),
-    "hg3": ("card30", ["--hud-lock"] + QUALITY, {}, 3, "on"),
-    "hg4": ("card30", ["--hud-lock", "--multiplier", "4"] + QUALITY, {}, 4, "on"),
+    "hg2": ("card30", ["--hud-lock", "--multiplier", "2"] + QUALITY, {}, 2, "on", FAST),
+    "hg3": ("card30", ["--hud-lock"] + QUALITY, {}, 3, "on", FAST),
+    "hg4": ("card30", ["--hud-lock", "--multiplier", "4"] + QUALITY, {}, 4, "on", FAST),
     # VEYRA_TEST_REPLAY_HDR10_CONTRACT: the replayed file opens as HDR10, as the capture card does (D3D12_1047.md).
-    "hgHdr": ("hdr", ["--hud-lock"] + QUALITY, {"VEYRA_TEST_ASSUME_HDR_DISPLAY": "1", "VEYRA_TEST_REPLAY_HDR10_CONTRACT": "1"}, 3, "on"),
-    "hgLowDelay": ("card30", ["--hud-lock", "--low-delay"] + QUALITY, {"VEYRA_TEST_PREDICT_FLOW": "zero"}, 3, "off-lower-delay"),
-    "hgLegacy": ("card30", ["--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_HUD_GUARD": "1"}, 3, None),
+    "hgHdr": ("hdr", ["--hud-lock"] + QUALITY, {"VEYRA_TEST_ASSUME_HDR_DISPLAY": "1", "VEYRA_TEST_REPLAY_HDR10_CONTRACT": "1"}, 3, "on", FAST),
+    "hgLowDelay": ("card30", ["--hud-lock", "--low-delay"] + QUALITY, {"VEYRA_TEST_PREDICT_FLOW": "zero"}, 3, "off-lower-delay", FAST),
+    # The rollback, executed (stream "s13-hud" review 1 MUST 1 b): Package 17's order by its own switch and by the master.
+    "hgP17": ("card30", ["--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_HUD_FAST": "1"}, 3, "on", P17),
+    "hgMaster17": ("card30", ["--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_PACKAGE17": "1"}, 3, "on", P17),
+    "hgLegacy": ("card30", ["--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_HUD_GUARD": "1"}, 3, None, P17),
     # Review 2 SHOULD 3: a 640 x 360 clip with a still 2-px crosshair over a texture panned in a circle (about 16 px per
     # frame): the guard must find it (protectPx, aimProtectPx > 0; cleanPx > 0 with the pre-clean), with and without
-    # the pre-clean (VEYRA_TEST_RP_LEGACY_HUD_GUARD_CLEAN).
-    "hgPan": ("pan", ["--hud-lock"] + QUALITY, {}, 3, "on"),
-    "hgPanCompose": ("pan", ["--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_HUD_GUARD_CLEAN": "1"}, 3, "off-switch"),
+    # the pre-clean (VEYRA_TEST_RP_LEGACY_HUD_GUARD_CLEAN). The picture moves: one evidence group must be written.
+    "hgPan": ("pan", ["--hud-lock"] + QUALITY, {}, 3, "on", {"path": "fast", "evidence": True, "mark": 0}),
+    "hgPanCompose": ("pan", ["--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_HUD_GUARD_CLEAN": "1"}, 3, "off-switch", FAST),
+    # Stream "s13-hud" review 1 MUST 1 d: the guard's switch off and on again while playing; the soft-edge rule on.
+    "hgToggle": ("card30", ["--hud-lock", "--hud-guard-toggle-at", "5", "--hud-guard-toggle-at", "9"] + QUALITY, {}, 3, "on",
+                 {"path": "fast", "evidence": None, "mark": 0, "toggle": True}),
+    "hgMark": ("pan", ["--hud-lock", "--hud-mark"] + QUALITY, {}, 3, "on", {"path": "fast", "evidence": True, "mark": 1}),
 }
 
 
@@ -102,7 +126,19 @@ def debug_ids(text: str) -> set:
     return {m.group(1) for l in text.splitlines() if "[ERROR]" in l for m in [DEBUG_ID.search(l)] if m}
 
 
-def analyse(name: str, folder: Path, multiplier: int, pre_clean, checks: base.Checks, summary: dict, baseline_ids: set) -> None:
+EVIDENCE = re.compile(r"\[evidence\] group=(\d+) file=evidence\\(group-\d\d\.slev) .* mark=(\d)")
+
+
+def first_number(value) -> float:
+    """'0.123/0.456' (mean/max) -> 0.123; anything else that is not a number -> -1."""
+    try:
+        return float(str(value).split("/")[0])
+    except ValueError:
+        return -1.0
+
+
+def analyse(name: str, folder: Path, multiplier: int, pre_clean, expect: dict, evidence_dir, started: float, checks: base.Checks, summary: dict,
+            baseline_ids: set) -> None:
     log = folder / "engine.log"
     text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
     checks.check(bool(text), f"{name}: engine.log written", str(log))
@@ -125,9 +161,31 @@ def analyse(name: str, folder: Path, multiplier: int, pre_clean, checks: base.Ch
         print(f"----- {name}: engine.log lines on the format and the source -----", flush=True)
         excerpt(text)
         return
-    if pre_clean is None:   # the restoring switch
-        checks.check(any("not created" in m for m in lines) and not created and not states,
-                     f"{name}: VEYRA_TEST_RP_LEGACY_HUD_GUARD restores Package 16 (guard not created, no state lines)", "; ".join(lines[:3]))
+    # The evidence crops (stream "s13-hud"): written when the run must write one, never under the restoring switches.
+    groups = [m for l in text.splitlines() for m in [EVIDENCE.search(l)] if m]
+    summary[name]["evidence"] = [m.group(2) for m in groups]
+    if expect.get("evidence") is True:
+        ok = checks.check(bool(groups), f"{name}: one evidence group was saved ([evidence] line)", "" if groups else "no [evidence] group= line")
+        if ok:
+            checks.check(groups[-1].group(3) == str(expect.get("mark", 0)), f"{name}: the group records mark={expect.get('mark', 0)}", groups[-1].group(0)[:200])
+            if evidence_dir is not None:
+                # veyra::runtime::logsDirectory: "logs" beside the exe, or beside a "runtime_local" folder up to 6 levels above it.
+                tried = [Path(d) / "logs" / "evidence" / groups[-1].group(2) for d in evidence_dir]
+                found = [f for f in tried if f.exists() and f.stat().st_size > 4096 and f.stat().st_mtime >= started - 2]
+                checks.check(bool(found), f"{name}: the file the line names exists and was written by this run ({groups[-1].group(2)})",
+                             "looked in " + "; ".join(str(f.parent) for f in tried[:3]))
+    elif expect.get("evidence") is False:
+        checks.check(not groups and "[evidence]" not in text, f"{name}: no evidence crops under the restoring switch", groups[0].group(0)[:200] if groups else "")
+    else:
+        checks.note(f"{name}: evidence groups saved", str(len(groups)))
+    if pre_clean is None:   # the restoring switch: Package 16's lock, in Package 17's (= Package 16's) order
+        off = [d for d in states if d.get("state") == "off-legacy"]
+        checks.check(any("not created" in m for m in lines) and not created,
+                     f"{name}: VEYRA_TEST_RP_LEGACY_HUD_GUARD restores Package 16 (guard not created)", "; ".join(lines[:3]))
+        checks.check(len(off) >= 3 and all(d.get("path") == "package17" for d in off) and len(off) == len(states),
+                     f"{name}: only state=off-legacy path=package17 lines ({len(off)} of {len(states)})", json.dumps(states[-3:])[:400])
+        checks.check(sum(1 for d in off if base.number(d.get("timedFrames"), 0) > 0) >= 3,
+                     f"{name}: the lock's passes are timed in that order too (timedFrames > 0)", json.dumps(off[-2:])[:400])
         return
     checks.check(bool(created), f"{name}: [hud-guard] created", "; ".join(lines[:2]))
     if name == "hgHdr":
@@ -146,6 +204,41 @@ def analyse(name: str, folder: Path, multiplier: int, pre_clean, checks: base.Ch
                  json.dumps(states[-4:]))
     if not steady:
         return
+    # Stream "s13-hud" review 1 MUST 1 a: the order in force is the one this run is about, and the per-pass timer and
+    # the tile counts are in the line (a fall-back to Package 17's order would pass every other check).
+    path = expect.get("path", "fast")
+    wrong = [d for d in steady if d.get("path") != path]
+    checks.check(not wrong, f"{name}: every steady second runs path={path}", json.dumps(wrong[:2])[:400])
+    timed = [d for d in steady if base.number(d.get("timedFrames"), 0) > 0 and first_number(d.get("criticalPathMs")) >= 0]
+    checks.check(len(timed) >= 3, f"{name}: >= 3 steady seconds with timedFrames > 0 and criticalPathMs >= 0 ({len(timed)} of {len(steady)})",
+                 json.dumps(steady[-2:])[:500])
+    if path == "fast":
+        tiles = [d for d in steady if all(k in d for k in ("lockTiles", "guardTiles", "cleanTiles", "planCleanPx", "centreOnly"))]
+        checks.check(len(tiles) == len(steady), f"{name}: the tile counts of the plan are in every steady line", json.dumps(steady[-1:])[:500])
+        checks.check(all(d.get("centreOnly") == "0" for d in steady), f"{name}: the pre-clean's budget never bit (centreOnly=0)", "")
+        if pre_clean == "off-lower-delay":
+            early = [d for d in timed if first_number(d.get("copyMs")) >= 0 and first_number(d.get("criticalPathMs")) + 1e-6 >= first_number(d.get("copyMs"))]
+            checks.check(len(early) >= 3, f"{name}: the early private copy is timed inside criticalPathMs (copyMs, {len(early)} seconds)", json.dumps(timed[-1:])[:500])
+    else:
+        checks.check(all("lockTiles" not in d for d in steady), f"{name}: no plan and no tile lists in Package 17's order", "")
+    marks = {d.get("mark") for d in steady}
+    checks.check(marks == {str(expect.get("mark", 0))}, f"{name}: the soft-edge rule is {'applied (mark=1)' if expect.get('mark') else 'off (mark=0)'} in every steady second",
+                 str(sorted(str(m) for m in marks)))
+    if expect.get("mark"):
+        voted = [d for d in steady if first_number(d.get("guardVoteMs")) >= 0]
+        checks.check(len(voted) >= 3, f"{name}: the pair's mark test ran and is timed (guardVoteMs in {len(voted)} steady seconds)", json.dumps(steady[-1:])[:500])
+        checks.check(all("zoneTiles" in d for d in steady), f"{name}: the zone's size is in the line (zoneTiles)", "")
+    if expect.get("toggle"):
+        # The guard's switch off and on again: lines of each state in order, and it runs again after the restart.
+        kinds = [d.get("state") for d in states]
+        first_off = kinds.index("off-switch") if "off-switch" in kinds else -1
+        last_off = len(kinds) - 1 - kinds[::-1].index("off-switch") if "off-switch" in kinds else -1
+        checks.check(first_off > 0 and "executing" in kinds[:first_off], f"{name}: executing before the switch-off", str(kinds))
+        checks.check(kinds.count("off-switch") >= 2 and all(d.get("guardSwitch") == "0" and d.get("guardApplied") == "0" for d in states if d.get("state") == "off-switch"),
+                     f"{name}: state=off-switch while it is off ({kinds.count('off-switch')} seconds, guardSwitch=0 guardApplied=0)", str(kinds))
+        after = [d for d in states[last_off + 1:] if d.get("state") == "executing" and d.get("preClean") == "on"] if last_off >= 0 else []
+        checks.check(len(after) >= 2, f"{name}: executing with the pre-clean again after the switch-on ({len(after)} seconds)", str(kinds))
+        checks.check(text.count("[e2e-host] hud guard switch") == 2, f"{name}: the host flipped the switch twice", "")
     ups = sum(base.number(s.get("updates"), 0) for s in steady)
     cleans = sum(base.number(s.get("cleans"), 0) for s in steady)
     composes = sum(base.number(s.get("composes"), 0) for s in steady)
@@ -161,7 +254,9 @@ def analyse(name: str, folder: Path, multiplier: int, pre_clean, checks: base.Ch
     flow = flow_totals(text)
     stamped = guard_stamped(text)
     steady_ts = [ts for ts, d in stamped if d.get("state") == "executing" and d.get("preClean") == pre_clean]
-    if flow and len(steady_ts) >= 2:
+    if expect.get("toggle"):
+        pass   # the seconds with the guard off lie inside the window: composes there are the lock's alone
+    elif flow and len(steady_ts) >= 2:
         t0, t1 = steady_ts[0], steady_ts[-1]
         comp = sum(base.number(d.get("composes"), 0) for ts, d in stamped if t0 < ts <= t1)
         ref = evaluated_at(flow, t1) - evaluated_at(flow, t0)
@@ -257,6 +352,7 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     names = [n for n in a.runs.split(",") if n in RUNS]
     checks = base.Checks()
+    started = {}
     if a.exe:
         exe = Path(a.exe)
         clips = base.make_clips(exe, out, a.size, a.seconds, 0, {RUNS[n][0] for n in names} - {"hdr", "pan"})
@@ -269,17 +365,23 @@ def main(argv=None) -> int:
             if hdr:
                 clips["hdr"] = hdr
         for n in names:
-            kind, args, env_extra, _, _ = RUNS[n]
+            kind, args, env_extra, _, _, _ = RUNS[n]
             if kind not in clips:
                 checks.check(False, f"{n}: its clip ({kind}) could be made", "no clip: HDR10 and the pan clip need ffmpeg (libx265 / libx264)")
                 continue
+            started[n] = time.time()
             base.run_host(exe, clips[kind], out / n, a.seconds, args, env_extra)
     summary = {}
     baseline_ids = set(KNOWN_DEBUG_IDS)
+    # The folders the host's logs can be in (the evidence ring is in logs\\evidence under one of them).
+    evidence_dir = None
+    if a.exe:
+        here = Path(a.exe).resolve().parent
+        evidence_dir = [here] + list(here.parents)[:6]
     for n in names:
         if (out / n / "engine.log").exists():
-            _, _, _, multiplier, pre_clean = RUNS[n]
-            analyse(n, out / n, multiplier, pre_clean, checks, summary, baseline_ids)
+            _, _, _, multiplier, pre_clean, expect = RUNS[n]
+            analyse(n, out / n, multiplier, pre_clean, expect, evidence_dir, started.get(n, 0.0), checks, summary, baseline_ids)
     summary["checks"] = checks.items
     (out / "summary-hudguard.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     print(f"hudguard e2e: {len([c for c in checks.items if c['ok']])} passed, {checks.failed} failed", flush=True)

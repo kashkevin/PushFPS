@@ -1870,6 +1870,39 @@ VPage {
                                 }
                             }
                             PushEffectNote { objectName: "list-fg-note-hudLock"; effect: fgEffect.facts; setting: "hudLock"; pauseSeconds: 1 }
+                            // Stream "s13-hud": HUD Guard and its soft-edge rule, each with its own switch under Live HUD Lock
+                            // (the rows of the quick setup: PushHudGuardRow / PushHudMarkRow; live facts from [settings-effect]).
+                            PushHudGuardRow {
+                                id: listHudGuardRow
+                                objectName: "list-fg-hudguard-row"
+                                switchName: "list-fg-hudguard"
+                                visible: !veyra.presentationOwned
+                                // Review 2 SHOULD 2: nothing runs while frame generation is off.
+                                fgOn: veyra.fgEnabled === true
+                                lockOn: veyra.fgEnabled === true && veyra.hudLock === true
+                                live: fgEffect.facts
+                            }
+                            PushEffectNote { objectName: "list-fg-note-hudGuard"; effect: fgEffect.facts; setting: "hudGuard"; pauseSeconds: 1 }
+                            PushHudMarkRow {
+                                objectName: "list-fg-hudmark-row"
+                                switchName: "list-fg-hudmark"
+                                visible: !veyra.presentationOwned
+                                possible: listHudGuardRow.lockOn && listHudGuardRow.guardOn
+                                live: fgEffect.facts
+                            }
+                            // Stream "s13-turn": Turn assist, NVIDIA VFG only, off by default (EnhancementSettings::turnAssist).
+                            VRow {
+                                objectName: "list-fg-turnassist-row"
+                                label: qsTr("转向辅助（试验）")
+                                visible: veyra.fgBackendName === "vfg"
+                                hint: qsTr("只用于 NVIDIA VFG。转动镜头时，先把整幅画面共同的位移从两帧原帧里去掉再交给补帧，补出来的帧再按各自的时间放回原位；只按整像素移动，不缩放、不变糊。每对原帧单独判断：画面里有两种不同的运动、大面积静止的内容，或位移太小、太大时，这一对帧照常处理。注意：准星、玩家角色和其他固定在屏幕上的小东西不会被排除，在补帧里它们要跟着整个转动移动，所以它们的重影（包括准星）可能比不开时出现得更远；逆着转向移动的小物体在补帧里的运动会变大。比较开和关时请打开“实时 HUD 锁定”。在 NVIDIA 的补帧上是否更清晰还没有在真实显卡上验证；开启“更低延迟”时不起作用。开启后每对原帧多一次估算和拷贝，估算本身要多久还不知道；被处理的那一对帧，第一帧补帧会晚约 0.5–1 毫秒显示（估计，未实测）")
+                                VSwitch {
+                                    objectName: "list-fg-turnassist"
+                                    checked: veyra.turnAssist === true
+                                    onToggled: checked => veyra.turnAssist = checked
+                                }
+                            }
+                            PushEffectNote { objectName: "list-fg-note-turnAssist"; effect: fgEffect.facts; setting: "turnAssist"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 1 }
                             VRow {
                                 label: qsTr("DLSS 性能模式")
                                 visible: veyra.fgBackendName === "dlss"

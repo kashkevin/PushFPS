@@ -18,13 +18,22 @@ enum class GpuStage { Color, Sr, Flow, Nr, Residual, Fg1, Fg2, Fg3, Fg4, Fg5, Fg
     VfgCapture,  // the real frame's copy into VFG's input and the shot-change test (inside Fg1, which is unchanged)
     RealCompose, // the real frame's exclusion-box compose and Live HUD Lock's update
     HudGuard,    // stream "s12-hud": HUD Guard's update and the pre-clean of frame generation's input (pipeline/PushHudGuardPass.h)
+    // PushFPS Package 18 (stream "s13-lat"): the named parts of BaseTail and of a generated frame, for [base-cost] and
+    // [enhance-cost] (engine/PushStageCost.h). Appended: the numbers of every earlier stage are unchanged.
+    EnhMotion,   // optical flow for the enhancement / SR: input reduction, the estimate, its adaptations
+    NrReduce0, NrReduce1, NrReduce2, NrReduce3,   // per enhancement layer: reduction to the processing size + 8-bit encode
+    BaseCopy,    // the 1:1 copy (or plain resize) of the source-size result into the work texture
+    FinalWrite,  // the working picture written into the real frame (output encode)
+    FgRun1, FgRun2,   // VFG: the end of our list -> the start of the list that copies the generated frame back
     Count };
 static_assert(unsigned(GpuStage::Fg5)-unsigned(GpuStage::Fg1)==4);
 static_assert(unsigned(GpuStage::FgBatch)>unsigned(GpuStage::Fg7));
 static_assert(unsigned(GpuStage::Count)<=64,"GpuTimer keeps one mask bit per stage");
+static_assert(unsigned(GpuStage::NrReduce3)-unsigned(GpuStage::NrReduce0)==3&&unsigned(GpuStage::FgRun2)-unsigned(GpuStage::FgRun1)==1);
 inline constexpr unsigned kTimedNrLayers=4,kTimedColorNodes=6,kTimedAaNodes=2,kTimedBeautyNodes=6;
 // NR layers are indexed among EXECUTING layers; Color by parameter ordinal.
 constexpr GpuStage nrLayerStage(unsigned layer){return GpuStage(unsigned(GpuStage::NrLayer0)+layer);}
+constexpr GpuStage nrReduceStage(unsigned layer){return GpuStage(unsigned(GpuStage::NrReduce0)+layer);}
 constexpr GpuStage colorNodeStage(unsigned parameter){return GpuStage(unsigned(GpuStage::ColorNode0)+parameter);}
 // Anti-aliasing and beauty spans are indexed by parameter ordinal, like Color.
 constexpr GpuStage aaNodeStage(unsigned parameter){return GpuStage(unsigned(GpuStage::AaNode0)+parameter);}

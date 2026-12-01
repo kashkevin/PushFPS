@@ -123,4 +123,6 @@ PushKbmWizard 1.0 PushKbmWizard.qml
 PushNeuralRuntime 1.0 PushNeuralRuntime.qml
 PushEffectBoard 1.0 PushEffectBoard.qml
 PushEffectNote 1.0 PushEffectNote.qml
+PushHudGuardRow 1.0 PushHudGuardRow.qml
+PushHudMarkRow 1.0 PushHudMarkRow.qml
 PushRunningNow 1.0 PushRunningNow.qml

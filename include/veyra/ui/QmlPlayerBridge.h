@@ -464,6 +464,8 @@ class QmlPlayerBridge : public QObject {
     // PushFPS 帧节奏修复 (engine/PushPacingRepair.h) and 实时 HUD 锁定 (pipeline/PushHudLock.h).
     Q_PROPERTY(bool pacingRepair READ pacingRepair WRITE setPacingRepair NOTIFY settingsChanged)
     Q_PROPERTY(bool hudLock READ hudLock WRITE setHudLock NOTIFY settingsChanged)
+    // Stream "s13-turn" 转向辅助 (pipeline/PushTurnAssist.h): NVIDIA VFG only, off by default.
+    Q_PROPERTY(bool turnAssist READ turnAssist WRITE setTurnAssist NOTIFY settingsChanged)
     Q_PROPERTY(bool dlssgLiteAvailable READ dlssgLiteAvailable CONSTANT)
     Q_PROPERTY(QString dlssgLiteHint READ dlssgLiteHint NOTIFY snapshotChanged)
     Q_PROPERTY(int contentRate READ contentRate WRITE setContentRate NOTIFY settingsChanged)
@@ -1161,6 +1163,8 @@ public:
     void setPacingRepair(bool value);
     bool hudLock() const;
     void setHudLock(bool value);
+    bool turnAssist() const;
+    void setTurnAssist(bool value);
     void setVfgAutoRegulate(bool value);
     bool dlssgLiteAvailable() const;
     QString dlssgLiteHint() const;

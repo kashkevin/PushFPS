@@ -52,6 +52,10 @@
 #include "veyra/engine/PushPipelineProbe.h"
 #include "veyra/pipeline/PushHudLock.h"
 #include "veyra/pipeline/PushHudGuardPass.h"
+#include "veyra/pipeline/PushHudFastPass.h"
+#include "veyra/pipeline/PushEvidence.h"
+#include "veyra/pipeline/PushTurnAssistPass.h"
+#include "veyra/engine/EnhancementSettings.h"   // stream "s13-turn": the switch's default
 #include "../remoteplay/HudGuardScene.h"
 #include "veyra/pipeline/PushCleanPass.h"
 #include "veyra/pipeline/StreamChangePass.h"
@@ -2635,6 +2639,659 @@ void testHudLock(Gpu& gpu) {
     check(!gpu.debugErrors(), "hud lock: no D3D12 debug errors");
 }
 
+// Stream "s13-turn": Turn assist (pipeline/PushTurnAssistPass.h) against its CPU reference (pipeline/PushTurnAssist.h),
+// and the MECHANISM with a stand-in generator that has a hard motion limit (shaders/TestVfgMotion.hlsl: it follows
+// horizontal motion up to 8 px exactly and cross-fades everything else). On a textured picture panned by 36 px:
+//   - the estimate's header on the GPU equals the CPU reference (shift, assisted, reason, agreeing bands);
+//   - without the assist the stand-in cross-fades (a double image: far from the true in-between picture);
+//   - with it the pair is aligned, the stand-in is inside its range, and every generated frame put back by its share is
+//     the true in-between picture, pixel for pixel, at 2X, 3X and 4X, with a vertical part, SDR and HDR10 words;
+//   - a shift that is not a multiple of 12 leaves its remainder in the pair, which the stand-in then follows;
+//   - a pair that is not assisted (small shift, no previous frame) passes through word for word: no switch-over;
+//   - the put-back pass is predicated on the estimate's own flag: for an unassisted pair the texture keeps what the
+//     plain copy put there, for an assisted pair every pixel is rewritten; the D3D12 debug layer stays silent;
+//   - addendum 1: a second layer inside the stand-in's range (parallax) comes out exact in both layers; a second
+//     layer over three bands (two motions) and still structure over a fifth of the columns are NOT assisted and pass
+//     through word for word; a reversal of direction between pairs gives each pair its own shift; the corner of a
+//     diagonal move is real picture of B (the reference's pixel, never a repeated edge).
+//   - fall back to the normal path for any weak estimate: a weak (no common shift), a two-peaked (two motions) and a
+//     still (still content, small shift, no previous frame) pair gives, word for word, the frame of the unassisted path
+//     (the stand-in on A and B with no pass anywhere); the switch is off in a fresh EnhancementSettings.
+// SIMULATED proof of the mechanism only: the stand-in is not NVIDIA's model and says nothing about its behaviour.
+namespace turn_gpu {
+inline uint32_t hash2(int x, int y, uint32_t seed) {
+    uint32_t h = uint32_t(x) * 0x9E3779B1u ^ (uint32_t(y) * 0x85EBCA77u + seed * 0xC2B2AE3Du);
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+    return h;
+}
+inline int lattice(int x, int y, int cell, uint32_t seed) {   // integer bilinear value noise, 0..255
+    const int fx = x / cell, fy = y / cell, tx = x - fx * cell, ty = y - fy * cell;
+    const auto at = [&](int dx, int dy) { return int(hash2(fx + dx, fy + dy, seed) & 255u); };
+    const int top = at(0, 0) * (cell - tx) + at(1, 0) * tx, bottom = at(0, 1) * (cell - tx) + at(1, 1) * tx;
+    return (top * (cell - ty) + bottom * ty) / (cell * cell);
+}
+// An endless textured picture: shapes of 24 px, detail of 6 px and a per-pixel grain so no 3 x 3 patch repeats nearby.
+inline int scene(int x, int y) {
+    x += 10000; y += 10000;
+    const int v = (lattice(x, y, 24, 1) * 5 + lattice(x, y, 6, 2) * 3) / 8 + int(hash2(x, y, 3) & 15u) - 8;
+    return std::clamp(v, 4, 250);
+}
+inline uint32_t wordOf(int v, bool tenBit) {
+    const uint32_t r = uint32_t(v), g = uint32_t(v), b = uint32_t(255 - v);
+    if (tenBit) return (r * 4 + 1) | ((g * 4 + 2) << 10) | ((b * 4 + 3) << 20) | (3u << 30);
+    return r | (g << 8) | (b << 16) | (255u << 24);
+}
+inline uint32_t lumaOf(uint32_t word, bool tenBit) {   // the shaders' integer luma
+    if (tenBit) { const uint32_t r = word & 1023u, g = (word >> 10) & 1023u, b = (word >> 20) & 1023u; return std::min(255u, (54u * r + 183u * g + 19u * b + 512u) >> 10); }
+    const uint32_t r = word & 255u, g = (word >> 8) & 255u, b = (word >> 16) & 255u;
+    return (54u * r + 183u * g + 19u * b + 128u) >> 8;
+}
+}  // namespace turn_gpu
+
+void testTurnAssist(Gpu& gpu, bool tenBit) {
+    using namespace turn_gpu;
+    constexpr uint32_t W = 384, H = 216, kLimit = 8, kSlots = 6;
+    const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const std::string tag = tenBit ? "turn assist hdr10" : "turn assist";
+    auto* device = gpu.device.Get();
+    const uint32_t pitch = (W * 4 + 255) & ~255u;
+    const uint64_t bytes = uint64_t(pitch) * H;
+    gpu.debugErrors();   // start with an empty message queue
+
+    const auto defaultBuffer = [&](uint64_t size, bool uav) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = size; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; bd.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        ComPtr<ID3D12Resource> r;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)))) r.Reset();
+        return r;
+    };
+    const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+        gpu.list->ResourceBarrier(1, &b);
+    };
+    // The generator's buffers as VfgBackend makes them: A, B, the aligned input, one output; all in COMMON between lists.
+    auto bufA = defaultBuffer(bytes, false), bufB = defaultBuffer(bytes, false), aligned = defaultBuffer(bytes, true), generated = defaultBuffer(bytes, true);
+    check(bufA && bufB && aligned && generated, tag + ": buffers created");
+    if (!bufA || !bufB || !aligned || !generated) return;
+    std::array<Plane, kSlots> frames;
+    std::array<ID3D12Resource*, kSlots> frameTextures{};
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        frames[i] = Plane{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+        frameTextures[i] = frames[i].texture.Get();
+        check(frameTextures[i] != nullptr, tag + ": frame texture created");
+        if (!frameTextures[i]) return;
+    }
+
+    // The stand-in generator's pipeline (as TestVfgBackend binds it: b0, t0 A, t1 B, u0 output).
+    ComPtr<ID3D12RootSignature> motionRoot; ComPtr<ID3D12PipelineState> motionPso;
+    {
+        std::vector<uint8_t> cs;
+        D3D12_ROOT_PARAMETER1 parameters[4]{};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; parameters[0].Constants.Num32BitValues = 8;
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[1].Descriptor.ShaderRegister = 0;
+        parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[2].Descriptor.ShaderRegister = 1;
+        parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; parameters[3].Descriptor.ShaderRegister = 0;
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{}; desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        desc.Desc_1_1.NumParameters = 4; desc.Desc_1_1.pParameters = parameters;
+        ComPtr<ID3DBlob> blob, error;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        const bool made = pipeline::loadShaderBytes("TestVfgMotion.dxil", cs) && SUCCEEDED(D3D12SerializeVersionedRootSignature(&desc, &blob, &error)) &&
+            SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&motionRoot)));
+        if (made) { pd.pRootSignature = motionRoot.Get(); pd.CS = {cs.data(), cs.size()}; }
+        check(made && SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&motionPso))), tag + ": stand-in generator created");
+        if (!motionPso) return;
+    }
+
+    // A picture = the scene moved by (dx, dy): B(x + d) = A(x) when A is the scene itself. Rows from layerFrom down move
+    // by layerDx instead (a second layer); cockpit > 0: that many columns on each side hold a still texture.
+    const auto picture = [&](int dx, int dy, uint32_t layerFrom = 0xFFFFFFFFu, int layerDx = 0, uint32_t cockpit = 0) {
+        std::vector<uint32_t> words(size_t(W) * H);
+        for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+            int v = scene(int(x) - (y >= layerFrom ? layerDx : dx), int(y) - dy);
+            if (x < cockpit || x + cockpit >= W) v = scene(int(x), int(y) + 5000);
+            words[size_t(y) * W + x] = wordOf(v, tenBit);
+        }
+        return words;
+    };
+    const auto recordUpload = [&](const std::vector<uint32_t>& words, ID3D12Resource* target) {
+        auto upload = makeBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD);
+        uint8_t* mapped = nullptr;
+        if (!upload || FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) || !mapped) return ComPtr<ID3D12Resource>{};
+        for (uint32_t y = 0; y < H; ++y) std::memcpy(mapped + size_t(y) * pitch, words.data() + size_t(y) * W, size_t(W) * 4);
+        upload->Unmap(0, nullptr);
+        transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.list->CopyBufferRegion(target, 0, upload.Get(), 0, bytes);
+        transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        return upload;
+    };
+    const auto readBuffer = [&](ID3D12Resource* buffer) {
+        std::vector<uint32_t> words;
+        auto rb = makeBuffer(device, bytes, D3D12_HEAP_TYPE_READBACK);
+        if (!rb || !gpu.begin()) return words;
+        transition(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        gpu.list->CopyBufferRegion(rb.Get(), 0, buffer, 0, bytes);
+        transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (!gpu.submitAndWait()) return words;
+        uint8_t* mapped = nullptr;
+        if (FAILED(rb->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) || !mapped) return words;
+        words.resize(size_t(W) * H);
+        for (uint32_t y = 0; y < H; ++y) std::memcpy(words.data() + size_t(y) * W, mapped + size_t(y) * pitch, size_t(W) * 4);
+        const D3D12_RANGE none{0, 0}; rb->Unmap(0, &none);
+        return words;
+    };
+    // The stand-in's Run for the frame at index / multiplier: A and `second` in, `generated` out.
+    const auto recordGenerate = [&](ID3D12Resource* second, uint32_t index, uint32_t multiplier) {
+        transition(bufA.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition(second, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition(generated.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const std::array<uint32_t, 8> c = {W, H, pitch, tenBit ? 1u : 0u, index, multiplier, kLimit, 2u};
+        gpu.list->SetComputeRootSignature(motionRoot.Get()); gpu.list->SetPipelineState(motionPso.Get());
+        gpu.list->SetComputeRoot32BitConstants(0, 8, c.data(), 0);
+        gpu.list->SetComputeRootShaderResourceView(1, bufA->GetGPUVirtualAddress());
+        gpu.list->SetComputeRootShaderResourceView(2, second->GetGPUVirtualAddress());
+        gpu.list->SetComputeRootUnorderedAccessView(3, generated->GetGPUVirtualAddress());
+        gpu.list->Dispatch((W + 7) / 8, (H + 7) / 8, 1);
+        D3D12_RESOURCE_BARRIER u{}; u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; u.UAV.pResource = generated.Get(); gpu.list->ResourceBarrier(1, &u);
+        transition(generated.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        transition(second, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        transition(bufA.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    };
+    const auto projectionOf = [&](const std::vector<uint32_t>& words, const pipeline::PushTurnGeometry& g) {
+        auto p = std::make_unique<pipeline::PushTurnProjection>();
+        pipeline::pushTurnProject(g, [&](uint32_t x, uint32_t y) { return lumaOf(words[size_t(y) * W + x], tenBit); }, *p);
+        return p;
+    };
+    const auto lumaError = [&](const std::vector<uint32_t>& got, const std::vector<uint32_t>& want, uint32_t margin, uint64_t* different) {
+        double sum = 0; uint64_t count = 0, diff = 0;
+        for (uint32_t y = 0; y < H; ++y) for (uint32_t x = margin; x + margin < W; ++x) {
+            const uint32_t a = got[size_t(y) * W + x], b = want[size_t(y) * W + x];
+            sum += std::abs(int(lumaOf(a, tenBit)) - int(lumaOf(b, tenBit))); ++count; diff += a != b;
+        }
+        if (different) *different = diff;
+        return count ? sum / double(count) : 0.0;
+    };
+
+    struct Outcome { bool ok = false; std::array<uint32_t, pipeline::kPushTurnHeaderUsed> header{}; std::vector<uint32_t> frame; };
+    // One pair through the pass: upload A and B, prepare (estimate + aligned copy), the stand-in's Run on (A, aligned),
+    // then as VfgBackend::copyOutput: the plain copy of the generator's output into the frame's texture and the pass's
+    // write after it (skipped on the GPU unless the pair is assisted); the header read back. copyB: the plain copy
+    // takes B instead of the generator's output, so the frame shows whether the pass rewrote the texture at all.
+    constexpr unsigned kParity = 1;
+    const auto runPair = [&](pipeline::PushTurnAssistPass& pass, const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, bool compare,
+                             uint32_t index, uint32_t multiplier, bool copyB = false) {
+        Outcome out;
+        const unsigned slot = kParity + 2 * (index - 1);
+        if (slot >= kSlots || !gpu.begin()) return out;
+        auto ua = recordUpload(a, bufA.Get()), ub = recordUpload(b, bufB.Get());
+        pass.staleProjections(1 - kParity);   // A's buffer was rewritten behind the pass: its projections are stale
+        const bool prepared = pass.prepare(gpu.list.Get(), kParity, bufA.Get(), bufB.Get(), aligned.Get(), compare);
+        recordGenerate(aligned.Get(), index, multiplier);
+        const auto readState = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        transition(generated.Get(), D3D12_RESOURCE_STATE_COMMON, readState);
+        transition(bufB.Get(), D3D12_RESOURCE_STATE_COMMON, readState);
+        transition(frameTextures[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        {
+            D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+            from.pResource = copyB ? bufB.Get() : generated.Get(); from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            from.PlacedFootprint.Footprint = {F, W, H, 1, pitch};
+            to.pResource = frameTextures[slot]; to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            gpu.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+        pass.setFrame(index, multiplier);
+        const bool written = pass.write(gpu.list.Get(), frameTextures[slot], slot, generated.Get(), bufB.Get());
+        transition(bufB.Get(), readState, D3D12_RESOURCE_STATE_COMMON);
+        transition(generated.Get(), readState, D3D12_RESOURCE_STATE_COMMON);
+        auto rb = recordRead(gpu, frames[slot], D3D12_RESOURCE_STATE_COPY_DEST);
+        transition(frameTextures[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        if (!ua || !ub || !prepared || !written || !rb || !gpu.submitAndWait()) return out;
+        pass.submitted(gpu.value);
+        pass.report(gpu.fence->GetCompletedValue(), -1.0);
+        out.header = pass.lastHeader();
+        const auto raw = mapRead(frames[slot], rb.Get());
+        out.frame.resize(size_t(W) * H);
+        if (raw.size() != out.frame.size() * 4) return out;
+        std::memcpy(out.frame.data(), raw.data(), raw.size());
+        out.ok = true;
+        return out;
+    };
+    const auto sameHeader = [&](const Outcome& o, const pipeline::PushTurnResult& want, const std::string& label) {
+        const auto& h = o.header;
+        const bool same = int32_t(h[pipeline::kPushTurnDx]) == want.dx && int32_t(h[pipeline::kPushTurnDy]) == want.dy &&
+            (h[pipeline::kPushTurnAssisted] != 0) == want.assisted && h[pipeline::kPushTurnReason] == uint32_t(want.reason) &&
+            h[pipeline::kPushTurnAgreeX] == want.axis[0].agree && h[pipeline::kPushTurnAgreeY] == want.axis[1].agree &&
+            std::fabs(std::bit_cast<float>(h[pipeline::kPushTurnQualityX]) - want.axis[0].quality) < 1e-3f;
+        check(same, label + ": the GPU header equals the CPU reference",
+              std::format("d=({},{}) assisted={} reason={} agree={}/{} q={:.4f}", int32_t(h[pipeline::kPushTurnDx]), int32_t(h[pipeline::kPushTurnDy]),
+                          h[pipeline::kPushTurnAssisted], h[pipeline::kPushTurnReason], h[pipeline::kPushTurnAgreeX], h[pipeline::kPushTurnAgreeY],
+                          std::bit_cast<float>(h[pipeline::kPushTurnQualityX])),
+              std::format("d=({},{}) assisted={} reason={} agree={}/{} q={:.4f}", want.dx, want.dy, want.assisted ? 1 : 0, uint32_t(want.reason),
+                          want.axis[0].agree, want.axis[1].agree, want.axis[0].quality));
+    };
+
+    // The switch is off unless the user turns it on (a fresh EnhancementSettings; the graph makes the pass only when asked).
+    check(!veyra::engine::EnhancementSettings{}.turnAssist, tag + ": off by default: a fresh EnhancementSettings has turnAssist off");
+    // The unassisted path, with no pass anywhere: the stand-in's Run on (A, B) as they are; its output buffer is what
+    // the plain copy of today puts into the frame's texture.
+    const auto unassistedFrame = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, uint32_t index, uint32_t multiplier) {
+        std::vector<uint32_t> words;
+        if (!gpu.begin()) return words;
+        auto ua = recordUpload(a, bufA.Get()), ub = recordUpload(b, bufB.Get());
+        recordGenerate(bufB.Get(), index, multiplier);
+        if (ua && ub && gpu.submitAndWait()) words = readBuffer(generated.Get());
+        return words;
+    };
+
+    pipeline::PushTurnAssistPass pass;
+    check(pass.initialize(device, W, H, F, pitch), tag + ": pass created");
+    if (!pass.state()) return;
+    pass.createViews(device, frameTextures.data(), kSlots);
+    const auto g = pass.geometry();
+    check(g.valid() && g.cell == 1 && g.bins[0] == W && g.bins[1] == H && g.onShift == 12, tag + ": geometry of the test size");
+    const auto still = picture(0, 0);
+    const auto projectionA = projectionOf(still, g);
+    bool engaged = false;   // the CPU reference's copy of the GPU's engaged word, updated in the same order
+
+    // 1. A pan of 36 px, 3X: without the assist the stand-in cross-fades; with it both frames are the true pictures.
+    {
+        const auto b = picture(36, 0);
+        // Without: the stand-in on (A, B) directly.
+        std::vector<uint32_t> plain;
+        if (gpu.begin()) {
+            auto ua = recordUpload(still, bufA.Get()), ub = recordUpload(b, bufB.Get());
+            recordGenerate(bufB.Get(), 1, 3);
+            if (ua && ub && gpu.submitAndWait()) plain = readBuffer(generated.Get());
+        }
+        const auto truth1 = picture(12, 0), truth2 = picture(24, 0);
+        check(plain.size() == truth1.size(), tag + ": the stand-in ran on the unaligned pair");
+        if (plain.size() == truth1.size()) {
+            uint64_t different = 0; const double error = lumaError(plain, truth1, 0, &different);
+            checkValue(error > 8.0 && different > uint64_t(W) * H * 9 / 10, tag + ": 36 px is beyond the stand-in's 8 px: a cross-fade, far from the true frame (mean luma error above 8 codes)", error, 8.0);
+            std::printf("INFO %s: unassisted frame 1/3: mean luma error %.2f codes, %llu of %u pixels differ from the true frame\n", tag.c_str(), error,
+                        static_cast<unsigned long long>(different), W * H);
+        }
+        const auto projectionB = projectionOf(b, g);
+        for (uint32_t index = 1; index <= 2; ++index) {
+            const auto want = pipeline::pushTurnDecide(*projectionA, *projectionB, g, true, engaged);
+            check(want.assisted && want.dx == 36 && want.dy == 0, tag + ": the CPU reference finds the 36 px pan");
+            const auto o = runPair(pass, still, b, true, index, 3);
+            check(o.ok, tag + ": assisted pair ran");
+            if (!o.ok) continue;
+            sameHeader(o, want, tag + " pan 36");
+            uint64_t different = 0; const double error = lumaError(o.frame, index == 1 ? truth1 : truth2, 0, &different);
+            checkValue(different == 0, tag + ": case revealed scenery: assisted frame " + std::to_string(index) + "/3 is the true in-between picture, every pixel (the entered strip included)", different, 0);
+            std::printf("INFO %s: assisted frame %u/3: mean luma error %.3f codes, %llu pixels differ\n", tag.c_str(), index, error, static_cast<unsigned long long>(different));
+        }
+        // The aligned input the generator read: A wherever B has the pixel, A in the strip: the pair stands still.
+        const auto alignedWords = readBuffer(aligned.Get());
+        check(alignedWords == still, tag + ": the aligned input equals A (the background stands still for the generator)");
+    }
+    // 2. Both axes and the other multipliers: (-24, 12) at 2X and 4X. Exact everywhere but the corner whose picture is
+    //    in neither real frame: there the reference's real pixel of B (one axis unshifted), never a clamped edge.
+    {
+        const auto b = picture(-24, 12);
+        for (const auto& [index, multiplier] : {std::pair<uint32_t, uint32_t>{1, 2}, {1, 4}, {3, 4}}) {
+            const auto want = pipeline::pushTurnDecide(*projectionA, *projectionOf(b, g), g, true, engaged);
+            const auto o = runPair(pass, still, b, true, index, multiplier);
+            check(o.ok, tag + ": two-axis pair ran");
+            if (!o.ok) continue;
+            sameHeader(o, want, tag + " shift (-24, 12)");
+            const int sx = pipeline::pushTurnShare(-24, index, multiplier), sy = pipeline::pushTurnShare(12, index, multiplier);
+            const auto truth = picture(sx, sy);
+            uint64_t different = 0, cornerDifferent = 0, corner = 0;
+            for (int y = 0; y < int(H); ++y) for (int x = 0; x < int(W); ++x) {
+                const auto s = pipeline::pushTurnResolveSource(x, y, -24, 12, index, multiplier, int(W), int(H));
+                const int bx = x - 24 - sx, by = y + 12 - sy;
+                const uint32_t got = o.frame[size_t(y) * W + size_t(x)];
+                if (s.other && (bx < 0 || by < 0 || bx >= int(W) || by >= int(H))) {
+                    // The corner whose picture is in neither real frame: the reference's real pixel of B (one axis unshifted).
+                    ++corner; cornerDifferent += got != b[size_t(s.y) * W + size_t(s.x)];
+                    continue;
+                }
+                // The aligned input equals A everywhere (the strip filled from A included), so every other pixel is exact.
+                different += got != truth[size_t(y) * W + size_t(x)];
+            }
+            checkValue(different == 0, tag + ": frame " + std::to_string(index) + "/" + std::to_string(multiplier) + " of a (-24, 12) shift is the true picture", different, 0);
+            checkValue(corner > 0 && cornerDifferent == 0, tag + ": case image boundaries: the corner of the diagonal move is real picture of B (the reference's pixel)", cornerDifferent, 0);
+        }
+    }
+    // 3. A shift of 40 px (not a multiple of 12) at 2X: 36 px are taken out, the remaining 4 px are inside the
+    //    stand-in's range and it follows them: the frame is the true picture away from the left and right strips.
+    {
+        const auto b = picture(40, 0);
+        const auto want = pipeline::pushTurnDecide(*projectionA, *projectionOf(b, g), g, true, engaged);
+        const auto o = runPair(pass, still, b, true, 1, 2);
+        check(o.ok && want.assisted && want.dx == 36, tag + ": 40 px pair ran, 36 px taken out");
+        if (o.ok) {
+            sameHeader(o, want, tag + " pan 40");
+            uint64_t different = 0;
+            const double error = lumaError(o.frame, picture(20, 0), 64, &different);
+            std::printf("INFO %s: 40 px pan at 2X: mean luma error %.3f codes inside the margins\n", tag.c_str(), error);
+            checkValue(different == 0, tag + ": the 4 px left in the pair are followed by the stand-in: true picture inside the margins", different, 0);
+        }
+    }
+    // 3b. Addendum 1, parallax inside the generator's range: the lower quarter moves 38 px, the rest 36 px, 2X. 36 px
+    //     are taken out; the stand-in follows the 2 px left in the lower layer: both layers are the true picture (away
+    //     from the side strips and the two rows at the layer's edge, where the stand-in's 3 x 3 patch spans both layers).
+    {
+        const uint32_t from = H * 6 / 8;
+        const auto b = picture(36, 0, from, 38);
+        const auto want = pipeline::pushTurnDecide(*projectionA, *projectionOf(b, g), g, true, engaged);
+        const auto o = runPair(pass, still, b, true, 1, 2);
+        check(o.ok && want.assisted && want.dx == 36 && !want.axis[0].rival && !want.axis[0].twoPeaked, tag + ": case parallax: pair ran, the common 36 px taken out");
+        if (o.ok) {
+            sameHeader(o, want, tag + " parallax 36 / 38");
+            const auto truth = picture(18, 0, from, 19);
+            uint64_t different = 0;
+            for (uint32_t y = 0; y < H; ++y) {
+                if (y + 2 >= from && y < from + 2) continue;
+                for (uint32_t x = 64; x + 64 < W; ++x) different += o.frame[size_t(y) * W + x] != truth[size_t(y) * W + x];
+            }
+            checkValue(different == 0, tag + ": case parallax: both layers of the pair are the true picture", different, 0);
+        }
+    }
+    // 3c. Fall back to the normal path for any weak estimate, decided per pair on the GPU as by the reference: a weak
+    //     estimate (B is another picture: no common shift), a two-peaked one (a second layer over three bands: two
+    //     motions) and a still one (still structure over a fifth of the columns: still content) are not assisted; the
+    //     generator's second input is B word for word and the frame is, word for word, the frame of the unassisted path
+    //     (the stand-in on A and B with no pass anywhere): no seam, no switch-over.
+    {
+        struct Case { const char* name; std::vector<uint32_t> a, b; pipeline::PushTurnReason reason; bool wholeHeader; };
+        const Case cases[] = {
+            {"fallback weak estimate (no common shift)", still, picture(0, 5000), pipeline::PushTurnReason::NoCommonShift, false},
+            {"fallback two-peaked estimate (two motions)", still, picture(36, 0, H * 5 / 8, 48), pipeline::PushTurnReason::TwoMotions, true},
+            {"fallback still estimate (still content)", picture(0, 0, H, 0, W / 10), picture(36, 0, H, 0, W / 10), pipeline::PushTurnReason::StillContent, true},
+        };
+        for (const auto& c : cases) {
+            const auto want = pipeline::pushTurnDecide(*projectionOf(c.a, g), *projectionOf(c.b, g), g, true, engaged);
+            const auto o = runPair(pass, c.a, c.b, true, 1, 3);
+            check(o.ok && !want.assisted && want.reason == c.reason, tag + ": " + c.name + ": the reference falls back for this pair",
+                  pipeline::pushTurnReasonName(want.reason), pipeline::pushTurnReasonName(c.reason));
+            if (!o.ok) continue;
+            // A weak vote is noise by nature: for it the decision is compared (not assisted, the reason, a zero shift),
+            // not the count of bands that happened to agree.
+            if (c.wholeHeader) sameHeader(o, want, tag + " " + c.name);
+            else check(o.header[pipeline::kPushTurnAssisted] == 0 && o.header[pipeline::kPushTurnReason] == uint32_t(c.reason) &&
+                       o.header[pipeline::kPushTurnDx] == 0 && o.header[pipeline::kPushTurnDy] == 0, tag + ": " + std::string(c.name) + ": the GPU falls back as the reference does",
+                       std::format("assisted={} reason={} agree={}/{}", o.header[pipeline::kPushTurnAssisted], o.header[pipeline::kPushTurnReason],
+                                   o.header[pipeline::kPushTurnAgreeX], o.header[pipeline::kPushTurnAgreeY]),
+                       std::format("assisted=0 reason={} (reference agree={}/{})", uint32_t(c.reason), want.axis[0].agree, want.axis[1].agree));
+            check(readBuffer(aligned.Get()) == c.b, tag + ": " + c.name + ": the aligned input is B word for word");
+            check(readBuffer(generated.Get()) == o.frame, tag + ": " + c.name + ": the frame is the generator's output word for word (no seam)");
+            const auto normal = unassistedFrame(c.a, c.b, 1, 3);
+            check(!normal.empty() && normal == o.frame, tag + ": " + c.name + ": the frame is identical to the unassisted path's");
+        }
+    }
+    // 4. Not assisted: a 4 px shift (below the threshold) and a pair without a previous frame. The aligned input is B
+    //    and the written frame is the stand-in's output, word for word: nothing changes when the assist steps aside.
+    for (const bool compare : {true, false}) {
+        const auto b = picture(compare ? 4 : 36, 0);
+        const auto want = pipeline::pushTurnDecide(*projectionA, *projectionOf(b, g), g, compare, engaged);
+        const auto o = runPair(pass, still, b, compare, 1, 3);
+        check(o.ok && !want.assisted, tag + ": unassisted pair ran");
+        if (!o.ok) continue;
+        if (compare) sameHeader(o, want, tag + " small shift");
+        else check(o.header[pipeline::kPushTurnAssisted] == 0 && o.header[pipeline::kPushTurnReason] == uint32_t(pipeline::PushTurnReason::NoPrevious) &&
+                   o.header[pipeline::kPushTurnDx] == 0, tag + ": no previous frame: not assisted");
+        check(readBuffer(aligned.Get()) == b, tag + ": unassisted: the aligned input is B word for word");
+        check(readBuffer(generated.Get()) == o.frame, tag + ": unassisted: the frame is the generator's output word for word");
+        const auto normal = unassistedFrame(still, b, 1, 3);
+        check(!normal.empty() && normal == o.frame, tag + std::string(compare ? ": fallback small shift" : ": fallback no previous frame") + ": the frame is identical to the unassisted path's");
+    }
+    // 5. The put-back pass is predicated on the estimate's own flag. With B as the plain copy in the texture: an assisted
+    //    pair is rewritten in every pixel (the true picture again, nothing of B's copy left); an unassisted pair keeps
+    //    the plain copy untouched (the GPU skipped the pass).
+    {
+        const auto pan = picture(36, 0);
+        auto want = pipeline::pushTurnDecide(*projectionA, *projectionOf(pan, g), g, true, engaged);
+        const auto rewritten = runPair(pass, still, pan, true, 1, 3, true);
+        check(rewritten.ok && want.assisted, tag + ": assisted pair over a copy of B ran");
+        if (rewritten.ok) check(rewritten.frame == picture(12, 0), tag + ": an assisted pair's frame is rewritten in every pixel");
+        const auto slow = picture(4, 0);
+        want = pipeline::pushTurnDecide(*projectionA, *projectionOf(slow, g), g, true, engaged);
+        const auto kept = runPair(pass, still, slow, true, 1, 3, true);
+        check(kept.ok && !want.assisted, tag + ": unassisted pair over a copy of B ran");
+        if (kept.ok) {
+            check(kept.header[pipeline::kPushTurnAssisted] == 0, tag + ": the estimate did not assist the 4 px pair");
+            check(kept.frame == slow, tag + ": an unassisted pair's put-back pass is skipped on the GPU: the texture keeps the plain copy");
+        }
+    }
+    // 6. Thresholds with hysteresis on the GPU (the engaged word): on at 24 px, off below 12, in one sequence, against
+    //    the CPU reference in the same order.
+    if (!tenBit) {
+        pipeline::PushTurnParams rules; rules.onShiftShare = 24.0f / float(W); rules.offShiftShare = 12.0f / float(W);
+        pipeline::PushTurnAssistPass stepped;
+        check(stepped.initialize(device, W, H, F, pitch, rules), tag + ": second pass created");
+        if (stepped.state()) {
+            stepped.createViews(device, frameTextures.data(), kSlots);
+            const auto sg = stepped.geometry();
+            check(sg.onShift == 24 && sg.offShift == 12, tag + ": thresholds 24 / 12 px");
+            bool cpuEngaged = false;
+            // 36 then -36: a reversal of direction between two pairs; each pair gets its own shift (nothing carried on).
+            const int shifts[] = {12, 36, -36, 12, 0, 12};
+            const bool wantAssisted[] = {false, true, true, true, false, false};
+            for (size_t i = 0; i < std::size(shifts); ++i) {
+                const auto b = picture(shifts[i], 0);
+                const auto want = pipeline::pushTurnDecide(*projectionA, *projectionOf(b, sg), sg, true, cpuEngaged, rules);
+                const auto o = runPair(stepped, still, b, true, 1, 3);
+                check(o.ok && want.assisted == wantAssisted[i] && (!want.assisted || want.dx == shifts[i]), tag + ": case direction changes (36 then -36 px) and hysteresis: step " + std::to_string(i) + " as designed");
+                if (o.ok) sameHeader(o, want, tag + " hysteresis step " + std::to_string(i));
+            }
+            // Review 1 S3: a pair the graph did not offer (a reset, a cut) clears the engaged state on the GPU as on the
+            // CPU: 36 px (engaged), a pair not offered, then 12 px is judged by the 24 px threshold again (not assisted;
+            // step 3 above shows the same 12 px assisted while engaged).
+            {
+                const auto engage = runPair(stepped, still, picture(36, 0), true, 1, 3);
+                check(engage.ok && engage.header[pipeline::kPushTurnAssisted] != 0, tag + ": not offered: the 36 px pair before is assisted (engaged)");
+                stepped.notOffered(kParity, "reset");
+                cpuEngaged = false;
+                const auto b = picture(12, 0);
+                const auto want = pipeline::pushTurnDecide(*projectionA, *projectionOf(b, sg), sg, true, cpuEngaged, rules);
+                const auto o = runPair(stepped, still, b, true, 1, 3);
+                check(o.ok && !want.assisted && o.header[pipeline::kPushTurnAssisted] == 0 &&
+                      o.header[pipeline::kPushTurnReason] == uint32_t(pipeline::PushTurnReason::SmallShift),
+                      tag + ": not offered: after a pair the graph did not offer, 12 px is judged by the higher threshold again (engaged cleared)");
+                if (o.ok) sameHeader(o, want, tag + " after a pair not offered");
+            }
+        }
+    }
+    // Review 1 M1: a pair is aligned only when its frames can be put back. A pass without views refuses the pair (records
+    // nothing), and a put-back that is refused anyway is reported (false, counted, logged once): VfgBackend::copyOutput
+    // returns that false and the graph fails frame generation instead of showing a frame left in the aligned position.
+    {
+        pipeline::PushTurnAssistPass noViews;
+        check(noViews.initialize(device, W, H, F, pitch), tag + ": put-back guard: pass created");
+        check(!noViews.covers(frameTextures.data(), kSlots), tag + ": put-back guard: a pass without views does not cover the frame textures");
+        auto stranger = pipeline::makeTexture(device, W, H, F, true);
+        if (noViews.state() && stranger && gpu.begin()) {
+            check(!noViews.prepare(gpu.list.Get(), kParity, bufA.Get(), bufB.Get(), aligned.Get(), true),
+                  tag + ": put-back guard: a pair is not prepared (not aligned) when its frames could not be put back");
+            check(pass.covers(frameTextures.data(), kSlots), tag + ": put-back guard: the pass with views covers the frame textures");
+            const bool prepared = pass.prepare(gpu.list.Get(), kParity, bufA.Get(), bufB.Get(), aligned.Get(), true);
+            transition(stranger.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            pass.setFrame(1, 3);
+            const uint64_t before = pass.refused();
+            const bool written = pass.write(gpu.list.Get(), stranger.Get(), kParity, generated.Get(), bufB.Get());
+            transition(stranger.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            check(prepared && !written && pass.refused() == before + 1, tag + ": put-back guard: a texture without a view is refused, counted and reported");
+            check(gpu.submitAndWait(), tag + ": put-back guard: the list runs");
+        }
+    }
+    check(!gpu.debugErrors(), tag + ": no D3D12 debug-layer error");
+}
+
+// Review 1 M2: the estimate at the size his PC uses. 3840 x 2160, R10G10B10A2, the product's own geometry (cell 8, taps 4,
+// step 4, 480 x 270 bins, ranges 72 x 40 bins, thresholds 48 / 36 px). Pans of 48, 192 and 300 px, a +240 / -240 reversal
+// between pairs and through a pair (-480 px), a pan with a tilt, two layers (192 / 312 px: two motions) and a cockpit-style
+// still band (still content): the GPU's decision header equals pushTurnDecide pair by pair. For the 192 px pan at 3X both
+// generated frames are exact against the translated scene; the generator is replaced by a copy of A (what any generator
+// returns for a pair that stands still: the aligned pair is A twice). SIMULATED scenes; nothing about NVIDIA's model.
+void testTurnAssistFullSize(Gpu& gpu) {
+    using namespace turn_gpu;
+    constexpr uint32_t W = 3840, H = 2160, kSlots = 4;
+    constexpr bool tenBit = true;
+    const DXGI_FORMAT F = DXGI_FORMAT_R10G10B10A2_UNORM;
+    const std::string tag = "turn assist 4k";
+    auto* device = gpu.device.Get();
+    const uint32_t pitch = W * 4;   // 15360: already a multiple of 256
+    const uint64_t bytes = uint64_t(pitch) * H;
+    gpu.debugErrors();
+    const auto defaultBuffer = [&](uint64_t size, bool uav) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = size; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; bd.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        ComPtr<ID3D12Resource> r;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)))) r.Reset();
+        return r;
+    };
+    const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+        gpu.list->ResourceBarrier(1, &b);
+    };
+    auto bufA = defaultBuffer(bytes, false), bufB = defaultBuffer(bytes, false), aligned = defaultBuffer(bytes, true), generated = defaultBuffer(bytes, true);
+    check(bufA && bufB && aligned && generated, tag + ": buffers created");
+    if (!bufA || !bufB || !aligned || !generated) return;
+    std::array<Plane, kSlots> frames;
+    std::array<ID3D12Resource*, kSlots> frameTextures{};
+    for (uint32_t i = 0; i < kSlots; ++i) {
+        frames[i] = Plane{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+        frameTextures[i] = frames[i].texture.Get();
+        if (!frameTextures[i]) { check(false, tag + ": frame texture created"); return; }
+    }
+    const auto picture = [&](int dx, int dy, uint32_t layerFrom = 0xFFFFFFFFu, int layerDx = 0, uint32_t cockpit = 0) {
+        std::vector<uint32_t> words(size_t(W) * H);
+        for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+            int v = scene(int(x) - (y >= layerFrom ? layerDx : dx), int(y) - dy);
+            if (x < cockpit || x + cockpit >= W) v = scene(int(x), int(y) + 5000);
+            words[size_t(y) * W + x] = wordOf(v, tenBit);
+        }
+        return words;
+    };
+    const auto recordUpload = [&](const std::vector<uint32_t>& words, ID3D12Resource* target) {
+        auto upload = makeBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD);
+        uint8_t* mapped = nullptr;
+        if (!upload || FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) || !mapped) return ComPtr<ID3D12Resource>{};
+        std::memcpy(mapped, words.data(), size_t(bytes));
+        upload->Unmap(0, nullptr);
+        transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.list->CopyBufferRegion(target, 0, upload.Get(), 0, bytes);
+        transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        return upload;
+    };
+    const auto projectionOf = [&](const std::vector<uint32_t>& words, const pipeline::PushTurnGeometry& g) {
+        auto p = std::make_unique<pipeline::PushTurnProjection>();
+        pipeline::pushTurnProject(g, [&](uint32_t x, uint32_t y) { return lumaOf(words[size_t(y) * W + x], tenBit); }, *p);
+        return p;
+    };
+
+    pipeline::PushTurnAssistPass pass;
+    check(pass.initialize(device, W, H, F, pitch), tag + ": pass created");
+    if (!pass.state()) return;
+    pass.createViews(device, frameTextures.data(), kSlots);
+    const auto g = pass.geometry();
+    check(g.cell == 8 && g.taps == 4 && g.step == 4 && g.bins[0] == 480 && g.bins[1] == 270 && g.range[0] == 72 && g.range[1] == 40 &&
+          g.onShift == 48 && g.offShift == 36, tag + ": the product's geometry at 3840 x 2160 (cell 8, taps 4, step 4, 480 x 270 bins, ranges 72 x 40, 48 / 36 px)",
+          std::format("cell={} taps={} step={} bins={}x{} range={}x{} on={} off={}", g.cell, g.taps, g.step, g.bins[0], g.bins[1], g.range[0], g.range[1], g.onShift, g.offShift));
+
+    // One pair: upload A and B, prepare; frames (when asked): the stand-in generator's output = A (the aligned pair is still),
+    // the plain copy into the frame's texture, the pass's put-back; the header read back.
+    constexpr unsigned kParity = 1;
+    struct Outcome { bool ok = false; std::array<uint32_t, pipeline::kPushTurnHeaderUsed> header{}; std::vector<uint32_t> frame; };
+    const auto runPair = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, uint32_t index, bool frame) {
+        Outcome out;
+        const unsigned slot = kParity + 2 * (index - 1);
+        if (slot >= kSlots || !gpu.begin()) return out;
+        auto ua = recordUpload(a, bufA.Get()), ub = recordUpload(b, bufB.Get());
+        pass.staleProjections(1 - kParity);
+        const bool prepared = pass.prepare(gpu.list.Get(), kParity, bufA.Get(), bufB.Get(), aligned.Get(), true);
+        bool written = true;
+        ComPtr<ID3D12Resource> rb;
+        if (frame) {
+            transition(bufA.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(generated.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            gpu.list->CopyBufferRegion(generated.Get(), 0, bufA.Get(), 0, bytes);
+            transition(generated.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            transition(bufA.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            const auto readState = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            transition(generated.Get(), D3D12_RESOURCE_STATE_COMMON, readState);
+            transition(bufB.Get(), D3D12_RESOURCE_STATE_COMMON, readState);
+            transition(frameTextures[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+            from.pResource = generated.Get(); from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; from.PlacedFootprint.Footprint = {F, W, H, 1, pitch};
+            to.pResource = frameTextures[slot]; to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            gpu.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            pass.setFrame(index, 3);
+            written = pass.write(gpu.list.Get(), frameTextures[slot], slot, generated.Get(), bufB.Get());
+            transition(bufB.Get(), readState, D3D12_RESOURCE_STATE_COMMON);
+            transition(generated.Get(), readState, D3D12_RESOURCE_STATE_COMMON);
+            rb = recordRead(gpu, frames[slot], D3D12_RESOURCE_STATE_COPY_DEST);
+            transition(frameTextures[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        }
+        if (!ua || !ub || !prepared || !written || (frame && !rb) || !gpu.submitAndWait()) return out;
+        pass.submitted(gpu.value);
+        pass.report(gpu.fence->GetCompletedValue(), -1.0);
+        out.header = pass.lastHeader();
+        if (frame) {
+            const auto raw = mapRead(frames[slot], rb.Get());
+            out.frame.resize(size_t(W) * H);
+            if (raw.size() != out.frame.size() * 4) return out;
+            std::memcpy(out.frame.data(), raw.data(), raw.size());
+        }
+        out.ok = true;
+        return out;
+    };
+    bool engaged = false;   // the CPU reference's copy of the GPU's engaged word, updated in the same order
+    const auto compare = [&](const std::string& name, const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, bool wantAssisted, int wantDx, int wantDy,
+                             pipeline::PushTurnReason wantReason) {
+        const auto want = pipeline::pushTurnDecide(*projectionOf(a, g), *projectionOf(b, g), g, true, engaged);
+        check(want.assisted == wantAssisted && want.dx == wantDx && want.dy == wantDy && want.reason == wantReason, tag + ": " + name + ": the CPU reference decides as designed",
+              std::format("d=({},{}) assisted={} reason={}", want.dx, want.dy, want.assisted ? 1 : 0, pipeline::pushTurnReasonName(want.reason)),
+              std::format("d=({},{}) assisted={} reason={}", wantDx, wantDy, wantAssisted ? 1 : 0, pipeline::pushTurnReasonName(wantReason)));
+        const auto o = runPair(a, b, 1, false);
+        check(o.ok, tag + ": " + name + ": pair ran");
+        if (!o.ok) return;
+        const auto& h = o.header;
+        const bool same = int32_t(h[pipeline::kPushTurnDx]) == want.dx && int32_t(h[pipeline::kPushTurnDy]) == want.dy &&
+            (h[pipeline::kPushTurnAssisted] != 0) == want.assisted && h[pipeline::kPushTurnReason] == uint32_t(want.reason) &&
+            h[pipeline::kPushTurnAgreeX] == want.axis[0].agree && h[pipeline::kPushTurnAgreeY] == want.axis[1].agree &&
+            std::fabs(std::bit_cast<float>(h[pipeline::kPushTurnQualityX]) - want.axis[0].quality) < 1e-3f;
+        check(same, tag + ": " + name + ": the GPU header equals the CPU reference",
+              std::format("d=({},{}) assisted={} reason={} agree={}/{} q={:.4f}", int32_t(h[pipeline::kPushTurnDx]), int32_t(h[pipeline::kPushTurnDy]),
+                          h[pipeline::kPushTurnAssisted], h[pipeline::kPushTurnReason], h[pipeline::kPushTurnAgreeX], h[pipeline::kPushTurnAgreeY],
+                          std::bit_cast<float>(h[pipeline::kPushTurnQualityX])),
+              std::format("d=({},{}) assisted={} reason={} agree={}/{} q={:.4f}", want.dx, want.dy, want.assisted ? 1 : 0, uint32_t(want.reason),
+                          want.axis[0].agree, want.axis[1].agree, want.axis[0].quality));
+    };
+    using R = pipeline::PushTurnReason;
+    const auto still = picture(0, 0);
+    compare("pan 48 px", still, picture(48, 0), true, 48, 0, R::Assisted);
+    compare("pan 192 px", still, picture(192, 0), true, 192, 0, R::Assisted);
+    compare("pan 300 px", still, picture(300, 0), true, 300, 0, R::Assisted);
+    compare("reversal: +240 px", still, picture(240, 0), true, 240, 0, R::Assisted);
+    compare("reversal: then -240 px", still, picture(-240, 0), true, -240, 0, R::Assisted);
+    compare("reversal through the pair (+240 to -240: -480 px)", picture(240, 0), picture(-240, 0), true, -480, 0, R::Assisted);
+    compare("pan with a tilt (-120, 60)", still, picture(-120, 60), true, -120, 60, R::Assisted);
+    compare("two layers (192 / 312 px below 5/8 of the height)", still, picture(192, 0, H * 5 / 8, 312), false, 0, 0, R::TwoMotions);
+    compare("cockpit-style still band (a tenth of the width each side)", picture(0, 0, 0xFFFFFFFFu, 0, W / 10), picture(192, 0, 0xFFFFFFFFu, 0, W / 10),
+            false, 0, 0, R::StillContent);
+    // The 192 px pan at 3X: both generated frames are the translated scene, every pixel (the entered strip included).
+    {
+        const auto b = picture(192, 0);
+        for (uint32_t index = 1; index <= 2; ++index) {
+            const auto o = runPair(still, b, index, true);
+            check(o.ok && o.header[pipeline::kPushTurnAssisted] != 0 && int32_t(o.header[pipeline::kPushTurnDx]) == 192, tag + ": 192 px frame pair ran assisted");
+            if (!o.ok) continue;
+            const auto truth = picture(64 * int(index), 0);
+            uint64_t different = 0;
+            for (size_t i = 0; i < truth.size(); ++i) different += o.frame[i] != truth[i];
+            checkValue(different == 0, tag + ": 192 px pan, frame " + std::to_string(index) + "/3 is the translated scene, every pixel", different, 0);
+        }
+    }
+    check(!gpu.debugErrors(), tag + ": no D3D12 debug-layer error");
+}
+
 // Stream "s12-hud": HUD Guard (pipeline/PushHudGuardPass.h) against its CPU reference (pipeline/PushHudGuard.h) on the
 // synthetic scenes of tests/remoteplay/HudGuardScene.h: a 2-px crosshair at the centre of a picture panned in a circle,
 // a thin bar crossing it, the crosshair changing its value at frame 14 (aiming) and gone from frame 20. Per real frame
@@ -2767,6 +3424,594 @@ void testHudGuard(Gpu& gpu, bool tenBit) {
     checkValue(composeBad == 0, std::format("{}: composed pixels (A == B bit-identical, else within one code)", tag), composeBad, 0);
     checkValue(untouchedBad == 0, std::format("{}: every other pixel of the generated frame untouched", tag), untouchedBad, 0);
     check(!gpu.debugErrors(), std::format("{}: no D3D12 debug errors", tag));
+}
+
+// Stream "s13-hud": the fast path (pipeline/PushHudFastPass.h) against the CPU reference (pipeline/PushHudGuard.h
+// cleanPrior / composePrior / plan) with the mark rule ON, on a crosshair with a 2-px soft rim in a picture panned in
+// a circle; the crosshair is gone from frame 20. In the product's order per real frame: the sparse pre-clean and the
+// sparse compose of the pair with the plan learned up to the frame before, THEN the lock's and the guard's learning and
+// the new plan. Checked: state word, mask and plan equal the reference at every pixel; the tile counts equal the
+// reference's; the cleaned copy is within one code of the reference; a generated frame composed at t = 1/3 and 2/3 is
+// within one code of the reference at every pixel the reference writes and untouched at every other pixel (decisions
+// within 0.002 of a threshold are not judged). Then the lock through the same pass: a HUD that has stood still for 60
+// frames comes from the first real frame of the pair, moving pixels keep the generated ones, and a HUD that goes away
+// is not written in that very pair although the plan still says locked.
+void testHudFast(Gpu& gpu, bool tenBit) {
+    using hud_guard_scene::Scene;
+    constexpr uint32_t W = 160, H = 112;
+    const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const char* tag = tenBit ? "hud fast hdr10" : "hud fast";
+    auto* device = gpu.device.Get();
+    check(pipeline::PushHudFast::supported(device, F), std::format("{}: typed loads of the output format (else the product keeps Package 17's order)", tag));
+    if (!pipeline::PushHudFast::supported(device, F)) return;
+    Plane real[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+    Plane generated{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+    check(real[0].texture && real[1].texture && generated.texture, std::format("{}: textures created", tag));
+    pipeline::PushHudGuardParams rules;
+    rules.mark = true;
+    pipeline::PushHudLock lock;
+    pipeline::PushHudGuardPass guard;
+    pipeline::PushHudFast fast;
+    check(lock.initialize(device, W, H, F, tenBit ? 2u : 0u) && guard.initialize(device, W, H, F, tenBit ? 2u : 0u, true, rules), std::format("{}: lock and guard created", tag));
+    check(fast.initialize(device, W, H, F, tenBit ? 2u : 0u, guard.params()), std::format("{}: created", tag));
+    pipeline::DescriptorStager stager;
+    check(stager.initialize(device, 64), std::format("{}: staging heap", tag));
+    ID3D12Resource* reals[2] = {real[0].texture.Get(), real[1].texture.Get()};
+    ID3D12Resource* gens[1] = {generated.texture.Get()};
+    lock.createViews(device, stager, reals, gens, 1);
+    guard.createViews(device, stager, reals, gens, 1, nullptr);
+    pipeline::PushHudFast::Views views;
+    views.lockState = lock.state(); views.guardMask = guard.mask(); views.guardState = guard.state(); views.guardAcc = guard.accumulated();
+    views.winX = guard.windowX(); views.winY = guard.windowY(); views.winW = guard.windowWidth(); views.winH = guard.windowHeight();
+    views.real[0] = views.video[0] = reals[0]; views.real[1] = views.video[1] = reals[1];
+    views.cleaned = guard.cleaned(); views.generated = gens; views.generatedCount = 1;
+    fast.createViews(device, stager, views);
+    pipeline::PushHudGuardReference ref(W, H, rules);
+    hud_guard_scene::Overlay rimmed{hud_guard_scene::Overlay::Kind::Crosshair, 2, 14, 1.0f};
+    rimmed.rim = 2;
+    const Scene scene(W, H, rimmed, {true, 20}, {}, {}, tenBit);
+    auto bytes = [](const std::vector<uint32_t>& f) { std::vector<uint8_t> b(f.size() * 4); std::memcpy(b.data(), f.data(), b.size()); return b; };
+    auto toWords = [](const std::vector<uint8_t>& b) { std::vector<uint32_t> f(b.size() / 4); std::memcpy(f.data(), b.data(), f.size() * 4); return f; };
+    auto channelDiff = [&](uint32_t a, uint32_t b) {
+        const auto ca = pipeline::pushHudGuardUnpack(a, tenBit), cb = pipeline::pushHudGuardUnpack(b, tenBit);
+        const float scale = tenBit ? 1023.0f : 255.0f;
+        return int(std::lround(std::max({std::fabs(ca.r - cb.r), std::fabs(ca.g - cb.g), std::fabs(ca.b - cb.b)}) * scale));
+    };
+    pipeline::StateTracker states;
+    std::vector<uint32_t> prev;
+    int stateMismatch = 0, maskMismatch = 0, planMismatch = 0, tileMismatch = 0, cleanOff = 0, composeBad = 0, composeChecked = 0, untouchedBad = 0, rebuilt = 0, zonePixels = 0;
+    const uint32_t fill = pipeline::pushHudGuardPack({0.5f, 0.5f, 0.5f, 1}, tenBit);
+    // Review 2 NEW MUST 1: the soft-edge rule switched off at real frame 12 and on again at 16, as the preference does
+    // (PushHudGuardPass, PushHudFast and the reference together). Pair 12 must restore the zone that pair 11 rebuilt in
+    // A's input, without rebuilding it in B; every pair is compared with the reference as below.
+    const int kFrames = 24, kGone = 20, kMarkOff = 12, kMarkOn = 16;
+    int restoreComposed = 0;
+    for (int k = 0; k < kFrames; ++k) {
+        const unsigned parity = unsigned(k) & 1u;
+        const auto b = scene.frame(k, k < kGone);
+        const bool reset = k == 0;
+        if (k == kMarkOff || k == kMarkOn) {
+            const bool on = k == kMarkOn;
+            guard.setMark(on); fast.setMark(on); ref.setMark(on);
+            check(on || (fast.restoresZone() && ref.zoneRestore()), std::format("{}: switched off, the next pair restores the mark's zone", tag));
+        }
+        gpu.begin();
+        auto up = recordFill(gpu, real[parity], bytes(b), states.get(real[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(real[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        // The pair k - 1 -> k with the plan learned up to k - 1.
+        std::vector<uint32_t> cleanedGpu;
+        if (!reset && fast.planned()) {
+            Plane cleanPlane{nullptr, F, W, H, 4};
+            cleanPlane.texture = guard.cleaned();
+            // The product's order: the mark test of the pair once (PushHudVote), then the pre-clean, then the composes.
+            const bool cleaned = fast.vote(gpu.list.Get(), states, parity, pipeline::PushHudFast::Video) && fast.clean(gpu.list.Get(), states, parity, pipeline::PushHudFast::Video);
+            auto rbClean = recordRead(gpu, cleanPlane, states.get(guard.cleaned()));
+            if (!cleaned || !gpu.submitAndWait()) { check(false, std::format("{}: sparse pre-clean ran at frame {}", tag, k)); return; }
+            cleanedGpu = toWords(mapRead(cleanPlane, rbClean.Get()));
+            const auto cleanedCpu = ref.cleanPrior(prev, b, tenBit);
+            for (size_t i = 0; i < cleanedGpu.size(); ++i) { cleanOff += channelDiff(cleanedGpu[i], cleanedCpu[i]) > 1; rebuilt += cleanedCpu[i] != b[i]; }
+            for (const float t : {1.0f / 3.0f, 2.0f / 3.0f}) {
+                std::vector<uint32_t> cpu(size_t(W) * H, fill);
+                ref.composePrior(cpu, prev, b, t, tenBit, &cleanedGpu);
+                gpu.begin();
+                auto upG = recordFill(gpu, generated, bytes(std::vector<uint32_t>(cpu.size(), fill)), states.get(generated.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+                states.set(generated.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+                const bool applied = fast.apply(gpu.list.Get(), states, 0, parity, t, pipeline::PushHudFast::Video, pipeline::PushHudFast::Part::Lock, false) &&
+                                     fast.apply(gpu.list.Get(), states, 0, parity, t, pipeline::PushHudFast::Video, pipeline::PushHudFast::Part::Guard, true);
+                auto rbG = recordRead(gpu, generated, states.get(generated.texture.Get()));
+                if (!applied || !gpu.submitAndWait()) { check(false, std::format("{}: sparse compose ran at frame {}", tag, k)); return; }
+                const auto out = toWords(mapRead(generated, rbG.Get()));
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) {
+                        const size_t i = size_t(y) * W + x;
+                        // A decision too close to the background-match threshold is not judged (the cleaned copy may differ by a code).
+                        if ((ref.plan(x, y) & (pipeline::kPushHudPlanClean | pipeline::kPushHudPlanZone)) &&
+                            std::fabs(std::fabs(pipeline::pushHudGuardWordLuma(b[i], tenBit) - pipeline::pushHudGuardWordLuma(cleanedGpu[i], tenBit)) - guard.params().backgroundMatch) < 0.002f) continue;
+                        if (!ref.composesPrior(prev, b, tenBit, int(x), int(y), &cleanedGpu)) { untouchedBad += out[i] != fill; continue; }
+                        ++composeChecked;
+                        composeBad += channelDiff(out[i], cpu[i]) > 1;
+                        restoreComposed += k == kMarkOff && (ref.plan(x, y) & pipeline::kPushHudPlanZone) && !(ref.plan(x, y) & pipeline::kPushHudPlanClean);
+                    }
+            }
+            gpu.begin();
+        }
+        // Learning, after the pair (the product's order).
+        ref.update(reset ? b : prev, b, tenBit, reset);
+        bool ok = lock.update(gpu.list.Get(), states, parity, reset) && guard.update(gpu.list.Get(), states, parity, reset) && fast.plan(gpu.list.Get(), states, true);
+        Plane statePlane{nullptr, DXGI_FORMAT_R32_UINT, W, H, 4};
+        statePlane.texture = guard.state();
+        Plane maskPlane{nullptr, DXGI_FORMAT_R8_UINT, W, H, 1};
+        maskPlane.texture = guard.mask();
+        Plane planPlane{nullptr, DXGI_FORMAT_R8G8_UINT, W, H, 2};
+        planPlane.texture = fast.planTexture();
+        auto rbState = recordRead(gpu, statePlane, states.get(guard.state()));
+        auto rbMask = recordRead(gpu, maskPlane, states.get(guard.mask()));
+        auto rbPlan = recordRead(gpu, planPlane, states.get(fast.planTexture()));
+        states.set(fast.planTexture(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);   // recordRead leaves it as it found it
+        ok = ok && gpu.submitAndWait();
+        fast.submitted(uint64_t(k) + 1);
+        fast.collect(uint64_t(k) + 1);
+        check(ok, std::format("{}: frame {} learned", tag, k));
+        if (!ok) return;
+        const auto st = toWords(mapRead(statePlane, rbState.Get()));
+        const auto mk = mapRead(maskPlane, rbMask.Get());
+        const auto pl = mapRead(planPlane, rbPlan.Get());
+        const uint32_t tilesX = (W + 15) / 16, tilesY = (H + 15) / 16;
+        std::vector<uint8_t> lockTile(size_t(tilesX) * tilesY, 0), zoneTile(lockTile.size(), 0);
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t i = size_t(y) * W + x;
+                const uint8_t f = ref.plan(x, y);
+                stateMismatch += st[i] != pipeline::pushHudGuardPackCell(ref.cell(x, y));
+                maskMismatch += mk[i] != ref.mask(x, y);
+                planMismatch += pl[i * 2] != f;
+                zonePixels += (f & pipeline::kPushHudPlanZone) != 0;
+                const size_t tile = size_t(y / 16) * tilesX + x / 16;
+                if (pl[i * 2 + 1]) lockTile[tile] = 1;
+                if (f & pipeline::kPushHudPlanZone) zoneTile[tile] = 1;
+            }
+        uint32_t lockTiles = 0, zoneTiles = 0;
+        for (size_t i = 0; i < lockTile.size(); ++i) { lockTiles += lockTile[i]; zoneTiles += zoneTile[i]; }
+        // The tile lists (PushHudList) and the counts the [hud-guard] line prints, against the reference's (no budget bites here).
+        tileMismatch += fast.guardTiles() != ref.guardTiles() || fast.cleanTiles() != ref.cleanTiles() || fast.cleanTilesAll() != ref.cleanTilesAll() ||
+                        fast.cleanWanted() != ref.cleanWanted() || fast.lockTiles() != lockTiles || fast.zoneTiles() != zoneTiles || fast.restricted() || ref.restricted();
+        prev = b;
+    }
+    std::printf("INFO %s: compose checked %d, rebuilt pixel-frames %d, zone pixel-frames %d\n", tag, composeChecked, rebuilt, zonePixels);
+    checkValue(stateMismatch == 0, std::format("{}: state word equals the CPU reference (mark rule on)", tag), stateMismatch, 0);
+    checkValue(maskMismatch == 0, std::format("{}: mask equals the CPU reference", tag), maskMismatch, 0);
+    checkValue(planMismatch == 0, std::format("{}: plan equals the CPU reference at every pixel and frame", tag), planMismatch, 0);
+    checkValue(tileMismatch == 0, std::format("{}: lock, guard, clean and zone tile counts and the cleaned-pixel count equal the reference's", tag), tileMismatch, 0);
+    checkValue(fast.votes() > 10, std::format("{}: the mark test ran once per pair (PushHudVote)", tag), fast.votes(), "> 10");
+    checkValue(restoreComposed > 20, std::format("{}: the pair after the rule was switched off restored zone pixels on the GPU as the reference did", tag),
+               restoreComposed, "> 20");
+    checkValue(zonePixels > 200 && rebuilt > 200 && composeChecked > 200, std::format("{}: the mark's zone is found, rebuilt and composed", tag), zonePixels, "> 200");
+    checkValue(cleanOff == 0, std::format("{}: sparse pre-clean within one code of the reference", tag), cleanOff, 0);
+    checkValue(composeBad == 0, std::format("{}: sparse compose within one code of the reference", tag), composeBad, 0);
+    checkValue(untouchedBad == 0, std::format("{}: every pixel the reference does not write is untouched", tag), untouchedBad, 0);
+    check(!gpu.debugErrors(), std::format("{}: no D3D12 debug errors", tag));
+}
+
+// Stream "s13-hud" review 1 MUST 2: the pre-clean's budget on the GPU. The scene of the unit test
+// hud_guard_clean_budget_is_a_rule_of_the_plan_never_a_cut_list (a crosshair at the centre, a first block of thin
+// strokes away from it for frames 0-41, a second for frames 12-29; a budget of 500 cleaned pixels, a centre square of
+// 4 x 4 tiles), so the count crosses the budget up and down while marks of the first block are on the screen. On every pair the sparse pre-clean and the sparse compose RUN and are compared with the CPU
+// reference that has the same budget, and the plan's counts and restriction with the reference's. Directly, without
+// the reference: while restricted nothing outside the centre square is rebuilt, and every still, protected pixel of
+// the strokes is written at the real frame's value (restored at full strength, the pair in which the restriction
+// starts included). The mark rule is off (the product's default).
+void testHudFastBudget(Gpu& gpu, bool tenBit) {
+    using hud_guard_scene::Scene;
+    constexpr uint32_t W = 256, H = 160, kBudget = 500, kCentre = 4;
+    constexpr int kFrames = 50;
+    const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const char* tag = tenBit ? "hud fast budget hdr10" : "hud fast budget";
+    auto* device = gpu.device.Get();
+    if (!pipeline::PushHudFast::supported(device, F)) { check(false, std::format("{}: typed loads of the output format", tag)); return; }
+    Plane real[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+    Plane generated{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+    pipeline::PushHudLock lock;
+    pipeline::PushHudGuardPass guard;
+    pipeline::PushHudFast fast;
+    check(real[0].texture && real[1].texture && generated.texture && lock.initialize(device, W, H, F, tenBit ? 2u : 0u) &&
+          guard.initialize(device, W, H, F, tenBit ? 2u : 0u, true) && fast.initialize(device, W, H, F, tenBit ? 2u : 0u, guard.params()), std::format("{}: created", tag));
+    fast.setGuardBudget(kBudget, kCentre);
+    pipeline::DescriptorStager stager;
+    check(stager.initialize(device, 64), std::format("{}: staging heap", tag));
+    ID3D12Resource* reals[2] = {real[0].texture.Get(), real[1].texture.Get()};
+    ID3D12Resource* gens[1] = {generated.texture.Get()};
+    lock.createViews(device, stager, reals, gens, 1);
+    guard.createViews(device, stager, reals, gens, 1, nullptr);
+    pipeline::PushHudFast::Views views;
+    views.lockState = lock.state(); views.guardMask = guard.mask(); views.guardState = guard.state(); views.guardAcc = guard.accumulated();
+    views.winX = guard.windowX(); views.winY = guard.windowY(); views.winW = guard.windowWidth(); views.winH = guard.windowHeight();
+    views.real[0] = views.video[0] = reals[0]; views.real[1] = views.video[1] = reals[1];
+    views.cleaned = guard.cleaned(); views.generated = gens; views.generatedCount = 1;
+    fast.createViews(device, stager, views);
+    pipeline::PushHudGuardReference ref(W, H);
+    ref.setBudget(kBudget, kCentre);
+    const Scene scene(W, H, {hud_guard_scene::Overlay::Kind::Crosshair, 2, 14, 1.0f}, {true, 24}, {}, {}, tenBit);
+    auto frameOf = [&](int k) {
+        auto f = scene.frame(k, true);
+        hud_guard_scene::paintBudgetStrokes(f, W, k, tenBit, tenBit ? 0.55f : 0.96f);
+        return f;
+    };
+    auto bytes = [](const std::vector<uint32_t>& f) { std::vector<uint8_t> b(f.size() * 4); std::memcpy(b.data(), f.data(), b.size()); return b; };
+    auto toWords = [](const std::vector<uint8_t>& b) { std::vector<uint32_t> f(b.size() / 4); std::memcpy(f.data(), b.data(), f.size() * 4); return f; };
+    auto channelDiff = [&](uint32_t a, uint32_t b) {
+        const auto ca = pipeline::pushHudGuardUnpack(a, tenBit), cb = pipeline::pushHudGuardUnpack(b, tenBit);
+        const float scale = tenBit ? 1023.0f : 255.0f;
+        return int(std::lround(std::max({std::fabs(ca.r - cb.r), std::fabs(ca.g - cb.g), std::fabs(ca.b - cb.b)}) * scale));
+    };
+    const uint32_t tilesX = (W + 15) / 16, tilesY = (H + 15) / 16;
+    auto centreAt = [&](uint32_t x, uint32_t y) { return pipeline::pushHudGuardCentreTile(x / 16, y / 16, tilesX, tilesY, kCentre); };
+    pipeline::StateTracker states;
+    std::vector<uint32_t> prev;
+    const uint32_t fill = pipeline::pushHudGuardPack({0.5f, 0.5f, 0.5f, 1}, tenBit);
+    int cleanOff = 0, composeBad = 0, composeChecked = 0, untouchedBad = 0, countMismatch = 0, rebuiltOutside = 0, rebuiltCentre = 0, rebuiltFree = 0;
+    int strokesChecked = 0, strokeNotRestored = 0, enters = 0, leaves = 0, restrictedPairs = 0;
+    bool was = false;
+    for (int k = 0; k < kFrames; ++k) {
+        const unsigned parity = unsigned(k) & 1u;
+        const auto b = frameOf(k);
+        const bool reset = k == 0;
+        gpu.begin();
+        auto up = recordFill(gpu, real[parity], bytes(b), states.get(real[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(real[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        if (!reset && fast.planned()) {
+            const bool restricted = ref.restricted();   // of the plan in force for this pair
+            enters += restricted && !was; leaves += !restricted && was; restrictedPairs += restricted;
+            was = restricted;
+            Plane cleanPlane{nullptr, F, W, H, 4};
+            cleanPlane.texture = guard.cleaned();
+            const bool cleaned = fast.vote(gpu.list.Get(), states, parity, pipeline::PushHudFast::Video) && fast.clean(gpu.list.Get(), states, parity, pipeline::PushHudFast::Video);
+            auto rbClean = recordRead(gpu, cleanPlane, states.get(guard.cleaned()));
+            if (!cleaned || !gpu.submitAndWait()) { check(false, std::format("{}: sparse pre-clean ran at frame {}", tag, k)); return; }
+            const auto cleanedGpu = toWords(mapRead(cleanPlane, rbClean.Get()));
+            const auto cleanedCpu = ref.cleanPrior(prev, b, tenBit);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t i = size_t(y) * W + x;
+                    cleanOff += channelDiff(cleanedGpu[i], cleanedCpu[i]) > 1;
+                    if (cleanedGpu[i] == b[i]) continue;
+                    rebuiltOutside += restricted && !centreAt(x, y);
+                    rebuiltCentre += restricted && centreAt(x, y);
+                    rebuiltFree += !restricted && !centreAt(x, y) && k < hud_guard_scene::kBudgetGone;
+                }
+            const float t = (k & 2) ? 1.0f / 3.0f : 2.0f / 3.0f;
+            std::vector<uint32_t> cpu(size_t(W) * H, fill);
+            ref.composePrior(cpu, prev, b, t, tenBit, &cleanedGpu);
+            gpu.begin();
+            auto upG = recordFill(gpu, generated, bytes(std::vector<uint32_t>(cpu.size(), fill)), states.get(generated.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(generated.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            const bool applied = fast.apply(gpu.list.Get(), states, 0, parity, t, pipeline::PushHudFast::Video, pipeline::PushHudFast::Part::Guard, true);
+            auto rbG = recordRead(gpu, generated, states.get(generated.texture.Get()));
+            if (!applied || !gpu.submitAndWait()) { check(false, std::format("{}: sparse compose ran at frame {}", tag, k)); return; }
+            const auto out = toWords(mapRead(generated, rbG.Get()));
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t i = size_t(y) * W + x;
+                    const uint8_t f = ref.planInForce(int(x), int(y));
+                    // The strokes, directly: protected, the same in both real frames, outside the centre while restricted.
+                    if (restricted && !centreAt(x, y) && (f & pipeline::kPushHudPlanProtect) && prev[i] == b[i] && hud_guard_scene::budgetStrokeAt(k, int(x), int(y))) {
+                        ++strokesChecked;
+                        strokeNotRestored += channelDiff(out[i], b[i]) > 1;
+                    }
+                    // A decision too close to the background-match threshold is not judged (the cleaned copy may differ by a code).
+                    if ((f & (pipeline::kPushHudPlanClean | pipeline::kPushHudPlanZone)) &&
+                        std::fabs(std::fabs(pipeline::pushHudGuardWordLuma(b[i], tenBit) - pipeline::pushHudGuardWordLuma(cleanedGpu[i], tenBit)) - guard.params().backgroundMatch) < 0.002f) continue;
+                    if (!ref.composesPrior(prev, b, tenBit, int(x), int(y), &cleanedGpu)) { untouchedBad += out[i] != fill; continue; }
+                    ++composeChecked;
+                    composeBad += channelDiff(out[i], cpu[i]) > 1;
+                }
+            gpu.begin();
+        }
+        ref.update(reset ? b : prev, b, tenBit, reset);
+        bool ok = lock.update(gpu.list.Get(), states, parity, reset) && guard.update(gpu.list.Get(), states, parity, reset) && fast.plan(gpu.list.Get(), states, true);
+        ok = ok && gpu.submitAndWait();
+        fast.submitted(uint64_t(k) + 1);
+        fast.collect(uint64_t(k) + 1);
+        check(ok, std::format("{}: frame {} learned", tag, k));
+        if (!ok) return;
+        countMismatch += fast.restricted() != ref.restricted() || fast.cleanWanted() != ref.cleanWanted() || fast.cleanTiles() != ref.cleanTiles() ||
+                         fast.cleanTilesAll() != ref.cleanTilesAll() || fast.guardTiles() != ref.guardTiles();
+        prev = b;
+    }
+    std::printf("INFO %s: restricted pairs %d, compose checked %d, strokes checked %d, rebuilt at the centre while restricted %d, away from it before %d\n", tag,
+                restrictedPairs, composeChecked, strokesChecked, rebuiltCentre, rebuiltFree);
+    checkValue(enters == 1 && leaves == 1 && restrictedPairs >= 8, std::format("{}: the count crossed the budget up once and down once", tag), restrictedPairs, ">= 8, one entry, one exit");
+    checkValue(countMismatch == 0, std::format("{}: restriction, cleaned pixels and tile counts of every plan equal the reference's", tag), countMismatch, 0);
+    checkValue(cleanOff == 0, std::format("{}: sparse pre-clean within one code of the reference on every pair", tag), cleanOff, 0);
+    checkValue(composeBad == 0 && composeChecked > 2000, std::format("{}: sparse compose within one code of the reference on every pair", tag), composeBad, 0);
+    checkValue(untouchedBad == 0, std::format("{}: every pixel the reference does not write is untouched", tag), untouchedBad, 0);
+    checkValue(rebuiltOutside == 0, std::format("{}: while restricted nothing outside the centre square is rebuilt", tag), rebuiltOutside, 0);
+    checkValue(rebuiltCentre > 100 && rebuiltFree > 100, std::format("{}: the centre keeps its pre-clean while restricted; the strokes had theirs before", tag), rebuiltCentre, "> 100");
+    checkValue(strokesChecked > 1000 && strokeNotRestored == 0, std::format("{}: while restricted the strokes are restored at the real frame's value", tag), strokeNotRestored, 0);
+    check(!gpu.debugErrors(), std::format("{}: no D3D12 debug errors", tag));
+}
+
+
+// tenBit (review 1 SHOULD 7): R10G10B10A2 with output mode 2 (HDR10), the owner's configuration.
+void testHudFastLock(Gpu& gpu, bool tenBit) {
+    constexpr uint32_t W = 256, H = 144;
+    const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const unsigned mode = tenBit ? 2u : 0u;
+    const std::string tagText = tenBit ? "hud fast lock hdr10" : "hud fast lock";
+    const char* tag = tagText.c_str();
+    auto* device = gpu.device.Get();
+    if (!pipeline::PushHudFast::supported(device, F)) { check(false, std::format("{}: typed loads of the output format", tag)); return; }
+    Plane real[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+    Plane generated{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+    pipeline::PushHudLock lock;
+    pipeline::PushHudFast fast;
+    check(real[0].texture && real[1].texture && generated.texture && lock.initialize(device, W, H, F, mode) &&
+          fast.initialize(device, W, H, F, mode, pipeline::pushHudGuardModeParams({}, mode)), std::format("{}: created (no guard)", tag));
+    pipeline::DescriptorStager stager;
+    check(stager.initialize(device, 64), std::format("{}: staging heap", tag));
+    ID3D12Resource* reals[2] = {real[0].texture.Get(), real[1].texture.Get()};
+    ID3D12Resource* gens[1] = {generated.texture.Get()};
+    lock.createViews(device, stager, reals, gens, 1);
+    pipeline::PushHudFast::Views views;
+    views.lockState = lock.state();
+    views.real[0] = views.video[0] = reals[0]; views.real[1] = views.video[1] = reals[1];
+    views.generated = gens; views.generatedCount = 1;
+    fast.createViews(device, stager, views);
+    auto hudAt = [](uint32_t x, uint32_t y) { return x >= 20 && x < 100 && y >= 10 && y < 40; };
+    auto picture = [&](int shift, bool hud) {
+        std::vector<uint8_t> px(size_t(W) * H * 4);
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                uint8_t v;
+                if (hud && hudAt(x, y)) v = ((x / 3) % 2) ? 230 : 25;
+                else {
+                    uint32_t h = uint32_t(int(x) + shift) * 374761393u + uint32_t(int(y) + shift / 3) * 668265263u;
+                    h = (h ^ (h >> 13)) * 1274126177u;
+                    v = uint8_t(40 + (h >> 25));
+                }
+                uint8_t* p = px.data() + (size_t(y) * W + x) * 4;
+                if (tenBit) {   // the same grey as a 10-bit code in each channel
+                    const uint32_t c = uint32_t(v) * 1023u / 255u, word = c | (c << 10) | (c << 20) | (3u << 30);
+                    std::memcpy(p, &word, 4);
+                } else { p[0] = p[1] = p[2] = v; p[3] = 255; }
+            }
+        return px;
+    };
+    // The generated frame's stand-in: one grey everywhere. A pixel is compared as its four bytes.
+    const std::vector<uint8_t> grey = [&] {
+        std::vector<uint8_t> px(size_t(W) * H * 4, 128);
+        if (tenBit) { const uint32_t word = 512u | (512u << 10) | (512u << 20) | (3u << 30); for (size_t i = 0; i < px.size(); i += 4) std::memcpy(px.data() + i, &word, 4); }
+        else for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;   // opaque, as the real frames: the lock writes colour only
+        return px;
+    }();
+    auto same = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, size_t k) { return std::memcmp(a.data() + k, b.data() + k, 4) == 0; };
+    pipeline::StateTracker states;
+    std::vector<uint8_t> last, before;
+    // One real frame in the product's order: the pair's compose with the plan of the frame before (returned in `out`),
+    // then the learning and the new plan.
+    auto frame = [&](int i, bool hud, bool reset, std::vector<uint8_t>* out) {
+        const unsigned parity = unsigned(i) & 1u;
+        gpu.begin();
+        before = last;
+        last = picture(i * 5, hud);
+        auto up = recordFill(gpu, real[parity], last, states.get(real[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(real[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        ComPtr<ID3D12Resource> rb, upG;
+        bool ok = true;
+        if (out) {
+            upG = recordFill(gpu, generated, grey, states.get(generated.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(generated.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            ok = fast.apply(gpu.list.Get(), states, 0, parity, 0.5f, pipeline::PushHudFast::Video, pipeline::PushHudFast::Part::Lock, false);
+            rb = recordRead(gpu, generated, states.get(generated.texture.Get()));
+        }
+        ok = ok && lock.update(gpu.list.Get(), states, parity, reset) && fast.plan(gpu.list.Get(), states, false) && gpu.submitAndWait();
+        if (ok && out) *out = mapRead(generated, rb.Get());
+        return ok;
+    };
+    bool ran = true;
+    int i = 0;
+    for (; i < 60; ++i) ran = ran && frame(i, true, i == 0, nullptr);
+    check(ran, std::format("{}: 60 real frames learned", tag));
+    std::vector<uint8_t> out;
+    check(frame(i, true, false, &out), std::format("{}: a generated frame is composed", tag));
+    int hudHeld = 0, hudTotal = 0, bgKept = 0, bgTotal = 0;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            const size_t k = (size_t(y) * W + x) * 4;
+            if (hudAt(x, y)) { ++hudTotal; hudHeld += same(out, before, k); }
+            else if (x >= 110 || y >= 50) { ++bgTotal; bgKept += same(out, grey, k); }
+        }
+    std::printf("INFO %s: HUD pixels from the first real frame of the pair %d/%d, moving pixels kept %d/%d\n", tag, hudHeld, hudTotal, bgKept, bgTotal);
+    checkValue(hudHeld >= hudTotal * 95 / 100, std::format("{}: the HUD comes from the real frame", tag), hudHeld, std::format(">= {}", hudTotal * 95 / 100));
+    checkValue(bgKept == bgTotal, std::format("{}: the moving picture keeps the generated pixels", tag), bgKept, bgTotal);
+    // The HUD goes away in THIS pair: the plan still says locked, the pair itself says changed: nothing of it is written.
+    ++i;
+    check(frame(i, false, false, &out), std::format("{}: the pair in which the HUD went away", tag));
+    int stale = 0;
+    for (uint32_t y = 12; y < 38; ++y) for (uint32_t x = 22; x < 98; ++x) stale += !same(out, grey, (size_t(y) * W + x) * 4);
+    checkValue(stale <= 26 * 76 * 5 / 100, std::format("{}: a HUD that went away in the pair is not written (no stale patch)", tag), stale, "<= 5 % (pixels whose value did not change)");
+    // A reset starts over.
+    ++i;
+    check(frame(i, true, true, nullptr), std::format("{}: reset runs", tag));
+    ++i;
+    check(frame(i, true, false, &out), std::format("{}: composed after a reset", tag));
+    int afterReset = 0;
+    for (size_t k = 0; k < out.size(); k += 4) afterReset += !same(out, grey, k);
+    checkValue(afterReset == 0, std::format("{}: nothing is locked right after a reset", tag), afterReset, 0);
+    check(!gpu.debugErrors(), std::format("{}: no D3D12 debug errors", tag));
+}
+
+// Stream "s13-hud" review 1 SHOULD 4 (b): the soft-edge rule's running means start from zero when the rule is switched
+// on (they were not kept up while it was off) and at every reset. The rule on for 8 real frames, off for 4, on again:
+// from the switch-on, the means and the state words equal the CPU reference's, which clears them at that moment
+// (PushHudGuardReference::setMark). Had the old means been kept, they would differ.
+void testHudFastMarkSwitch(Gpu& gpu) {
+    using hud_guard_scene::Scene;
+    constexpr uint32_t W = 160, H = 112;
+    constexpr DXGI_FORMAT F = DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto* device = gpu.device.Get();
+    Plane real[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+    Plane generated{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+    pipeline::PushHudGuardParams rules;
+    rules.mark = true;
+    pipeline::PushHudGuardPass guard;
+    check(real[0].texture && real[1].texture && generated.texture && guard.initialize(device, W, H, F, 0, true, rules), "hud mark switch: created");
+    pipeline::DescriptorStager stager;
+    check(stager.initialize(device, 64), "hud mark switch: staging heap");
+    ID3D12Resource* reals[2] = {real[0].texture.Get(), real[1].texture.Get()};
+    ID3D12Resource* gens[1] = {generated.texture.Get()};
+    guard.createViews(device, stager, reals, gens, 1, nullptr);
+    check(guard.windowWidth() == W && guard.windowHeight() == H && guard.windowX() == 0 && guard.windowY() == 0, "hud mark switch: the mark window is the whole small picture");
+    pipeline::PushHudGuardReference ref(W, H, rules);
+    hud_guard_scene::Overlay rimmed{hud_guard_scene::Overlay::Kind::Crosshair, 2, 14, 1.0f};
+    rimmed.rim = 2;
+    const Scene scene(W, H, rimmed, {true, 20});
+    auto bytes = [](const std::vector<uint32_t>& f) { std::vector<uint8_t> b(f.size() * 4); std::memcpy(b.data(), f.data(), b.size()); return b; };
+    auto toWords = [](const std::vector<uint8_t>& b) { std::vector<uint32_t> f(b.size() / 4); std::memcpy(f.data(), b.data(), f.size() * 4); return f; };
+    pipeline::StateTracker states;
+    std::vector<uint32_t> prev;
+    int meansMismatch = 0, stateMismatch = 0, meansHeld = 0, meansAtSwitch = 0, checkedFrames = 0;
+    for (int k = 0; k < 18; ++k) {
+        const unsigned parity = unsigned(k) & 1u;
+        const bool reset = k == 0;
+        if (k == 8) { guard.setMark(false); ref.setMark(false); }
+        if (k == 12) { guard.setMark(true); ref.setMark(true); }
+        const auto b = scene.frame(k, true);
+        gpu.begin();
+        auto up = recordFill(gpu, real[parity], bytes(b), states.get(real[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(real[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        ref.update(reset ? b : prev, b, false, reset);
+        prev = b;
+        bool ok = guard.update(gpu.list.Get(), states, parity, reset);
+        Plane statePlane{nullptr, DXGI_FORMAT_R32_UINT, W, H, 4};
+        statePlane.texture = guard.state();
+        Plane accPlane{nullptr, DXGI_FORMAT_R32_UINT, W, H, 4};
+        accPlane.texture = guard.accumulated();
+        auto rbState = recordRead(gpu, statePlane, states.get(guard.state()));
+        auto rbAcc = recordRead(gpu, accPlane, states.get(guard.accumulated()));
+        ok = ok && gpu.submitAndWait();
+        check(ok, std::format("hud mark switch: frame {} learned", k));
+        if (!ok) return;
+        const auto st = toWords(mapRead(statePlane, rbState.Get()));
+        const auto acc = toWords(mapRead(accPlane, rbAcc.Get()));
+        if (k == 7) for (const uint32_t v : acc) meansHeld += v != 0;                       // what the rule had learned before it was switched off
+        if (k < 12) continue;
+        ++checkedFrames;
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t i = size_t(y) * W + x;
+                meansMismatch += acc[i] != ref.accumulated(x, y);
+                stateMismatch += st[i] != pipeline::pushHudGuardPackCell(ref.cell(x, y));
+                // At the switch-on a mean holds at most this one frame's contribution (it started from zero).
+                if (k == 12) meansAtSwitch += (acc[i] & 0xffffu) > 255u || (acc[i] >> 16) > 255u;
+            }
+    }
+    checkValue(meansHeld > 1000, "hud mark switch: the rule had learned means before it was switched off", meansHeld, "> 1000");
+    checkValue(checkedFrames == 6 && meansMismatch == 0, "hud mark switch: from the switch-on the running means equal the reference's (cleared, then rebuilt)", meansMismatch, 0);
+    checkValue(meansAtSwitch == 0, "hud mark switch: in the frame of the switch-on no mean holds more than that frame", meansAtSwitch, 0);
+    checkValue(stateMismatch == 0, "hud mark switch: the state words equal the reference's", stateMismatch, 0);
+    check(!gpu.debugErrors(), "hud mark switch: no D3D12 debug errors");
+}
+
+// Stream "s13-hud": the per-pass GPU timer and the evidence crops (pipeline/PushEvidence.h) end to end on this device:
+// a group of real A, input A, real B, input B and two generated frames (each as returned and as shown) is recorded, read back by the worker thread and
+// written as one file whose header and size are as documented; a group whose picture did not move is not written.
+void testHudEvidence(Gpu& gpu) {
+    constexpr uint32_t W = 320, H = 200;
+    constexpr DXGI_FORMAT F = DXGI_FORMAT_R10G10B10A2_UNORM;
+    auto* device = gpu.device.Get();
+    Plane tex[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+    pipeline::PushEvidence evidence;
+    check(tex[0].texture && tex[1].texture && evidence.initialize(device, W, H, F, 2), "evidence: created");
+    pipeline::PushHudTimer timer;
+    check(timer.initialize(device, gpu.queue.Get()), "evidence: per-pass timer created");
+    auto picture = [&](int shift) {
+        std::vector<uint8_t> px(size_t(W) * H * 4);
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                uint32_t h = uint32_t((int(x) + shift) / 5) * 374761393u + uint32_t(int(y) / 5) * 668265263u;
+                h = (h ^ (h >> 13)) * 1274126177u;
+                const uint32_t v = 100u + (h >> 23), word = v | (v << 10) | (v << 20) | (3u << 30);
+                std::memcpy(px.data() + (size_t(y) * W + x) * 4, &word, 4);
+            }
+        return px;
+    };
+    pipeline::StateTracker states;
+    const uint64_t before = evidence.saved();
+    uint64_t fence = 0;
+    auto group = [&](int64_t nowMs, int shiftB) {
+        // Frame A.
+        gpu.begin();
+        auto upA = recordFill(gpu, tex[0], picture(0), states.get(tex[0].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(tex[0].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        timer.frame(gpu.list.Get());
+        const auto phaseA = evidence.beginFrame(nowMs, true, true);
+        timer.mark(gpu.list.Get(), pipeline::PushHudTimer::GuardClean, false, true);
+        evidence.record(gpu.list.Get(), states, tex[0].texture.Get(), 0);
+        evidence.record(gpu.list.Get(), states, tex[0].texture.Get(), 1);
+        timer.mark(gpu.list.Get(), pipeline::PushHudTimer::GuardClean, true, true);
+        bool ok = phaseA == pipeline::PushEvidence::FrameA && gpu.submitAndWait();
+        timer.submitted(++fence);
+        evidence.endFrame(fence, 3, 0);
+        // Frame B and the pair's generated frames.
+        gpu.begin();
+        auto upB = recordFill(gpu, tex[1], picture(shiftB), states.get(tex[1].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(tex[1].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        timer.frame(gpu.list.Get());
+        const auto phaseB = evidence.beginFrame(nowMs + 33, true, true);
+        evidence.record(gpu.list.Get(), states, tex[1].texture.Get(), 2);
+        evidence.record(gpu.list.Get(), states, tex[1].texture.Get(), 3);
+        evidence.record(gpu.list.Get(), states, tex[0].texture.Get(), 33, 333);   // generated 1 as the generator returned it
+        evidence.record(gpu.list.Get(), states, tex[0].texture.Get(), 17, 333);   // and as shown
+        evidence.record(gpu.list.Get(), states, tex[1].texture.Get(), 34, 667);
+        evidence.record(gpu.list.Get(), states, tex[1].texture.Get(), 18, 667);
+        ok = ok && phaseB == pipeline::PushEvidence::FrameB && gpu.submitAndWait();
+        timer.submitted(++fence);
+        evidence.endFrame(fence, 3, 1u | 2u | 4u);
+        timer.collect(fence);
+        evidence.collect(fence);
+        evidence.drain();
+        return ok;
+    };
+    check(group(1000, 0), "evidence: a group of a still picture is recorded");
+    checkValue(evidence.saved() == before, "evidence: a picture that did not move is not saved", evidence.saved() - before, 0);
+    check(evidence.beginFrame(1500, true, true) == pipeline::PushEvidence::None, "evidence: the next try waits 2 s");
+    check(group(4000, 40), "evidence: a group of a moving picture is recorded");
+    checkValue(evidence.saved() == before + 1, "evidence: the moving group is saved by the worker", evidence.saved() - before, 1);
+    check(evidence.beginFrame(9000, true, true) == pipeline::PushEvidence::None, "evidence: after a saved group the next waits 20 s");
+    {   // Review 1 SHOULD 3 (b): the 20 s are the process's. A second recorder (a rebuilt graph) does not start them again.
+        pipeline::PushEvidence rebuilt;
+        check(rebuilt.initialize(device, W, H, F, 2), "evidence: a second recorder (as after a graph rebuild)");
+        check(rebuilt.beginFrame(9000, true, true) == pipeline::PushEvidence::None, "evidence: a rebuilt graph's recorder waits for the same 20 s");
+        check(rebuilt.beginFrame(4000 + 20000, true, true) == pipeline::PushEvidence::FrameA && rebuilt.tries() == 1, "evidence: ... and may start after them (one try counted)");
+    }
+    checkValue(evidence.tries() == 2 && pipeline::PushEvidence::savedInProcess() >= 1, "evidence: two tries counted, one group saved in this process", evidence.tries(), 2);
+    check(evidence.beginFrame(4000 + 20000, false, true) == pipeline::PushEvidence::None, "evidence: nothing while the preference is off");
+    check(evidence.beginFrame(4000 + 20000, true, false) == pipeline::PushEvidence::None, "evidence: nothing while no frames are generated");
+    check(evidence.beginFrame(4000 + 20000, true, true) == pipeline::PushEvidence::FrameA, "evidence: 20 s after a saved group the next may start");
+    // The file: the newest group-NN.slev in the folder has the documented header and size.
+    std::error_code ec;
+    std::filesystem::path newest;
+    std::filesystem::file_time_type newestTime{};
+    for (const auto& entry : std::filesystem::directory_iterator(pipeline::PushEvidence::directory(), ec))
+        if (entry.path().extension() == ".slev" && (newest.empty() || entry.last_write_time(ec) > newestTime)) { newest = entry.path(); newestTime = entry.last_write_time(ec); }
+    check(!newest.empty(), "evidence: a group file exists in logs\\evidence");
+    if (!newest.empty()) {
+        std::ifstream f(newest, std::ios::binary);
+        std::vector<char> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const auto rc = pipeline::pushEvidenceRect(0, W, H), rs = pipeline::pushEvidenceRect(1, W, H);
+        const size_t expected = 8 + 4 * (12 + 8 + 2 * 8) + 8 * (size_t(rc.w) * rc.h + size_t(rs.w) * rs.h) * 4;
+        checkValue(data.size() == expected, "evidence: file size = header + 8 pictures x 2 crops", data.size(), expected);
+        uint32_t v[12]{};
+        if (data.size() >= 56) std::memcpy(v, data.data() + 8, sizeof v);
+        check(data.size() >= 56 && std::memcmp(data.data(), "SLEV1", 5) == 0 && v[1] == uint32_t(F) && v[3] == W && v[4] == H && v[5] == 8 && v[8] == 3 && v[9] == 7,
+              "evidence: header (magic, format, size, pictures, multiplier, flags)");
+        checkValue(int32_t(v[10]) == -40 && int32_t(v[11]) == 0, "evidence: the background's shift from the side crop (the picture moved 40 px left)", int(int32_t(v[10])), -40);
+        std::printf("INFO evidence: %s %zu bytes, shift %d,%d\n", newest.filename().string().c_str(), data.size(), int(int32_t(v[10])), int(int32_t(v[11])));
+    }
+    const auto w = timer.take();
+    std::printf("INFO evidence: timer %s\n", pipeline::PushHudTimer::describe(w).c_str());
+    checkValue(w.frames >= 1 && w.samples[pipeline::PushHudTimer::GuardClean] >= 1, "evidence: the per-pass timer measured a finished frame", w.frames, ">= 1");
+    check(!gpu.debugErrors(), "evidence: no D3D12 debug errors");
 }
 
 // PushFPS restoration (pipeline/PushCleanPass.h): the shader against the CPU reference (engine/PushClean.h)
@@ -3306,6 +4551,17 @@ int main(int argc, char** argv) {
         {"hud-lock", [](Gpu& g) { testHudLock(g); }},
         {"hud-guard", [](Gpu& g) { testHudGuard(g, false); }},                       // stream "s12-hud"
         {"hud-guard-hdr10", [](Gpu& g) { testHudGuard(g, true); }},
+        {"hud-fast", [](Gpu& g) { testHudFast(g, false); }},                         // stream "s13-hud"
+        {"hud-fast-hdr10", [](Gpu& g) { testHudFast(g, true); }},
+        {"hud-fast-budget", [](Gpu& g) { testHudFastBudget(g, false); }},
+        {"hud-fast-budget-hdr10", [](Gpu& g) { testHudFastBudget(g, true); }},
+        {"hud-fast-lock", [](Gpu& g) { testHudFastLock(g, false); }},
+        {"hud-fast-lock-hdr10", [](Gpu& g) { testHudFastLock(g, true); }},
+        {"hud-fast-mark-switch", [](Gpu& g) { testHudFastMarkSwitch(g); }},
+        {"hud-evidence", [](Gpu& g) { testHudEvidence(g); }},
+        {"turn-assist", [](Gpu& g) { testTurnAssist(g, false); }},                   // stream "s13-turn"
+        {"turn-assist-hdr10", [](Gpu& g) { testTurnAssist(g, true); }},
+        {"turn-assist-4k", [](Gpu& g) { testTurnAssistFullSize(g); }},   // review 1 M2: his size and geometry
         {"gpu-path-real-wait", [](Gpu& g) { testGpuPathRealWait(g); }},
         {"predict", [](Gpu& g) { testPredict(g, false); }},
         {"predict-hdr10", [](Gpu& g) { testPredict(g, true); }},
