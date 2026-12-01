@@ -1,0 +1,102 @@
+{
+ "准星残影保护": {
+  "en": "HUD Guard (crosshair copies)",
+  "zh-TW": "準星殘影保護",
+  "ja": "HUD ガード（照準の残像）"
+ },
+ "需要先开启实时 HUD 锁定": {
+  "en": "Needs Live HUD Lock to be on",
+  "zh-TW": "需要先開啟即時 HUD 鎖定",
+  "ja": "先にライブ HUD ロックをオンにしてください"
+ },
+ "已关闭：只运行实时 HUD 锁定": {
+  "en": "Off: Live HUD Lock runs alone",
+  "zh-TW": "已關閉：只執行即時 HUD 鎖定",
+  "ja": "オフ：ライブ HUD ロックだけが動きます"
+ },
+ "准星柔边处理": {
+  "en": "Soft-edged crosshair",
+  "zh-TW": "準星柔邊處理",
+  "ja": "ふちの柔らかい照準"
+ },
+ "需要先开启准星残影保护": {
+  "en": "Needs HUD Guard to be on",
+  "zh-TW": "需要先開啟準星殘影保護",
+  "ja": "先に HUD ガードをオンにしてください"
+ },
+ "已开启：柔边、描边和光晕也算作准星": {
+  "en": "On: the soft edge, outline and glow count as the crosshair too",
+  "zh-TW": "已開啟：柔邊、描邊和光暈也算作準星",
+  "ja": "オン：柔らかいふち、縁取り、グローも照準として扱います"
+ },
+ "准星有柔边、描边或光晕，副本去不掉时开启": {
+  "en": "Turn on when the crosshair has a soft edge, an outline or a glow and its copies stay",
+  "zh-TW": "準星有柔邊、描邊或光暈，副本去不掉時開啟",
+  "ja": "照準に柔らかいふち・縁取り・グローがあり、コピーが消えないときにオンにします"
+ },
+ "需要开启实时 HUD 锁定": {
+  "en": "Needs Live HUD Lock",
+  "zh-TW": "需要開啟即時 HUD 鎖定",
+  "ja": "ライブ HUD ロックが必要です"
+ },
+ "证据截图": {
+  "en": "Evidence crops",
+  "zh-TW": "證據截圖",
+  "ja": "検証用の切り抜き"
+ },
+ "只在这台电脑上保存小块画面，用来检查准星和补帧；不上传": {
+  "en": "Saves small pieces of the picture on this PC only, to check the crosshair and frame generation; nothing is uploaded",
+  "zh-TW": "只在這台電腦上儲存小塊畫面，用來檢查準星和補幀；不上傳",
+  "ja": "照準とフレーム生成の確認用に、映像の小さな部分をこの PC だけに保存します。アップロードはしません"
+ },
+ "补出来的帧会把画面上静止的文字、准星和血条跟着背景一起拉动，看起来发糊或抖动。开启后 PushFPS 每一帧都会找出静止的 HUD 像素，补帧时直接用主机原来的像素，不需要画框。限制：周围画面动起来约 0.2 秒后才开始；半透明的准星和文字不在其内；画面纹理很少（天空、黑暗、雾）时可能不起作用。它占用的显卡时间会让画面晚一点显示：日志里 [hud-guard] 一行的 criticalPathMs 是这台电脑上的实测值": {
+  "en": "Generated frames drag still text, crosshairs and health bars along with the moving background, so they smear or wobble. When on, PushFPS finds the still HUD pixels on every frame and uses the console's own pixels in generated frames; no boxes to draw. Limits: it starts about 0.2 seconds after the surrounding picture begins to move; translucent crosshairs and text are not covered; it may not act where the picture has little texture (sky, darkness, fog). The graphics-card time it takes shows the picture a little later: criticalPathMs in the log's [hud-guard] line is the value measured on this PC",
+  "zh-TW": "補出來的幀會把畫面上靜止的文字、準星和血條跟著背景一起拉動，看起來發糊或抖動。開啟後 PushFPS 每一幀都會找出靜止的 HUD 像素，補幀時直接用主機原來的像素，不需要畫框。限制：周圍畫面動起來約 0.2 秒後才開始；半透明的準星和文字不在其內；畫面紋理很少（天空、黑暗、霧）時可能不起作用。它佔用的顯示卡時間會讓畫面晚一點顯示：記錄檔裡 [hud-guard] 一行的 criticalPathMs 是這台電腦上的實測值",
+  "ja": "生成フレームは、静止した文字・照準・体力バーを動く背景と一緒に引っ張るため、にじんだり揺れたりします。オンにすると PushFPS が毎フレーム静止した HUD ピクセルを見つけ、生成フレームではゲーム機本来のピクセルを使います。枠を描く必要はありません。制限：周囲の映像が動き始めてから約 0.2 秒後に働き始めます。半透明の照準や文字は対象外です。模様の少ない映像（空、暗闇、霧）では働かないことがあります。これにかかるグラフィックカードの時間の分だけ表示が少し遅れます：ログの [hud-guard] 行の criticalPathMs がこの PC での実測値です"
+ },
+ "转动镜头时，补出来的帧可能在准星周围留下淡淡的准星副本。开启后，PushFPS 在补帧之前把它认出的静止、不透明的细线条（准星中间的部分、细的 HUD 线条）从交给补帧的画面里拿掉，补完再把主机原来的像素放回原位。限制：只认得出静止且不透明的部分；带柔边、描边或光晕的准星需要再开启“准星柔边处理”，否则副本可能仍然留着；半透明的准星不在其内；背景和准星颜色接近时可能不起作用；周围画面动起来约 0.2 秒后才开始。开启“更低延迟”或使用 NVIDIA VFG 以外的补帧方式时只放回像素，不做补帧前的处理。它是实时 HUD 锁定的一部分，可以单独关闭来比较画面和延迟；关闭后只运行实时 HUD 锁定": {
+  "en": "While the camera turns, generated frames can leave faint copies of the crosshair around it. When on, PushFPS takes the still, opaque thin lines it recognises (the middle part of a crosshair, thin HUD lines) out of the picture handed to frame generation, and afterwards puts the console's own pixels back in place. Limits: it recognises only parts that are still and opaque; a crosshair with a soft edge, an outline or a glow also needs “Soft-edged crosshair”, otherwise copies may remain; translucent crosshairs are not covered; it may not act where the background is close to the crosshair's colour; it starts about 0.2 seconds after the surrounding picture begins to move. With “Lower delay” on, or with a frame-generation method other than NVIDIA VFG, pixels are only put back and nothing is done before frame generation. It is part of Live HUD Lock and can be switched off on its own to compare picture and delay; off, Live HUD Lock runs alone",
+  "zh-TW": "轉動鏡頭時，補出來的幀可能在準星周圍留下淡淡的準星副本。開啟後，PushFPS 在補幀之前把它認出的靜止、不透明的細線條（準星中間的部分、細的 HUD 線條）從交給補幀的畫面裡拿掉，補完再把主機原來的像素放回原位。限制：只認得出靜止且不透明的部分；帶柔邊、描邊或光暈的準星需要再開啟「準星柔邊處理」，否則副本可能仍然留著；半透明的準星不在其內；背景和準星顏色接近時可能不起作用；周圍畫面動起來約 0.2 秒後才開始。開啟「更低延遲」或使用 NVIDIA VFG 以外的補幀方式時只放回像素，不做補幀前的處理。它是即時 HUD 鎖定的一部分，可以單獨關閉來比較畫面和延遲；關閉後只執行即時 HUD 鎖定",
+  "ja": "カメラを回すと、生成フレームで照準のまわりに薄い照準のコピーが残ることがあります。オンにすると、PushFPS は認識できた静止していて不透明な細い線（照準の中心部分、細い HUD の線）をフレーム生成に渡す映像から取り除き、生成後にゲーム機本来のピクセルを元の位置に戻します。制限：静止していて不透明な部分しか認識できません。柔らかい縁・縁取り・光彩のある照準には「照準のソフトエッジ処理」も必要で、オフのままではコピーが残ることがあります。半透明の照準は対象外です。背景が照準の色に近いと働かないことがあります。周囲の映像が動き始めてから約 0.2 秒後に働き始めます。「低遅延」がオンのとき、または NVIDIA VFG 以外のフレーム生成方式では、ピクセルを戻すだけで生成前の処理は行いません。リアルタイム HUD ロックの一部で、映像と遅延を比べるために単独でオフにできます。オフにするとリアルタイム HUD ロックだけが動きます"
+ },
+ "已被测试开关关闭（恢复旧版行为）": {
+  "en": "Switched off by a test switch (the earlier behaviour is restored)",
+  "zh-TW": "已被測試開關關閉（恢復舊版行為）",
+  "ja": "テスト用スイッチでオフになっています（以前の動作に戻しています）"
+ },
+ "受保护的像素太多：现在只在画面正中间做补帧前的处理，其余位置只放回像素": {
+  "en": "Too many protected pixels: the step before frame generation now runs at the centre of the picture only; elsewhere pixels are only put back",
+  "zh-TW": "受保護的像素太多：現在只在畫面正中間做補幀前的處理，其餘位置只放回像素",
+  "ja": "保護するピクセルが多すぎます：いまは映像の中央だけで生成前の処理を行い、それ以外ではピクセルを戻すだけです"
+ },
+ "正在运行：补帧之前拿掉它认出的静止细线条，补完放回原位": {
+  "en": "Running: the still thin lines it recognises are taken out before frame generation and put back afterwards",
+  "zh-TW": "正在執行：補幀之前拿掉它認出的靜止細線條，補完放回原位",
+  "ja": "動作中：認識できた静止した細い線をフレーム生成の前に取り除き、生成後に元の位置へ戻しています"
+ },
+ "正在运行：只把静止的像素放回原位（现在没有做补帧前的处理）": {
+  "en": "Running: still pixels are only put back (nothing is being done before frame generation now)",
+  "zh-TW": "正在執行：只把靜止的像素放回原位（現在沒有做補幀前的處理）",
+  "ja": "動作中：静止したピクセルを戻すだけです（いまは生成前の処理を行っていません）"
+ },
+ "补帧之前拿掉静止、不透明的准星线条，补完放回原位（带柔边的准星见下一项）": {
+  "en": "Takes still, opaque crosshair lines out before frame generation and puts them back afterwards (for soft-edged crosshairs see the next item)",
+  "zh-TW": "補幀之前拿掉靜止、不透明的準星線條，補完放回原位（帶柔邊的準星見下一項）",
+  "ja": "静止していて不透明な照準の線をフレーム生成の前に取り除き、生成後に元の位置へ戻します（柔らかい縁の照準は次の項目を参照）"
+ },
+ "很多游戏的准星带有柔和的边缘、描边或光晕，或者不是完全不透明：转动镜头时这些像素会跟着背景变化，准星残影保护只认得出中间不变的部分，副本可能仍然留着。开启后，画面正中间变化明显比周围小的像素也算作准星：补帧之前一起拿掉，补完一起放回。限制：只作用于画面正中间 256×256 像素；准星周围的画面动起来一会儿后才起作用；对边缘清晰、完全不透明的准星，以及在细节很多的背景上，准星周围几个像素可能比关闭时略差。默认关闭": {
+  "en": "Many games draw the crosshair with a soft edge, an outline or a glow, or not fully opaque: while the camera turns those pixels change with the background, HUD Guard recognises only the unchanging middle, and copies may remain. When on, pixels at the very centre of the picture that change clearly less than their surroundings count as the crosshair too: they are taken out together before frame generation and put back together afterwards. Limits: it acts only on the 256×256 pixels at the very centre; it starts after the picture around the crosshair has been moving for a while; for a sharp, fully opaque crosshair, and over backgrounds with much detail, a few pixels around the crosshair can look slightly worse than with it off. Off by default",
+  "zh-TW": "很多遊戲的準星帶有柔和的邊緣、描邊或光暈，或者不是完全不透明：轉動鏡頭時這些像素會跟著背景變化，準星殘影保護只認得出中間不變的部分，副本可能仍然留著。開啟後，畫面正中間變化明顯比周圍小的像素也算作準星：補幀之前一起拿掉，補完一起放回。限制：只作用於畫面正中間 256×256 像素；準星周圍的畫面動起來一會兒後才起作用；對邊緣清晰、完全不透明的準星，以及在細節很多的背景上，準星周圍幾個像素可能比關閉時略差。預設關閉",
+  "ja": "多くのゲームの照準には柔らかい縁・縁取り・光彩があるか、完全には不透明ではありません。カメラを回すとこれらのピクセルは背景と一緒に変化するため、照準残像ガードは変化しない中心部分しか認識できず、コピーが残ることがあります。オンにすると、映像の中央で周囲より明らかに変化の小さいピクセルも照準として扱い、フレーム生成の前にまとめて取り除き、生成後にまとめて戻します。制限：映像の中央 256×256 ピクセルだけに働きます。照準のまわりの映像がしばらく動いてから働き始めます。輪郭がはっきりした完全に不透明な照準や、細部の多い背景の上では、照準のまわりの数ピクセルがオフのときよりわずかに悪くなることがあります。既定ではオフ"
+ },
+ "已开启，但没有生效：现在按旧的处理顺序运行": {
+  "en": "On, but not in effect: the earlier processing order is running now",
+  "zh-TW": "已開啟，但沒有生效：現在按舊的處理順序執行",
+  "ja": "オンですが効いていません：いまは以前の処理順で動いています"
+ },
+ "使用采集卡或主机串流、画面在动时，最多每 20 秒把一组画面（两张真实帧、交给补帧的画面、补帧刚补出来的和最后显示的每一帧）正中间和左侧各一小块，按原始分辨率存到安装文件夹里的 logs\\evidence，最多保留 24 组（最多约 120 MB），旧的会被覆盖。用来查看准星和补出来的帧实际是什么样子。文件只留在这台电脑上，不会上传；由后台线程写入。录制屏幕、窗口或播放文件时不保存。每次尝试会让那一组画面多做几次小的拷贝，耗时记在日志 [hud-guard] 一行的 evidence…Ms 里": {
+  "en": "With a capture card or a console stream, while the picture moves, at most once every 20 seconds, a small piece at the centre and one at the left of a group of pictures (two real frames, the pictures handed to frame generation, every generated frame as it came out and as it was shown) is saved at full resolution to logs\\evidence in the install folder; at most 24 groups are kept (about 120 MB at most) and the oldest are overwritten. They show what the crosshair and the generated frames really look like. The files stay on this PC and are never uploaded; a background thread writes them. Nothing is saved while a screen or window is captured or a file plays. Each try adds a few small copies to that group of pictures; their time is in the evidence…Ms values of the log's [hud-guard] line",
+  "zh-TW": "使用擷取卡或主機串流、畫面在動時，最多每 20 秒把一組畫面（兩張真實幀、交給補幀的畫面、補幀剛補出來的和最後顯示的每一幀）正中間和左側各一小塊，按原始解析度存到安裝資料夾裡的 logs\\evidence，最多保留 24 組（最多約 120 MB），舊的會被覆寫。用來查看準星和補出來的幀實際是什麼樣子。檔案只留在這台電腦上，不會上傳；由背景執行緒寫入。錄製螢幕、視窗或播放檔案時不儲存。每次嘗試會讓那一組畫面多做幾次小的複製，耗時記在記錄檔 [hud-guard] 一行的 evidence…Ms 裡",
+  "ja": "キャプチャカードまたはゲーム機のストリームで映像が動いているとき、最大 20 秒に 1 回、1 組の映像（実フレーム 2 枚、フレーム生成に渡した映像、生成された各フレームの生成直後と表示時）の中央と左側の小さな部分を、元の解像度のままインストールフォルダーの logs\\evidence に保存します。最大 24 組（最大約 120 MB）を残し、古いものは上書きされます。照準と生成フレームが実際にどう見えるかを確認するためのものです。ファイルはこの PC にだけ残り、アップロードされません。書き込みはバックグラウンドスレッドが行います。画面やウィンドウのキャプチャ中、ファイルの再生中は保存しません。試行のたびにその 1 組の映像で小さなコピーが数回増え、その時間はログの [hud-guard] 行の evidence…Ms に記録されます"
+ }
+}
