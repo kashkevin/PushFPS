@@ -1,0 +1,17 @@
+{
+ "转向辅助（试验）": {
+  "en": "Turn assist (experimental)",
+  "zh-TW": "轉向輔助（試驗）",
+  "ja": "旋回アシスト（試験）"
+ },
+ "只用于 NVIDIA VFG。转动镜头时，先把整幅画面共同的位移从两帧原帧里去掉再交给补帧，补出来的帧再按各自的时间放回原位；只按整像素移动，不缩放、不变糊。每对原帧单独判断：画面里有两种不同的运动、大面积静止的内容，或位移太小、太大时，这一对帧照常处理。注意：准星、玩家角色和其他固定在屏幕上的小东西不会被排除，在补帧里它们要跟着整个转动移动，所以它们的重影（包括准星）可能比不开时出现得更远；逆着转向移动的小物体在补帧里的运动会变大。比较开和关时请打开“实时 HUD 锁定”。在 NVIDIA 的补帧上是否更清晰还没有在真实显卡上验证；开启“更低延迟”时不起作用。开启后每对原帧多一次估算和拷贝，估算本身要多久还不知道；被处理的那一对帧，第一帧补帧会晚约 0.5–1 毫秒显示（估计，未实测）": {
+  "en": "NVIDIA VFG only. When the camera turns, the shift the whole picture has in common is taken out of the two real frames before frame generation sees them, and each generated frame is put back in place for its own time; whole pixels only, nothing is scaled or softened. Each pair of real frames is judged on its own: with two different motions in the picture, a large area of still content, or a shift that is too small or too large, that pair is handled as usual. Note: the crosshair, the player character and other small things fixed on the screen are not excluded; inside frame generation they have to move with the whole turn, so their copies (the crosshair's included) can appear further out than without it, and small things moving against the turn get more motion. Turn Live HUD Lock on when comparing on and off. Whether NVIDIA's frame generation is sharper this way has not been verified on a real graphics card; it does nothing while Lower delay is on. While on, every pair of real frames gets one more estimate and copy, and how long the estimate itself takes is not known; for a pair that is handled, the first generated frame is shown about 0.5-1 ms later (estimate, not measured)",
+  "zh-TW": "只用於 NVIDIA VFG。轉動鏡頭時，先把整幅畫面共同的位移從兩幀原幀裡去掉再交給補幀，補出來的幀再按各自的時間放回原位；只按整像素移動，不縮放、不變糊。每對原幀單獨判斷：畫面裡有兩種不同的運動、大面積靜止的內容，或位移太小、太大時，這一對幀照常處理。注意：準星、玩家角色和其他固定在螢幕上的小東西不會被排除，在補幀裡它們要跟著整個轉動移動，所以它們的殘影（包括準星）可能比不開時出現得更遠；逆著轉向移動的小物體在補幀裡的運動會變大。比較開和關時請打開「即時 HUD 鎖定」。在 NVIDIA 的補幀上是否更清晰還沒有在真實顯示卡上驗證；開啟「更低延遲」時不起作用。開啟後每對原幀多一次估算和拷貝，估算本身要多久還不知道；被處理的那一對幀，第一幀補幀會晚約 0.5–1 毫秒顯示（估計，未實測）",
+  "ja": "NVIDIA VFG 専用。カメラを回すとき、画面全体に共通するずれを 2 枚の実フレームから取り除いてからフレーム生成に渡し、生成したフレームはそれぞれの時刻の位置に戻します。整数ピクセル単位の移動だけで、拡大縮小もぼかしもしません。実フレームの組ごとに個別に判断します。画面に 2 種類の異なる動きがあるとき、静止した内容が広いとき、ずれが小さすぎる・大きすぎるときは、その組は通常どおり処理します。注意：照準（クロスヘア）、プレイヤーキャラクターなど画面に固定された小さなものは除外されません。フレーム生成の中では回転全体と一緒に動くことになるため、それらの残像（照準を含む）がオフのときより外側に出ることがあります。回転と逆方向に動く小さな物体は、生成時の動きが大きくなります。オンとオフを比べるときは「ライブ HUD ロック」をオンにしてください。NVIDIA のフレーム生成がこれで鮮明になるかどうかは、実際のグラフィックカードではまだ確認していません。「より低い遅延」がオンの間は働きません。オンの間は実フレーム 1 組ごとに推定とコピーが 1 回増え、推定そのものにかかる時間は分かっていません。処理された組では、最初の生成フレームの表示が約 0.5～1 ms 遅くなります（推定、未計測）"
+ },
+ "引擎未接受转向辅助，原设置保留": {
+  "en": "The engine did not accept Turn assist; the previous setting is kept",
+  "zh-TW": "引擎未接受轉向輔助，原設定保留",
+  "ja": "エンジンが旋回アシストを受け付けませんでした。元の設定のままです"
+ }
+}
