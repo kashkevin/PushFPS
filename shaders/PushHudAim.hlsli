@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 DosukaSOL and the PushFPS contributors. Part of PushFPS, a modified version of Veyra.
+// PushFPS aim refill (stream "s14-xhair"; pipeline/PushHudAimPass.h; CPU reference and every rule: pipeline/PushHudAim.h).
+// What the refill's passes share: the constants (one layout for every pass), the rules' fixed values (the defaults of
+// PushHudAimParams: keep them in step), the bits, the record's words, luma codes and the search's comparator.
+cbuffer Constants : register(b0) {
+    uint width, height, winX, winY;      // the picture; the mark window's origin (centre - 32)
+    uint tenBit, parity, frameNo, flags; // flags: 1 A's coarse image is the frame before's, 2 reset pair (no motion), 4 A's region
+                                         // is the frame before's (else unknown)
+    float pad0, pad1, t, pad2;           // t of a generated frame
+    uint index, pad3, pad4, pad5;        // generated frame index (1..) for the counters
+};
+
+#define AIM_WINDOW 128u
+#define AIM_PIXELS 16384u
+#define AIM_WORDS 512u           // the window as a bit plane: 32 px per word, 4 words per row
+#define AIM_REGION 192
+#define AIM_COARSE 4
+#define AIM_INVALID 0xffffu
+#define AIM_SEARCH 80
+#define AIM_COARSE_SIDE 81u
+#define AIM_REFINE 3
+#define AIM_FINE_SIDE 7u
+#define AIM_SEARCH_GROUPS 103u   // ceil(81 * 81 / 64)
+#define AIM_FINE_STILL 49u       // the fine buffer's slot for the unmoved candidate (the trust test)
+
+// PushHudAimParams defaults.
+static const int kCloseReach = 16, kReach = 8, kMargin = 2, kMarginReach = 40;
+static const uint kMismatchCodes = 24u, kMoveCodes = 24u, kMarkDriftCodes = 64u;
+static const int kRingInner = 10, kRingOuter = 18, kFineInner = 40, kFineOuter = 72;
+static const uint kMinValidMille = 500u, kMinTexture = 4u, kFillReach = 48u;
+
+// Region bits (pushHudAimRegionBits).
+static const uint kHole = 1u, kCore = 2u, kRing = 4u, kSeed = 8u;
+
+// The record's words (byte offsets = word x 4; the read-back copies all 32).
+#define S_PAIR 4u         // 2 B has a seed (the passes run) | 4 d trusted
+#define S_SEED 5u         // seed pixels (HUD Guard rebuilt them)
+#define S_DX 6u
+#define S_DY 7u
+#define S_TEXTURE 8u
+#define S_SHARE 9u
+#define S_FILLED 10u      // region pixels written in B's input
+#define S_MOVED 11u       // ... of them from A along d
+#define S_FRAME 12u       // the frame number of this record
+#define S_REGION 13u      // region pixels (seed, enclosed, joined, margin)
+#define S_RESTORED 16u    // per generated index 1..4: pixels restored
+
+float channelScale() { return tenBit != 0u ? 1023.0f : 255.0f; }
+// The channel codes of a texel as the CPU sees the word.
+uint3 codesOf(float4 v) { return uint3(saturate(v.rgb) * channelScale() + 0.5f); }
+uint lumaOfCodes(uint3 q) {
+    if (tenBit != 0u) return (q.r * 2627u + q.g * 6780u + q.b * 593u + 5000u) / 10000u;
+    const uint y8 = (q.r * 2126u + q.g * 7152u + q.b * 722u + 5000u) / 10000u;
+    return (y8 * 1023u + 127u) / 255u;
+}
+uint lumaOf(float4 v) { return lumaOfCodes(codesOf(v)); }
+// A unit value as pushHudGuardPack rounds it, back as the exact unit value of that code.
+float quantize(float v) { const float s = channelScale(); return floor(saturate(v) * s + 0.5f) / s; }
+float4 quantize4(float3 c, float a) { return float4(quantize(c.r), quantize(c.g), quantize(c.b), a); }
+
+bool insidePicture(int2 p) { return p.x >= 0 && p.y >= 0 && p.x < int(width) && p.y < int(height); }
+
+// Every channel of two texels within `codes` (10-bit codes; 8-bit: / 4).
+bool agree(float4 x, float4 y, uint codes) {
+    const uint3 a = codesOf(x), b = codesOf(y);
+    const uint limit = tenBit != 0u ? codes : codes / 4u;
+    const uint3 d = uint3(a.x > b.x ? a.x - b.x : b.x - a.x, a.y > b.y ? a.y - b.y : b.y - a.y, a.z > b.z ? a.z - b.z : b.z - a.z);
+    return d.x <= limit && d.y <= limit && d.z <= limit;
+}
+// The colour channels of two texels differ (as the words do).
+bool differs(float4 x, float4 y) { const uint3 a = codesOf(x), b = codesOf(y); return a.x != b.x || a.y != b.y || a.z != b.z; }
+
+// A motion candidate (pushHudAimCostOf / pushHudAimBetter).
+struct Cost { uint valid; uint cost; uint share; int dx; int dy; };
+// The mean of `valid` differences summing to `diff`, rounded half away from zero (pushHudAimMeanCode).
+int meanCode(int diff, uint valid) {
+    if (valid == 0u) return 0;
+    const int n = int(valid);
+    return diff >= 0 ? (diff + n / 2) / n : -((-diff + n / 2) / n);
+}
+Cost costOf(uint sum, uint valid, uint total, int dx, int dy) {
+    Cost r;
+    r.dx = dx; r.dy = dy;
+    r.valid = (total > 0u && valid > 0u && valid * 1000u >= kMinValidMille * total) ? 1u : 0u;
+    r.cost = r.valid != 0u ? sum * 64u / valid : 0u;
+    r.share = r.valid != 0u ? valid * 1000u / total : 0u;
+    return r;
+}
+Cost invalidCost() { Cost r; r.valid = 0u; r.cost = 0u; r.share = 0u; r.dx = 0; r.dy = 0; return r; }
+Cost better(Cost x, Cost y) {
+    if (y.valid == 0u) return x;
+    if (x.valid == 0u) return y;
+    if (y.cost != x.cost) return y.cost < x.cost ? y : x;
+    const int mx = abs(x.dx) + abs(x.dy), my = abs(y.dx) + abs(y.dy);
+    if (mx != my) return my < mx ? y : x;
+    if (y.dy != x.dy) return y.dy < x.dy ? y : x;
+    return y.dx < x.dx ? y : x;
+}
+// Five words per candidate in a raw buffer.
+void storeCost(RWByteAddressBuffer buf, uint slot, Cost c) {
+    buf.Store(slot * 20u, c.valid); buf.Store(slot * 20u + 4u, c.cost); buf.Store(slot * 20u + 8u, c.share);
+    buf.Store(slot * 20u + 12u, asuint(c.dx)); buf.Store(slot * 20u + 16u, asuint(c.dy));
+}
+Cost loadCost(RWByteAddressBuffer buf, uint slot) {
+    Cost c;
+    c.valid = buf.Load(slot * 20u); c.cost = buf.Load(slot * 20u + 4u); c.share = buf.Load(slot * 20u + 8u);
+    c.dx = asint(buf.Load(slot * 20u + 12u)); c.dy = asint(buf.Load(slot * 20u + 16u));
+    return c;
+}
