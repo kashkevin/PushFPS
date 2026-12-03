@@ -54,12 +54,25 @@ public:
 class LiveDeadlineMargin {
     struct Sample { int64_t time, slack; };
     std::deque<Sample> samples_;
-    int64_t extra_=kStart100ns,nextUpdate_=0,start_=0;
+    int64_t extra_=kStart100ns,nextUpdate_=0,start_=0,cap_=kMax100ns;
 public:
     static constexpr int64_t kStart100ns=2500,kMax100ns=10000,kGuard100ns=500,kRise100ns=1000,kFall100ns=400;
+    // PushFPS Package 19 (stream "s14-present", B2): a capture card's higher cap, OPT-IN only (review 1 M4, 3 Dec: the
+    // owner's rule is never more delay for a smoother counter, and T5 is 32 ms). His Package 18 log (S14_PRESENT.md A3): the
+    // margin sat at its 1 ms cap all session and 9.3 % of first generated frames were still over 1 ms late, because the
+    // capture callbacks arrive 0-3.75 ms after the presentation line; a 1.5 ms cap would delay every pair by up to 0.5 ms.
+    // Default: Package 18's 1 ms (kMax100ns). The test line VEYRA_TEST_RP_DEADLINE_MARGIN_15 (environment or slipstream.ini)
+    // sets this cap on a capture card; VEYRA_TEST_RP_LEGACY_DEADLINE_MARGIN = 1 (or PACKAGE18) keeps 1 ms even then.
+    // The learner still only rises while frames are late (it gives the time back when they are not).
+    static constexpr int64_t kMaxPackage19_100ns=15000;
+    // The cap a pair's margin may reach: Package 18's 1 ms unless a capture card runs with the test line (and no rollback).
+    static constexpr int64_t capFor(bool captureCard,bool testLine15,bool legacy){return captureCard&&testLine15&&!legacy?kMaxPackage19_100ns:kMax100ns;}
+    // The highest margin the learner may choose (kMax100ns unless the caller sets another; 0..2 ms). reset() keeps it.
+    void setCap(int64_t cap){cap_=std::clamp<int64_t>(cap,0,20000);if(extra_>cap_)extra_=cap_;}
+    int64_t cap()const{return cap_;}
     static constexpr int64_t kUpdate100ns=2500000,kFloor100ns=-20000,kAge100ns=40000000,kWarmup100ns=20000000;
     static constexpr size_t kSamples=240,kMinSamples=100;
-    void reset(){samples_.clear();extra_=kStart100ns;nextUpdate_=0;start_=0;}
+    void reset(){samples_.clear();extra_=std::min(kStart100ns,cap_);nextUpdate_=0;start_=0;}
     int64_t extra()const{return extra_;}
     // deadline already includes `extra`, the margin this pair was given.
     void observe(int64_t now,int64_t deadline,int64_t ready,int64_t extra){
@@ -76,7 +89,7 @@ public:
         for(const auto& sample:samples_)values.push_back(sample.slack);
         const auto index=values.size()/100;
         std::nth_element(values.begin(),values.begin()+std::ptrdiff_t(index),values.end());
-        const auto target=std::clamp(kGuard100ns-values[index],int64_t(0),kMax100ns);
+        const auto target=std::clamp(kGuard100ns-values[index],int64_t(0),cap_);
         extra_=target>extra_?std::min(target,extra_+kRise100ns):std::max(target,extra_-kFall100ns);
     }
 };

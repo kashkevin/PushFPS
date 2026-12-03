@@ -1,0 +1,434 @@
+# Fast loop for the "Lower delay" end-to-end engine test (docs/drafts/E2E_ENGINE_TEST.md): builds ONLY the engine and the
+# test host veyra_lowdelay_e2e_tests (no Qt app, no streaming sources, no packaging) and runs tests/integration/lowdelay_e2e.py
+# on WARP. Triggered only by pushes to check branches ck/e2e*. The real gate stays the step in build-windows.yml.
+# Dependencies and configure options follow build-windows.yml (same pins, same engine with the streaming sources compiled in);
+# differences: no Qt app (VEYRA_BUILD_QML_UI off), no PushFlow runtime, the optional NVOF headers not fetched.
+name: e2e-quick
+
+on:
+  push:
+    branches: ['ck/e2e*']
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: 'Comma-separated run names for lowdelay_e2e.py (empty: all)'
+        required: false
+        default: ''
+      expect:
+        description: 'p15 or fixed'
+        required: false
+        default: 'p15'
+      attribution:
+        description: 'true: also run the Lower delay suite and hgHdrPan with VEYRA_TEST_RP_LEGACY_PACKAGE18=1 (same runner)'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-quick-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VCPKG_COMMIT: 30ef65cad98f08e7197c9a1656fbd871bcb72f2d
+  DLSS_TAG: v310.7.0
+  NVCODEC_TAG: n13.0.19.0
+  CUDART_ZIP: https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip
+  XESS_TAG: v3.0.2
+  FFX1_TAG: v1.1.4
+  FFX2_TAG: v2.3.0
+  AMF_COMMIT: 57ee0cfb0e1a08d9041f77435653794c1b012be0
+  CHIAKI_COMMIT: 0e16950165f06e5c3291537c2eeba6e852be7120
+  MOONLIGHT_COMMIT: f900dd4767759c7b9d0e93bcea666b55c69ea62f
+
+jobs:
+  e2e:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEPS: D:\deps
+      BUILD: D:\b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: SDK headers (DLSS, NVENC, CUDA driver header, XeSS, FidelityFX, AMF)
+        shell: bash
+        run: |
+          set -e
+          mkdir -p /d/deps && cd /d/deps
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$DLSS_TAG" --filter=blob:none --sparse https://github.com/NVIDIA/DLSS.git dlss
+          git -C dlss sparse-checkout set include lib/Windows_x86_64/x64
+          git clone -q --depth 1 --branch "$NVCODEC_TAG" https://github.com/FFmpeg/nv-codec-headers.git nv-codec-headers
+          curl -sSfL "$CUDART_ZIP" -o cudart.zip && unzip -q cudart.zip -d cudart && mv cudart/*/ cudart-root
+          gh release download "$XESS_TAG" -R intel/xess -p '*.zip' -O xess.zip && unzip -q xess.zip -d xess
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$FFX2_TAG" --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git ffx2
+          git -C ffx2 sparse-checkout set Kits/FidelityFX/api/include Kits/FidelityFX/framegeneration/include Kits/FidelityFX/upscalers/include
+          gh release download "$FFX1_TAG" -R GPUOpen-LibrariesAndSDKs/FidelityFX-SDK -p '*.zip' -O ffx1.zip && unzip -q ffx1.zip -d ffx1
+          git init -q amf && git -C amf remote add origin https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git
+          git -C amf fetch -q --depth 1 --filter=blob:none origin "$AMF_COMMIT"
+          git -C amf sparse-checkout set amf/public/include && git -C amf checkout -q FETCH_HEAD
+
+      - name: Restore the FidelityFX 1.1.4 build
+        id: ffx-cache
+        uses: actions/cache@v4
+        with:
+          path: D:\deps\ffx1\sdk\bin
+          key: e2e-ffx1-${{ env.FFX1_TAG }}-v1
+
+      - name: Build FidelityFX 1.1.4 optical flow (static)
+        if: steps.ffx-cache.outputs.cache-hit != 'true'
+        working-directory: D:\deps\ffx1\sdk
+        run: |
+          cmake -S . -B build -A x64 -DFFX_API_BACKEND=DX12_X64 -DFFX_ALL=OFF -DFFX_OF=ON -DFFX_AUTO_COMPILE_SHADERS=1 `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Locate SDK roots
+        shell: bash
+        run: |
+          xess=$(dirname "$(dirname "$(dirname "$(find /d/deps/xess -name xefg_swapchain_d3d12.h | head -1)")")")
+          ffx1lib=$(find /d/deps/ffx1/sdk/bin -iname 'ffx_opticalflow_x64.lib' | head -1)
+          ffx1=$(dirname "$(dirname "$(dirname "$ffx1lib")")")
+          { echo "XESS_ROOT=$(cygpath -m "$xess")"; echo "FFX1_ROOT=$(cygpath -m "$ffx1")"; } >> "$GITHUB_ENV"
+
+      # build-windows.yml's binary cache (FFmpeg takes ~25 min to build); this workflow saves its own under the same prefix.
+      - name: Restore vcpkg binaries
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: D:\deps\vcpkg-binary
+          key: vcpkg-bin-${{ env.VCPKG_COMMIT }}-v2-${{ github.run_id }}
+          restore-keys: vcpkg-bin-${{ env.VCPKG_COMMIT }}-v2-
+
+      - name: FFmpeg 9.0.1 (vcpkg at the pinned baseline)
+        working-directory: D:\deps
+        run: |
+          git init -q vcpkg; git -C vcpkg remote add origin https://github.com/microsoft/vcpkg.git
+          git -C vcpkg fetch -q --depth 1 origin $env:VCPKG_COMMIT; git -C vcpkg checkout -q FETCH_HEAD
+          & vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          New-Item -ItemType Directory -Force vcpkg-binary | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = "$env:DEPS\vcpkg-binary"
+          & vcpkg\vcpkg.exe install "ffmpeg[core,avcodec,avformat,avfilter,swresample,swscale]:x64-windows" --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Streaming dependencies (static, for PS5 Remote Play, Moonlight and Xbox)
+        working-directory: D:\deps
+        run: |
+          $env:VCPKG_DEFAULT_BINARY_CACHE = "$env:DEPS\vcpkg-binary"
+          # The same static tree Veyra uses (scripts/xbox/dependency-lock.json): one OpenSSL for Chiaki,
+          # Moonlight and libdatachannel; libjuice with Veyra's reviewed overlay.
+          & vcpkg\vcpkg.exe install --classic --triplet x64-windows-static "--x-install-root=$env:DEPS\stream-installed" `
+            "--overlay-ports=$env:GITHUB_WORKSPACE\scripts\xbox\vcpkg-overlay" `
+            openssl opus json-c libevent miniupnpc protobuf "sdl3" "libdatachannel[srtp,ws]" nlohmann-json pkgconf zlib --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem "$env:DEPS\stream-installed\x64-windows-static\lib" -Filter *.lib | Format-Table Name, Length
+
+      - name: Save vcpkg binaries
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: D:\deps\vcpkg-binary
+          key: vcpkg-bin-${{ env.VCPKG_COMMIT }}-v2-${{ github.run_id }}
+
+      - name: Streaming sources (Chiaki-ng with Veyra's patches, moonlight-common-c)
+        working-directory: D:\deps
+        run: |
+          git config --global core.autocrlf false
+          git config --global advice.detachedHead false
+          # Chiaki-ng: a clean pinned checkout, and a worktree with scripts/remoteplay/patches 0001-0010 applied in order.
+          git clone -q https://github.com/streetpea/chiaki-ng.git chiaki-clean
+          git -C chiaki-clean checkout -q $env:CHIAKI_COMMIT
+          git -C chiaki-clean submodule update -q --init --recursive
+          git -C chiaki-clean worktree add -q --detach "$env:DEPS\chiaki-stage" $env:CHIAKI_COMMIT
+          git -C chiaki-stage submodule update -q --init --recursive
+          foreach ($p in '0001-chiaki-msvc-vla-compat.patch', '0002-chiaki-video-metadata.patch', '0003-chiaki-feedback-history.patch', '0004-chiaki-transport-tuning.patch', '0005-chiaki-reorder-queue-drop.patch', '0006-chiaki-takion-send-buffer-teardown.patch', '0007-chiaki-http-header-bounds.patch', '0008-chiaki-login-pin-log.patch', '0009-chiaki-send-buffer-size-switch.patch', '0010-chiaki-send-buffer-counters.patch') {
+            git -C chiaki-stage apply "$env:GITHUB_WORKSPACE\scripts\remoteplay\patches\$p"
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::$p does not apply"; exit 1 }
+          }
+          python "$env:GITHUB_WORKSPACE\scripts\remoteplay\verify-chiaki-stage.py" --stage "$env:DEPS\chiaki-stage" --clean "$env:DEPS\chiaki-clean"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # moonlight-common-c with its pinned ENet and nanors.
+          git clone -q https://github.com/moonlight-stream/moonlight-common-c.git moonlight-common-c
+          git -C moonlight-common-c checkout -q $env:MOONLIGHT_COMMIT
+          git -C moonlight-common-c submodule update -q --init --recursive
+          python "$env:GITHUB_WORKSPACE\scripts\moonlight\verify-moonlight-stage.py" --source "$env:DEPS\moonlight-common-c" --lock "$env:GITHUB_WORKSPACE\scripts\moonlight\dependency-lock.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Chiaki's protocol buffers are generated by nanopb's Python generator, which also runs protoc
+          # (from the static tree) to build its own descriptor module.
+          python -m pip install -q protobuf
+          "$env:DEPS\stream-installed\x64-windows-static\tools\protobuf" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Configure (engine only)
+        run: |
+          $ffmpeg = "$env:DEPS\vcpkg\installed\x64-windows"
+          $stream = "$env:DEPS\stream-installed\x64-windows-static"
+          $env:PKG_CONFIG_PATH = "$stream\lib\pkgconfig"
+          # As build-windows.yml (the engine with Remote Play, Moonlight and Xbox compiled in: the shipped engine; it does
+          # not build with them off), without the Qt app and PushFlow.
+          cmake -S . -B $env:BUILD -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_PREFIX_PATH=$ffmpeg;$stream" `
+            -DVEYRA_BUILD_QML_UI=OFF -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON -DVEYRA_ENABLE_D3D12_DEBUG=OFF `
+            -DVEYRA_ENABLE_REMOTEPLAY=ON -DVEYRA_ENABLE_MOONLIGHT=ON -DVEYRA_ENABLE_XBOX=ON `
+            "-DVEYRA_RP_CHIAKI_SOURCE_DIR=$env:DEPS\chiaki-stage" "-DVEYRA_RP_CHIAKI_VERIFY_DIR=$env:DEPS\chiaki-clean" `
+            "-DVEYRA_MOONLIGHT_SOURCE_DIR=$env:DEPS\moonlight-common-c" `
+            "-DPROTOC=$stream\tools\protobuf\protoc.exe" "-DPKG_CONFIG_EXECUTABLE=$stream\tools\pkgconf\pkgconf.exe" `
+            -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_MSVC_STATIC_RT=ON `
+            "-DVEYRA_DISPLAY_VERSION=2.1.5-pushfps.e2e" -DSLIPSTREAM_BUILD=ON `
+            "-DVEYRA_FFMPEG_ROOT=$ffmpeg" `
+            "-DVEYRA_DLSS_SDK_ROOT=$env:DEPS\dlss" `
+            "-DVEYRA_NVENC_HEADERS_ROOT=$env:DEPS\nv-codec-headers" `
+            "-DVEYRA_CUDA_DRIVER_INCLUDE_DIR=$env:DEPS\cudart-root\include" `
+            "-DVEYRA_XESS_ROOT=$env:XESS_ROOT" `
+            "-DVEYRA_FIDELITYFX_ROOT=$env:FFX1_ROOT" `
+            "-DVEYRA_FIDELITYFX2_ROOT=$env:DEPS\ffx2\Kits\FidelityFX" `
+            "-DVEYRA_AMF_SDK_ROOT=$env:DEPS\amf\amf\public"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build the engine test host
+        run: |
+          cmake --build $env:BUILD --target veyra_lowdelay_e2e_tests --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Stream "s13-lat" (review S13_LAT_REVIEW1 MUST 1): the anti-aliasing GPU cases link the engine, so they are built here.
+      - name: Build the anti-aliasing GPU tests
+        continue-on-error: true   # the run step below fails the job when the program is missing; the engine runs still happen
+        run: |
+          cmake --build $env:BUILD --target veyra_anti_alias_gpu_tests --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The D3D12 debug layer (Windows "Graphics Tools") so a device removal on WARP names its cause; optional.
+      - name: Graphics Tools (D3D12 debug layer), optional
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          $cap = Get-WindowsCapability -Online -Name 'Tools.Graphics.DirectX*' | Select-Object -First 1
+          if ($cap -and $cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name | Out-Host }
+          Get-WindowsCapability -Online -Name 'Tools.Graphics.DirectX*' | Format-Table Name, State
+
+      # Stream "s12-hud" (review S12_HUD_REVIEW1 MUST 2): HUD Guard's graph hooks at 2X / 3X / 4X, HDR10 and with Lower
+      # delay, through the real engine with the fake VFG. ffmpeg (for the 10-bit PQ clip of the HDR10 run) from Chocolatey.
+      - name: ffmpeg for the HDR10 clip (HUD Guard end-to-end)
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          choco install ffmpeg -y --no-progress | Select-Object -Last 3 | Out-Host
+          Get-Command ffmpeg -ErrorAction SilentlyContinue | Format-Table Name, Source
+
+      # A check branch named ck/e2e-turn* runs only the Turn assist step below (its stream's quick loop).
+      - name: HUD Guard end-to-end engine test
+        if: ${{ !startsWith(github.ref_name, 'ck/e2e-turn') }}
+        timeout-minutes: 45
+        env:
+          E2E_D3D12_DEBUG: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH;C:\ProgramData\chocolatey\bin"
+          $out = Join-Path $env:RUNNER_TEMP 'hudguard-e2e'
+          python "$env:GITHUB_WORKSPACE\tests\integration\hudguard_e2e.py" --exe $exe.FullName --out $out --seconds 14
+          $code = $LASTEXITCODE
+          Get-ChildItem $out -Include *.y4m, *.mp4, *.mkv -Recurse | Remove-Item -ErrorAction SilentlyContinue
+          Write-Host "hudguard e2e exit $code"
+          if ($code -ne 0) { exit 1 }
+
+      # Stream "s13-turn": the graph hooks of Turn assist with the fake VFG (off by default; five short runs).
+      - name: Turn assist end-to-end engine test
+        if: always()
+        timeout-minutes: 25
+        env:
+          E2E_D3D12_DEBUG: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH;C:\ProgramData\chocolatey\bin"
+          $out = Join-Path $env:RUNNER_TEMP 'turnassist-e2e'
+          python "$env:GITHUB_WORKSPACE\tests\integration\turnassist_e2e.py" --exe $exe.FullName --out $out --seconds 24
+          $code = $LASTEXITCODE
+          Get-ChildItem $out -Include *.y4m, *.mp4, *.mkv, *.png -Recurse | Remove-Item -ErrorAction SilentlyContinue
+          Write-Host "turnassist e2e exit $code"
+          if ($code -ne 0) { exit 1 }
+
+      - name: Lower delay end-to-end engine test
+        # Stream "s14-present": also after a failed HUD Guard or Turn assist step (a failure there hid this whole suite).
+        if: ${{ !cancelled() && !startsWith(github.ref_name, 'ck/e2e-turn') }}
+        timeout-minutes: 55
+        env:
+          E2E_RUNS: ${{ inputs.runs }}
+          E2E_EXPECT: ${{ inputs.expect || 'p15' }}
+          E2E_EXPECT_INPUT: ${{ inputs.expect }}
+          E2E_D3D12_DEBUG: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+          $out = Join-Path $env:RUNNER_TEMP 'lowdelay-e2e'
+          $runs = @()
+          if ($env:E2E_RUNS) { $runs = @('--runs', $env:E2E_RUNS) }
+          # Extra arguments for an investigation round, committed with it (for example --size 160x90 --runs ...).
+          $argsFile = "$env:GITHUB_WORKSPACE\tests\integration\e2e_quick.args"
+          if (Test-Path $argsFile) { $runs += @((Get-Content $argsFile -Raw).Trim() -split '\s+' | Where-Object { $_ }) ; Write-Host "extra arguments: $runs" }
+          # A gate branch (Package 15 + the fix merged, published as ck/e2e-gate*) is asserted as fixed; others as Package 15.
+          $expect = $env:E2E_EXPECT
+          if (-not $env:E2E_EXPECT_INPUT -and $env:GITHUB_REF_NAME -like '*gate*') { $expect = 'fixed' }
+          Write-Host "branch $env:GITHUB_REF_NAME -> --expect $expect"
+          # The gate (--expect fixed): no motion source can drive P in time on WARP (FidelityFX needs 32-lane waves; the float
+          # GPU DIS costs 40-62 ms a pair there), so the scheduling runs use the TEST-ONLY zero source; predictedMechanics
+          # overrides it with the float source (docs/drafts/E2E_ENGINE_TEST.md, "Package 16 gate"). Same in build-windows.yml.
+          if ($expect -eq 'fixed') { $env:VEYRA_TEST_PREDICT_FLOW = 'zero' }
+          python "$env:GITHUB_WORKSPACE\tests\integration\lowdelay_e2e.py" --exe $exe.FullName --out $out --expect $expect --seconds 20 @runs
+          $code = $LASTEXITCODE
+          Get-ChildItem $out -Include *.y4m, *.mp4, *.mkv -Recurse | Remove-Item -ErrorAction SilentlyContinue
+          if (Test-Path "$out\summary.json") { Get-Content "$out\summary.json" | Out-Host }
+          Write-Host "lowdelay e2e exit $code"
+          if ($code -ne 0) { exit 1 }
+
+      # Stream "s14-present" (review S14_PRESENT_REVIEW1 S7, 3 Dec): attribution on the SAME runner, only when dispatched with
+      # attribution=true or on branches named ck/e2e-attr* (a gate branch keeps both runs asserted as the gate; a dispatch on
+      # an existing branch also keeps its vcpkg cache, which a new branch does not have): the Lower delay suite and
+      # hgHdrPan again with every part after Package 18 restored (VEYRA_TEST_RP_LEGACY_PACKAGE18 = 1, read by the host from
+      # the environment). WARP: the counts are evidence of attribution only, never of timing. Never fails the job.
+      - name: Attribution - Lower delay end-to-end with Package 18's parts restored
+        if: ${{ !cancelled() && (inputs.attribution == 'true' || startsWith(github.ref_name, 'ck/e2e-attr')) }}
+        continue-on-error: true
+        timeout-minutes: 55
+        env:
+          E2E_EXPECT: ${{ inputs.expect || 'p15' }}
+          E2E_EXPECT_INPUT: ${{ inputs.expect }}
+          E2E_D3D12_DEBUG: '1'
+          VEYRA_TEST_RP_LEGACY_PACKAGE18: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+          $out = Join-Path $env:RUNNER_TEMP 'lowdelay-e2e-p18'
+          # The same expectation as the default step above (an input wins; else a gate branch is asserted as fixed).
+          $expect = $env:E2E_EXPECT
+          if (-not $env:E2E_EXPECT_INPUT -and $env:GITHUB_REF_NAME -like '*gate*') { $expect = 'fixed' }
+          if ($expect -eq 'fixed') { $env:VEYRA_TEST_PREDICT_FLOW = 'zero' }
+          Write-Host "attribution: VEYRA_TEST_RP_LEGACY_PACKAGE18=1, --expect $expect"
+          python "$env:GITHUB_WORKSPACE\tests\integration\lowdelay_e2e.py" --exe $exe.FullName --out $out --expect $expect --seconds 20
+          $code = $LASTEXITCODE
+          Get-ChildItem $out -Include *.y4m, *.mp4, *.mkv -Recurse | Remove-Item -ErrorAction SilentlyContinue
+          Write-Host "lowdelay e2e (Package 18's parts restored) exit $code"
+          Write-Host "::notice::attribution: Lower delay with VEYRA_TEST_RP_LEGACY_PACKAGE18=1 exit $code (see the step's counts)"
+
+      - name: Attribution - hgHdrPan with Package 18's parts restored
+        if: ${{ !cancelled() && (inputs.attribution == 'true' || startsWith(github.ref_name, 'ck/e2e-attr')) }}
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          E2E_D3D12_DEBUG: '1'
+          VEYRA_TEST_RP_LEGACY_PACKAGE18: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH;C:\ProgramData\chocolatey\bin"
+          $out = Join-Path $env:RUNNER_TEMP 'hudguard-e2e-p18'
+          python "$env:GITHUB_WORKSPACE\tests\integration\hudguard_e2e.py" --exe $exe.FullName --out $out --seconds 14 --runs hgHdrPan
+          Write-Host "::notice::attribution: hgHdrPan with VEYRA_TEST_RP_LEGACY_PACKAGE18=1 exit $LASTEXITCODE"
+
+      # Stream "s13-lat" (review S13_LAT_REVIEW1 MUST 1): the work picture without its 1:1 copy, executed.
+      # 1. `work-alias`: the real graph with a source-size pass and no upscaler (SMAA ultra, SMAA T2x, MLAA; SDR and HDR), four
+      #    frames each, rendered with and without VEYRA_TEST_RP_LEGACY_BASE_COPY=1: every output and every base reference
+      #    byte-equal, debug layer on. This step FAILS the job when a byte differs or the debug layer reports an error.
+      # 2. The other cases that need no NVIDIA runtime, as notes (their quality thresholds were set on real cards).
+      - name: Work picture without its copy (anti-aliasing GPU cases on WARP, debug layer)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        env:
+          VEYRA_TEST_ALLOW_WARP: '1'
+          VEYRA_AA_GPU_DEBUG: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_anti_alias_gpu_tests.exe' | Select-Object -First 1
+          if (-not $exe) { Write-Host '::error::veyra_anti_alias_gpu_tests.exe not built'; exit 1 }
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+          $out = & $exe.FullName --case work-alias 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $out | Where-Object { $_ -match '^(PASS|FAIL|METRIC|D3D12_ERROR|anti-alias gpu)' } | Out-Host
+          $out | Where-Object { $_ -match '^METRIC' } | ForEach-Object { Write-Host "::notice::$_" }
+          $pass = @($out | Where-Object { $_ -match '^PASS' }).Count
+          $fail = @($out | Where-Object { $_ -match '^FAIL' })
+          Write-Host "::notice::work-alias exit $code PASS $pass FAIL $($fail.Count)"
+          $fail | Select-Object -First 8 | ForEach-Object { Write-Host "::error::work-alias: $_" }
+          $out | Where-Object { $_ -match '^D3D12_ERROR' } | Select-Object -First 4 | ForEach-Object { Write-Host "::error::work-alias: $_" }
+          foreach ($case in 'sdr-smaa-ultra', 'hdr-smaa', 'temporal-t2x', 'mlaa-live', 'tiled-image') {
+            $o = & $exe.FullName --case $case 2>&1 | ForEach-Object { "$_" }
+            $f = @($o | Where-Object { $_ -match '^FAIL' })
+            Write-Host "::notice::anti-alias case $case exit $LASTEXITCODE FAIL $($f.Count) $(($f | Select-Object -First 2) -join ' | ')"
+          }
+          if ($code -ne 0 -or $fail.Count -gt 0 -or $pass -ne 42) { exit 1 }   # 3 methods x SDR/HDR x 7 checks
+
+      # 3. The real engine with the fake VFG and the source-size pass: 3X, Live HUD Lock (with HUD Guard), an exclusion box,
+      #    SMAA ultra, at the size and settings of the HUD Guard run hg3 (160x90, which WARP keeps up with; the first version
+      #    of this step ran 640x360 with Smoothness Mode and generated in 9 of 180 pairs). Once as built and once with the copy
+      #    restored. Both must generate frames (at least 40; WARP with SMAA ultra admits about one pair in six: run
+      #    46552846081 generated 156 / 136 frames for 427 / 431 real ones), create the lock and the guard and have the guard
+      #    executing, log no [ERROR] other than the runner's missing
+      #    hardware decoder ([media] av_hwdevice_ctx_init, in every engine run on WARP), have the debug layer on and silent
+      #    about errors, keep the device, and say which path they ran in [base-path].
+      - name: Engine run with a source-size pass, with and without the work copy (WARP, debug layer)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+          $out = Join-Path $env:RUNNER_TEMP 'smaa-e2e'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $clip = Join-Path $out 'card30-160x90.y4m'
+          & $exe.FullName --make-clip $clip 160 90 30 30 | Out-Host
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error::smaa e2e: clip not written'; exit 1 }
+          $env:VEYRA_TEST_REPLAY_AS_CARD = '1'; $env:VEYRA_TEST_FAKE_VFG = '1'; $env:VEYRA_TEST_ALLOW_WARP = '1'
+          $env:VEYRA_TEST_DISPLAY_HZ = '179.952'; $env:VEYRA_TEST_D3D12_DEBUG = '1'
+          $bad = 0; $seen = @{}
+          foreach ($run in @(@{ name = 'removed'; legacy = $null }, @{ name = 'kept'; legacy = '1' })) {
+            if ($run.legacy) { $env:VEYRA_TEST_RP_LEGACY_BASE_COPY = $run.legacy } else { Remove-Item Env:VEYRA_TEST_RP_LEGACY_BASE_COPY -ErrorAction SilentlyContinue }
+            $dir = Join-Path $out $run.name
+            $host_out = & $exe.FullName --run $clip $dir 14 --multiplier 3 --hud-lock --exclusion --smaa --quality 5 --sync tearing 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            $log = Get-Content (Join-Path $dir 'engine.log') -ErrorAction SilentlyContinue
+            $path = @($log | Where-Object { $_ -match '\[base-path\] workCopy=' } | ForEach-Object { if ($_ -match 'workCopy=(\w+)') { $Matches[1] } } | Select-Object -Unique) -join ','
+            $errors = @($log | Where-Object { $_ -match '\[ERROR\s*\]' -and $_ -notmatch '\[media\] decoder: av_hwdevice_ctx_init failed' })
+            $layerOn = @($log | Where-Object { $_ -match 'VEYRA_TEST_D3D12_DEBUG=1: debug layer messages are logged' }).Count
+            $processed = 0; $generated = 0
+            if (($host_out -join ' ') -match 'processedDelta=(\d+) generatedDelta=(\d+)') { $processed = [int]$Matches[1]; $generated = [int]$Matches[2] }
+            $debug = @($log | Where-Object { $_ -match '\[ERROR\s*\] \[d3d12-debug\]' })
+            # Every debug-layer message of any severity, by id: the run without the copy may not say anything the run with it does not.
+            $ids = @($log | Where-Object { $_ -match '\[d3d12-debug\] id=(\d+)' } | ForEach-Object { if ($_ -match '\[d3d12-debug\] id=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+            $seen[$run.name] = $ids
+            $removed = @($log | Where-Object { $_ -match '\[gpu-failure\]|removedReason=0x887A|DXGI_ERROR_DEVICE_REMOVED' })
+            $aa = @($log | Where-Object { $_ -match '\[node-dispatch\] recorded source-size' }).Count
+            $cost = @($log | Where-Object { $_ -match '\[base-cost\]' }).Count
+            $lock = @($log | Where-Object { $_ -match '\[hud-lock\] created HUD lock' }).Count
+            $guard = @($log | Where-Object { $_ -match '\[hud-guard\].*state=executing' }).Count
+            $delta = ($host_out | Where-Object { $_ -match '^processedDelta=' } | Select-Object -Last 1)
+            $hostFail = @($host_out | Where-Object { $_ -match '^FAIL' })
+            Write-Host "::notice::smaa e2e ($($run.name)): exit $code workCopy=$path sourceSizePassRecorded=$aa baseCostLines=$cost hudLockCreated=$lock hudGuardExecutingLines=$guard errors=$($errors.Count) debugLayerOn=$layerOn debugLayerErrors=$($debug.Count) deviceRemoved=$($removed.Count) debugLayerIds=[$($ids -join ' ')] $delta"
+            $errors | Select-Object -First 4 | ForEach-Object { Write-Host "::error::smaa e2e ($($run.name)): $($_.Substring(0, [Math]::Min(300, $_.Length)))" }
+            $hostFail | Select-Object -First 4 | ForEach-Object { Write-Host "::error::smaa e2e ($($run.name)): $_" }
+            if ($code -ne 0 -or $hostFail.Count -gt 0 -or $path -ne $run.name -or $aa -lt 1 -or $errors.Count -gt 0 -or $removed.Count -gt 0 -or $layerOn -lt 1 -or $processed -lt 100 -or $generated -lt 40 -or $lock -lt 1 -or $guard -lt 1) { $bad++ }
+          }
+          $onlyNew = @($seen['removed'] | Where-Object { $seen['kept'] -notcontains $_ })
+          if ($onlyNew.Count -gt 0) { Write-Host "::error::smaa e2e: debug-layer message ids only without the copy: $($onlyNew -join ' ')"; $bad++ }
+          Remove-Item Env:VEYRA_TEST_RP_LEGACY_BASE_COPY -ErrorAction SilentlyContinue
+          Get-ChildItem $out -Include *.y4m -Recurse | Remove-Item -ErrorAction SilentlyContinue
+          if ($bad -gt 0) { exit 1 }
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lowdelay-e2e-quick-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/lowdelay-e2e
+            ${{ runner.temp }}/turnassist-e2e
+            ${{ runner.temp }}/smaa-e2e/*/engine.log
+          if-no-files-found: ignore
+          retention-days: 7
