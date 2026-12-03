@@ -40,6 +40,7 @@
 #include "veyra/engine/PushFgSchedule.h"
 #include "veyra/engine/PushLowDelay.h"
 #include "veyra/engine/PushStallClock.h"
+#include "veyra/engine/PushCaptureEvent.h"   // Package 19 B4
 #include "veyra/engine/PushBenchmarkProbe.h"
 #include "veyra/engine/PushLegacyEnv.h"
 #include "veyra/engine/PushStageCost.h"
@@ -98,6 +99,7 @@ static std::string pushSettingsChanges(const EnhancementSettings& now,const Enha
     add(now.content!=before.content,"content",std::to_string(int(now.content)));
     add(now.hudLock!=before.hudLock,"hudLock",now.hudLock?"1":"0");
     add(now.turnAssist!=before.turnAssist,"turnAssist",now.turnAssist?"1":"0");
+    add(now.detailRestore!=before.detailRestore,"detailRestore",now.detailRestore?"1":"0");
     add(now.fgAdaptive!=before.fgAdaptive,"fgAdaptive",now.fgAdaptive?"1":"0");
     add(now.pacingRepair!=before.pacingRepair,"pacingRepair",now.pacingRepair?"1":"0");
     add(now.flow!=before.flow,"flowQuality",std::to_string(int(now.flow)));
@@ -140,6 +142,24 @@ static int64_t pushTestReplayStallEnd(int64_t offset,int64_t start){
     static int64_t logged=0;
     if(logged!=k){logged=k;veyra::log::info("e2e-stall",std::format("stall={} startHost100ns={} gapMs={:.1f} (TEST ONLY VEYRA_TEST_REPLAY_STALL: frames due in the gap arrive together at its end)",k,start+begin,double(cfg.second)/1e4));}
     return begin+cfg.second;
+}
+// TEST ONLY (stream "s14-present", B4): a third field, VEYRA_TEST_REPLAY_STALL="<period s>,<gap ms>,<catch-up %>", makes the
+// frames held by a stall come one every <catch-up %> of a frame interval after it (his card: about 87 %, 29 ms at 30 FPS,
+// MEASURED as 32-34 callbacks a second for 1-2 s after each gap) until the replay is back on its line, instead of together.
+// Returns the delivery time for a frame due at `line` that the stall rule would deliver at `until` (100 ns); unset: `until`.
+static int64_t pushTestReplayCatchUp(int64_t line,int64_t until,int64_t frameInterval100ns){
+    static const int percent=[]{wchar_t v[32]{};const DWORD n=GetEnvironmentVariableW(L"VEYRA_TEST_REPLAY_STALL",v,32);
+        if(!n||n>=32)return 0;
+        const std::wstring t(v,n);const auto c1=t.find(L',');if(c1==std::wstring::npos)return 0;
+        const auto c2=t.find(L',',c1+1);if(c2==std::wstring::npos)return 0;
+        const int p=_wtoi(t.substr(c2+1).c_str());return p>=50&&p<100?p:0;}();
+    static int64_t lastDelivered=0;static bool behind=false;
+    if(!percent||frameInterval100ns<=0)return until;
+    if(until>line+20000)behind=true;   // held by a stall
+    if(behind&&lastDelivered>0)until=std::max(until,lastDelivered+frameInterval100ns*percent/100);
+    if(behind&&until<=line+20000)behind=false;   // back on the line
+    lastDelivered=until;
+    return until;
 }
 // TEST ONLY (stream "e2e"): VEYRA_TEST_SKIP_PAIRS_PERMILLE=<n> skips about n per mille of admitted live pairs at admission,
 // as a budget skip does (a fixed-seed generator, so runs repeat). Unset: never.
@@ -1343,7 +1363,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
             int64_t nextVfgOverloadLog=0;
             unsigned previewFgMultiplier=options.fgMultiplier;
             // Stream "s12-settings" (PushSettingsEffect.h): the per-pair multiplier after each rule, for [settings-effect].
-            unsigned effectAfterAdaptive=options.fgMultiplier,effectAfterCap=options.fgMultiplier;PushSettingsEffectGate effectGate;PushEffectFacts effectLogged;std::optional<EnhancementSettings> effectLastApplied;PushEffectFacts effectCompleted;uint64_t effectExpectedGenerated=0,effectExpectedBase=0;std::array<uint64_t,4> effectTurnBase{};std::array<uint64_t,size_t(diagnostics::GpuStage::Count)> gpuStageSamples{},effectSampleBase{};
+            unsigned effectAfterAdaptive=options.fgMultiplier,effectAfterCap=options.fgMultiplier;PushSettingsEffectGate effectGate;PushEffectFacts effectLogged;PushAppliedBase<EnhancementSettings> effectApplied;PushEffectFacts effectCompleted;uint64_t effectExpectedGenerated=0,effectExpectedBase=0;std::array<uint64_t,4> effectTurnBase{};std::array<uint64_t,2> effectDetailBase{};bool turnAssistOffNoticed=false;std::array<uint64_t,size_t(diagnostics::GpuStage::Count)> gpuStageSamples{},effectSampleBase{};
             // Live output hint (DisplayFgBudget.h): a status-line suggestion only.
             // VEYRA_TEST_DISPLAY_HZ=<hz> replaces the measured refresh for it.
             DisplayFgBudgetGate displayFgGate;
@@ -1369,6 +1389,18 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
             LivePairLatency pairLatency;
             // Capture-card FG pairs: automatic deadline margin (0-1 ms) on top of the phase.
             LiveDeadlineMargin deadlineMargin;
+            // PushFPS Package 19 (stream "s14-present", B2; LivePairLatency.h capFor): Package 18's 1 ms cap by default (review 1
+            // M4: never more delay by default; T5 32 ms). A capture card's 1.5 ms cap only with the test line
+            // VEYRA_TEST_RP_DEADLINE_MARGIN_15 (environment or slipstream.ini); VEYRA_TEST_RP_LEGACY_DEADLINE_MARGIN keeps 1 ms.
+            static const bool deadlineCapLegacy=pushLegacyRestored(PushLegacyPart::DeadlineMargin19,pushEnvironment());
+            static const bool deadlineCapLine15=push_legacy_detail::one(pushEnvironment(),"VEYRA_TEST_RP_DEADLINE_MARGIN_15");   // "1", as the LEGACY lines
+            const bool deadlineCardCap15=LiveDeadlineMargin::capFor(physicalCapture||testReplayAsCard,deadlineCapLine15,deadlineCapLegacy)==LiveDeadlineMargin::kMaxPackage19_100ns;
+            deadlineMargin.setCap(LiveDeadlineMargin::capFor(physicalCapture||testReplayAsCard,deadlineCapLine15,deadlineCapLegacy));
+            if(isCapture)veyra::log::info("deadline-margin",std::format("capMs={:.1f} card={} testLine15={} legacy={} (the most a pair's deadline margin may grow: "
+                "Package 18's 1 ms by default; 1.5 ms on a capture card only with VEYRA_TEST_RP_DEADLINE_MARGIN_15 in the environment or "
+                "slipstream.ini; [cadence] lateOver1msAtOtherCap counts the same frames against the other cap)",double(deadlineMargin.cap())/10000,
+                physicalCapture||testReplayAsCard?1:0,deadlineCapLine15?1:0,deadlineCapLegacy?1:0));
+            presenter.setOtherMarginCapMs(deadlineCardCap15?1.0:1.5);
             // Capture-card FG pairs rejected for a second: real frames without the FG phase.
             LiveFgRejectionHold fgRejectionHold;uint64_t fgHeldPairs=0,fgHeldProbes=0;
             // PushFPS stream "fglat": VEYRA_EXP_RP_FG_ULL (Ultra Low Latency Frame Generation; off unless set, read once;
@@ -1415,10 +1447,21 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
             // shows earlier real frames on average and far fewer snaps, but not "never later" for every real frame.
             static const bool stallClockOn=[]{wchar_t v[4]{};const bool on=GetEnvironmentVariableW(L"VEYRA_EXP_RP_STALL_CLOCK",v,4)==1&&v[0]==L'1';if(on)veyra::log::info("scheduler","experiment stallClock=1 (VEYRA_EXP_RP_STALL_CLOCK: a capture stall's pairs keep the anchor's line and teach no phase or margin)");return on;}();
             PushStallClock stallClock;
+            // Package 19 (stream "s14-present", B4; PushCaptureEvent.h): a capture card's gap and the catch-up after it as one
+            // event of the presentation clock (pairs on their own callbacks, nothing learned, one move of the line at the end,
+            // one [capture-gap] line). VEYRA_TEST_RP_LEGACY_STALL_CLOCK = 1 restores Package 18 (and VEYRA_EXP_RP_STALL_CLOCK = 1
+            // then still selects Package 16's stall clock).
+            static const bool captureEventOn=!pushLegacyRestored(PushLegacyPart::StallClock19,pushEnvironment());
+            PushCaptureEvent captureEvent;int64_t captureEventPhaseBefore=0;uint64_t captureEventSnapsBefore=0;size_t captureEventGpuAtStart=0,captureEventGpuMax=0;   // stream "s14-present": our GPU work in flight in the event
             lowDelay.setLegacyPackage15(lowDelayLegacy15);
             uint32_t lowDelayRetrySeen=pushLowDelayShared().retryEpoch.load(std::memory_order_relaxed);bool lowDelayAsked=false,lowDelaySession=false,lowDelayPrevPredicted=false;unsigned lowDelayInterpRun=0;
             int64_t lowDelayInterpPhase=0,lowDelayPredictedPhase=0,lowDelayLastPredicted=0,nextLowDelayLog=0;
             uint64_t windowPredictedShown=0,windowLowDelayUnusable=0,windowLowDelayWholeHeld=0,lowDelayPredictedAtWindow=0,lowDelaySwitchesAtWindow=0;
+            // Package 19 (stream "s14-present", item 4 of 3 Dec): what became of every pair since the last 10 s [fg-sched] state line
+            // while the Lower delay row is on: run predicted, not asked (the schedule interpolated: entering, calm, paused), skipped
+            // or held for budget, or refused by the graph, by reason (PushPredictRefusal). Before, a refusal was logged once per
+            // change of reason, so a row that the graph refused on every pair said why but not how often.
+            std::array<uint32_t,16> lowDelayRefusedSinceLine{};uint32_t lowDelayPairsSinceLine=0,lowDelayPredictedSinceLine=0,lowDelayNotAskedSinceLine=0,lowDelaySkippedSinceLine=0,lowDelayHeldSinceLine=0;
             pipeline::PushPredictRefusal lowDelayLastRefusal=pipeline::PushPredictRefusal::SwitchOff;
             pipeline::PushPredictCostWindow predictCost;int64_t lowDelaySlot100ns=0;   // Package 16, item 4: P's measured GPU time by stage
             uint64_t windowLowDelayPairs=0,lowDelayExitsSeen=0;int64_t lowDelayLastStopAt=0;   // Package 16, item 6: the row's live counters
@@ -2153,7 +2196,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         if(!backendRecoveryWarning.empty()){
                             std::lock_guard lock(mutex_);desired_.rejectVideoRequest(requested,next.snapshot());snapshot_.desired=desired_;snapshot_.rejectedRevision=requested.revision;snapshot_.backendWarning=backendRecoveryWarning;
                         }
-                        options=next;gd=nextDesc;transaction=true;pendingSettingsAck=true;reset=true;
+                        options=next;gd=nextDesc;transaction=true;pendingSettingsAck=true;effectApplied.transaction(rebuild);reset=true;
                         resetRecord->epoch=0;
                         if(!nvidiaAdapter&&nvidiaOnlyStagesRequested(next.nr,next.sr,next.fg,next.settings,amdNrAdapter))veyra::log::warn("capability",std::format("non-NVIDIA adapter disabled requested settings revision={} nr={} sr={} fgBackend={} flowBackend={}",requested.revision,next.nr,next.sr,frameGenerationBackendName(requested.frameGenerationBackend),opticalFlowBackendName(requested.opticalFlowBackend)));
                     }
@@ -2174,13 +2217,22 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     // A stored-only edit must not call it, even while paused.
                     if(!videoChanged||graph->applySettings(requested)){
                         options=PlayerOptions::from(requested,requestedOrder);
+                        // Package 19 (the owner's test procedure): a later rebuild's "[settings] Applied" line lists only what
+                        // changed since this live change, not this change again (and not "first" after a live change). Not
+                        // while a transaction's Applied line is still pending (review 1 S1, PushAppliedBase): it would then
+                        // hide that change. The description follows too: a rebuild from it (VRAM recovery) keeps the switch.
+                        effectApplied.live(options.settings);
+                        gd.detailRestore=options.settings.detailRestore;
                         {std::lock_guard lock(mutex_);snapshot_.applied=options.snapshot();snapshot_.applying=desired_!=snapshot_.applied;}
                         // Stream "s12-settings" (D3): name what changed. Adaptive multiplier and pacing repair are read per pair by
                         // this thread (no GPU pass), so "GPU untouched" alone read as "nothing happened" in his Package 16 log.
                         const std::string changedFields=pushSettingsChanges(requested,previous);
                         const bool engineRead=requested.fgAdaptive!=previous.fgAdaptive||requested.pacingRepair!=previous.pacingRepair;
+                        // Package 19 "motion": Detail restore is switched by the graph itself at the next pair ([detail-restore] logs it).
+                        const bool graphSwitch=requested.detailRestore!=previous.detailRestore;
                         veyra::log::info("settings",std::format("{} revision={} changed=[{}] colourEnabled={} exposure={:.2f} contrast={:.2f} temperature={:.2f}",
-                            videoChanged?"live parameter update":engineRead?"engine parameter update (read per frame pair on the engine thread; no GPU pass changes)":"stored inactive/non-video parameters; GPU untouched",
+                            videoChanged?"live parameter update":engineRead?"engine parameter update (read per frame pair on the engine thread; no GPU pass changes)":
+                            graphSwitch?"live switch (read by the graph once per pair; no rebuild)":"stored inactive/non-video parameters; GPU untouched",
                             requested.revision,changedFields,requested.color.enabled?1:0,requested.color.exposure,requested.color.contrast,requested.color.temperature));
                         // Colour lives inside the ingest dispatch, so a paused
                         // frame has no process() call to upload the new tables or
@@ -2680,6 +2732,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     const auto line=testReplayAsCard?testCardStart+int64_t((pkt.pts.toDouble()*1000-testCardFirstPtsMs)*10000*1.0008):pkt.arrivalHost100ns;
                     auto until=line+int64_t(std::max(0.0,sum-3)*testArrivalJitterMs*10000);
                     if(testReplayAsCard)until=std::max(until,testCardStart+pushTestReplayStallEnd(line-testCardStart,testCardStart));   // TEST ONLY: VEYRA_TEST_REPLAY_STALL (stream "e2e")
+                    if(testReplayAsCard)until=pushTestReplayCatchUp(line,until,liveSourceInterval100ns(pkt.duration,activeSource->info().averageFps));   // TEST ONLY: its catch-up field (stream "s14-present")
                     while(host100ns()<until){advanceLive();std::this_thread::yield();}
                     pkt.arrivalHost100ns=host100ns();
                 }
@@ -2750,7 +2803,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 const bool previewOnlyReset=!hardFrameReset&&temporalBreak;
                 if(hardFrameReset)++metricsWindowEpoch;
                 const bool historyReset=hardFrameReset||temporalBreak;
-                if(historyReset){++historyResets;liveArrival.reset();}
+                if(historyReset){++historyResets;liveArrival.reset();captureEvent.reset();}
                 if(presentationGenerationResetRequired(reset,pkt.flags))++presentationGeneration;
                 // A mailbox Drop must reset SR/NR/flow/FG history, but draining
                 // the two-batch presenter here discarded completed real frames.
@@ -2963,13 +3016,46 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     pairDelay=lowDelayPredictedPhase+pairExtra;
                 }
                 std::optional<int64_t> pairPresentAnchor;
-                const bool clockStall=stallClockOn&&isCapture&&!rereadCached&&stallClock.pair(captureArrival,liveInterval,false);   // Package 16: PushStallClock.h
+                // Package 19 B4 (PushCaptureEvent.h) on a capture card with the smoothed transport anchor; else Package 16's
+                // opt-in stall clock (PushStallClock.h) as before.
+                const bool captureEventPair=captureEventOn&&isCapture&&!rereadCached&&(physicalCapture||testReplayAsCard)&&smoothTransportAnchor;
+                bool clockStall=false,captureEventEnded=false;
+                if(captureEventPair){
+                    const bool wasIn=captureEvent.inEvent();
+                    clockStall=captureEvent.pair(captureArrival,uint64_t(pkt.sequence),samplePts100ns,liveInterval);
+                    captureEventEnded=captureEvent.ended();
+                    if(clockStall&&!wasIn){captureEventPhaseBefore=pairDelay;captureEventSnapsBefore=liveArrival.snaps();captureEventGpuAtStart=captureEventGpuMax=pendingCompletions.size();}
+                    if(captureEvent.inEvent()||captureEventEnded)captureEventGpuMax=std::max(captureEventGpuMax,pendingCompletions.size());
+                }else clockStall=stallClockOn&&isCapture&&!rereadCached&&stallClock.pair(captureArrival,liveInterval,false);   // Package 16: PushStallClock.h
+                if(captureEventEnded){   // Package 19 B4: one line per capture event, written when the line starts again
+                    const auto& ev=captureEvent.last();
+                    const auto at=std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now()-std::chrono::microseconds(std::max<int64_t>(0,host100ns()-ev.start100ns)/10));
+                    veyra::log::info("capture-gap",std::format("event={} at={:%H:%M:%S} minute={:%M} gaps={} freezeMs={:.0f} longestGapMs={:.1f} pairs={} fastCallbacks={} "
+                        "lineMovedMs={:.1f} outcome={} phaseBeforeMs={:.2f} phaseNowMs={:.2f} snapsInEvent={} gpuInFlightAtStart={} gpuInFlightMax={} "
+                        "(no picture reached PushFPS's capture callback for freezeMs: gaps = callbacks more than 3 intervals after the one before, "
+                        "the longest longestGapMs. Which part held the pictures back - the card, its USB link, the driver or capture software - "
+                        "is not shown by this line: the [capture-gap-cause] line of the same second gives the evidence (the card's own audio, "
+                        "the picture's continuity across the gap, the sample's flags, the driver's dropped-frame counter, system notifications, "
+                        "the capture thread). Until the arrivals were steady again (fastCallbacks = callbacks faster than the frame rate, "
+                        "catching up) every pair was shown on its own callback and taught nothing to the phase, the margin or the line; the end is "
+                        "judged on the medians of the last 8 arrival offsets (callback - sample time); then the line started again from this pair "
+                        "in one move (lineMovedMs = how far the arrival offset moved over the event). gpuInFlight = "
+                        "PushFPS's own GPU batches not yet finished at the first late pair and the most within the event. minute = minute of "
+                        "the hour (UTC), to count gaps at fixed minutes. PushCaptureEvent.h; VEYRA_TEST_RP_LEGACY_STALL_CLOCK = 1 restores "
+                        "Package 18)",
+                        captureEvent.events(),at,at,ev.gaps,ev.freezeMs,ev.maxGapMs,ev.pairs,ev.fastCallbacks,ev.offsetMoveMs,ev.timeout?"timeout":"steady",
+                        double(captureEventPhaseBefore)/10000,double(pairDelay)/10000,liveArrival.snaps()-captureEventSnapsBefore,captureEventGpuAtStart,captureEventGpuMax));
+                }
                 const auto presentAnchorFor=[&](int64_t source){
                     if(!pairPresentAnchor){
                         if(smoothContentAnchor)
                             pairPresentAnchor=pushStallContentAnchor(liveArrival,clockStall,source,samplePts100ns,liveInputReady,transportInterval);
-                        else
+                        else if(captureEventPair&&clockStall)   // Package 19 B4: inside a capture event, on its own callback
+                            pairPresentAnchor=liveInputReady-LiveArrivalSmoother::kLead100ns;
+                        else{
+                            if(captureEventEnded)liveArrival.reseat(source,liveInputReady);   // the line starts again from this pair, in one move
                             pairPresentAnchor=smoothTransportAnchor||streamSmoothAnchor?pushStallAnchor(liveArrival,clockStall,source,liveInputReady,liveInterval):liveInputReady;
+                        }
                     }
                     return *pairPresentAnchor;
                 };
@@ -3147,6 +3233,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     if(!historyReset)presentDuringProcess();
                     // Package 15: what this pair is asked to run (the graph refuses on its own conditions: lastPredictRefusal).
                     if(lowDelayAsk||lowDelayAsked){graph->setPairSchedule(lowDelayAsk?pipeline::PushPairSchedule::OnePredicted:pipeline::PushPairSchedule::Interpolate);lowDelayAsked=lowDelayAsk;}
+                    graph->setDetailRestore(options.settings.detailRestore);   // Package 19 "motion": live, read once per pair
                     processed=!injectedReject&&graph->process(frame,pts,historyReset,out,pkt.sequence,&pkt.colorInfo,&pkt.hardwareSurface,comparisonMode_!=0||captures_.wantsRawFrames(),admitFg,previewFgMultiplier,(paused_||isImage)&&transaction,presentDuringProcess);}
                     presenter.endReflex(currentReflexFrame);
                     processSlotWaitMs=ring.cpuWaitMilliseconds()-processWaitMsBase;
@@ -3253,7 +3340,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // Published after the metrics window switch above: a snapshot that already reports
                 // the new revision never carries the previous revision's totals. The publish of
                 // this frame's metrics can be a while later.
-                if(transaction||pendingSettingsAck){std::lock_guard lock(mutex_);snapshot_.applied=options.snapshot();snapshot_.applying=desired_!=snapshot_.applied;pendingSettingsAck=false;snapshot_.status=std::format(L"输入 {}×{} / 底图 {}×{} / NR {}×{} / 光流 {}×{} / FG与输出 {}×{} | {}",width,height,gd.workWidth,gd.workHeight,gd.nrWidth,gd.nrHeight,gd.flowWidth,gd.flowHeight,gd.workWidth,gd.workHeight,gd.nrBeforeSr?L"低延迟 · NR先行后超分":gd.nrWidth<gd.workWidth?L"实时内部处理并回填":L"原生NR（性能成本较高）");veyra::log::info("display-color",std::format("hdrInput={} hdrOutput={} forceSdrPreview={}",gd.hdrInput,gd.hdrOutput,options.settings.forceSdrPreview));veyra::log::info("settings",std::format("Applied revision={} sourcePtsMs={} fgBackend={} flowBackend={} multiplier={} changed=[{}] (source kept open; flowBackend is the stored choice: [settings-effect] flow= says whether flow runs)",options.settings.revision,pts,frameGenerationBackendName(options.settings.frameGenerationBackend),opticalFlowBackendName(options.settings.opticalFlowBackend),options.snapshot().multiplier,effectLastApplied?pushSettingsChanges(options.settings,*effectLastApplied):std::string("first")));effectLastApplied=options.settings;}
+                if(transaction||pendingSettingsAck){const auto due=effectApplied.applied(options.settings);const std::string changedSince=due.base?pushSettingsChanges(options.settings,*due.base):std::string("first");std::lock_guard lock(mutex_);snapshot_.applied=options.snapshot();snapshot_.applying=desired_!=snapshot_.applied;pendingSettingsAck=false;snapshot_.status=std::format(L"输入 {}×{} / 底图 {}×{} / NR {}×{} / 光流 {}×{} / FG与输出 {}×{} | {}",width,height,gd.workWidth,gd.workHeight,gd.nrWidth,gd.nrHeight,gd.flowWidth,gd.flowHeight,gd.workWidth,gd.workHeight,gd.nrBeforeSr?L"低延迟 · NR先行后超分":gd.nrWidth<gd.workWidth?L"实时内部处理并回填":L"原生NR（性能成本较高）");veyra::log::info("display-color",std::format("hdrInput={} hdrOutput={} forceSdrPreview={}",gd.hdrInput,gd.hdrOutput,options.settings.forceSdrPreview));veyra::log::info("settings",std::format("Applied revision={} sourcePtsMs={} fgBackend={} flowBackend={} multiplier={} changed=[{}] (source kept open; flowBackend is the stored choice: [settings-effect] flow= says whether flow runs)",options.settings.revision,pts,frameGenerationBackendName(options.settings.frameGenerationBackend),opticalFlowBackendName(options.settings.opticalFlowBackend),options.snapshot().multiplier,changedSince));if(due.rebuilt&&options.settings.hudLock&&options.fgMultiplier>1)veyra::log::info("settings",std::format("graph rebuilt for revision={} (changed=[{}]): Live HUD Lock and HUD Guard start again without a plan, so the crosshair is protected less until [hud-guard] state=executing with preClean=on again (about 10 s); of Detail restore, Turn assist and the VFG quality only Detail restore switches without a rebuild",options.settings.revision,changedSince));}
                 const double processMs=std::chrono::duration<double,std::milli>(processDone-processStart).count();
                 frameFlow->advanceHistory(out.batch.identity);
                 frameFlow->update([&](auto& m){m.counters.historyResets+=uint64_t(out.historyReset);m.counters.captureDropResets+=uint64_t(pipeline::hasFrameFlag(pkt.flags,pipeline::FrameFlagBits::Drop));});
@@ -3337,7 +3424,12 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     else if(!liveTimeline.anchored(out.batch.identity.epoch,paceSourcePts))liveTimeline.reset(out.batch.identity.epoch,out.batch.b100ns,liveInputReady,options.fg?duration100ns:0,paceSourcePts);
                 }
                 // Package 15: the schedule for the NEXT pair (enter after a calm run, leave at once), its state for the row, logs.
-                if(const auto retry=pushLowDelayShared().retryEpoch.load(std::memory_order_relaxed);retry!=lowDelayRetrySeen){lowDelayRetrySeen=retry;lowDelay.retry();}   // the row switched off and on: the back-off starts over
+                if(const auto retry=pushLowDelayShared().retryEpoch.load(std::memory_order_relaxed);retry!=lowDelayRetrySeen){   // the row switched off and on: the back-off starts over
+                    lowDelayRetrySeen=retry;lowDelay.retry();
+                    // Review 1 S8 (3 Dec): the *SinceLine counters start again at every switch-on, so a line never mixes two on-periods
+                    // (the owner's procedure cuts at the [ui-switch] line).
+                    lowDelayRefusedSinceLine.fill(0);lowDelayPairsSinceLine=lowDelayPredictedSinceLine=lowDelayNotAskedSinceLine=lowDelaySkippedSinceLine=lowDelayHeldSinceLine=0;
+                }
                 if(lowDelayRow||lowDelay.active()){
                     lowDelaySession=true;
                     const auto refusal=graph->lastPredictRefusal();
@@ -3366,12 +3458,24 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     if(lowDelayAsk&&!out.predictedPair&&!ldPair.skipped&&!ldPair.held&&refusal!=lowDelayLastRefusal&&refusal!=pipeline::PushPredictRefusal::Ok)
                         veyra::log::info("fg-sched",std::format("lowDelay refused={} source={} (the graph ran today's pair: PushPredict.h)",pipeline::pushPredictRefusalName(refusal),out.batch.identity.sourceFrameId));
                     if(lowDelayAsk)lowDelayLastRefusal=refusal;
+                    ++lowDelayPairsSinceLine;   // Package 19: every pair's outcome, counted until the next state line
+                    if(out.predictedPair)++lowDelayPredictedSinceLine;
+                    else if(ldPair.skipped)++lowDelaySkippedSinceLine;
+                    else if(ldPair.held)++lowDelayHeldSinceLine;
+                    else if(!lowDelayAsk)++lowDelayNotAskedSinceLine;
+                    else ++lowDelayRefusedSinceLine[std::min<size_t>(size_t(refusal),lowDelayRefusedSinceLine.size()-1)];
                     // Package 16, item 6: on every change of the schedule (at most one a second) and every 10 s while the row is on.
                     if((wasActive!=lowDelay.active()&&ldNow>=nextLowDelayLog)||(lowDelayRow&&(nextLowDelayLog==0||ldNow>=nextLowDelayLog+90000000))){
                         nextLowDelayLog=ldNow+10000000;
                         unsigned calmHave=0,calmNeed=0;lowDelay.entryProgress(calmHave,calmNeed);
-                        veyra::log::info("fg-sched",std::format("lowDelay state={} refusal={} paused={} policy={} interrupts={} unusableShown={} kitSwitch={} row={} predictedPairs={} entries={} exits={} lastStop={} calmNeeded={} entry={}/{} interruptions={} recentInterruptions={} multiplierPauses={} predictPass={} floatFlow={} predictGpuMs={} lastPredictP95Ms={:.2f} stallRides={} engineStalls={} flowSource={} aloneMode={} predictedLate={}/{} gridExits={} (one predicted frame per real frame: PushLowDelay.h; on a change at most once a second, and every 10 s while the row is on)",
-                            pushLowDelayStateName(state),pipeline::pushPredictRefusalName(lowDelayStatic),pushLowDelaySuspendName(lowDelaySuspend),pushLowDelayPolicyName(lowDelay.policy()),pushLowDelayInterruptsName(lowDelay.interruptRule()),lowDelay.unusableShown(),lowDelaySwitch,pushLowDelayShared().wanted.load(std::memory_order_relaxed),lowDelay.predictedPairs(),lowDelay.entries(),pushLowDelayExitsText(lowDelay),pushLowDelayExitName(lowDelay.lastExit()),lowDelay.calmNeeded(),calmHave,calmNeed,lowDelay.interruptions(),lowDelay.recentInterruptions(),lowDelay.multiplierPauses(),graph->predictAvailable(),graph->predictFloatFlow(),pipeline::pushPredictCostText(predictCost),lowDelay.lastCostP95(),lowDelay.stallRides(),lowDelayStallRide.engineStalls(),graph->predictFlowName(),graph->predictAloneModeName(),lowDelay.predictedLateSeen(),lowDelay.predictedOutcomesSeen(),lowDelay.gridExits()));
+                        std::string refusedText;   // Package 19: reason:count since the last line
+                        for(size_t r=0;r<lowDelayRefusedSinceLine.size();++r)if(lowDelayRefusedSinceLine[r])
+                            refusedText+=std::format("{}{}:{}",refusedText.empty()?"":",",r==size_t(pipeline::PushPredictRefusal::Ok)?"no-reason-given":pipeline::pushPredictRefusalName(pipeline::PushPredictRefusal(uint8_t(r))),lowDelayRefusedSinceLine[r]);   // ok: asked, not predicted, and the graph named no reason
+                        const std::string sinceLine=std::format(" pairsSinceLine={} predictedSinceLine={} notAskedSinceLine={} skippedSinceLine={} heldSinceLine={} refusedSinceLine={}",
+                            lowDelayPairsSinceLine,lowDelayPredictedSinceLine,lowDelayNotAskedSinceLine,lowDelaySkippedSinceLine,lowDelayHeldSinceLine,refusedText.empty()?std::string("none"):refusedText);
+                        lowDelayRefusedSinceLine.fill(0);lowDelayPairsSinceLine=lowDelayPredictedSinceLine=lowDelayNotAskedSinceLine=lowDelaySkippedSinceLine=lowDelayHeldSinceLine=0;
+                        veyra::log::info("fg-sched",std::format("lowDelay state={} refusal={} paused={} policy={} interrupts={} unusableShown={} kitSwitch={} row={} predictedPairs={} entries={} exits={} lastStop={} calmNeeded={} entry={}/{} interruptions={} recentInterruptions={} multiplierPauses={} predictPass={} floatFlow={} predictGpuMs={} lastPredictP95Ms={:.2f} stallRides={} engineStalls={} flowSource={} aloneMode={} predictedLate={}/{} gridExits={}{} (one predicted frame per real frame: PushLowDelay.h; on a change at most once a second, and every 10 s while the row is on; *SinceLine: every pair since the last line: run predicted, not asked by the schedule, skipped or held for budget, refused by the graph by reason)",
+                            pushLowDelayStateName(state),pipeline::pushPredictRefusalName(lowDelayStatic),pushLowDelaySuspendName(lowDelaySuspend),pushLowDelayPolicyName(lowDelay.policy()),pushLowDelayInterruptsName(lowDelay.interruptRule()),lowDelay.unusableShown(),lowDelaySwitch,pushLowDelayShared().wanted.load(std::memory_order_relaxed),lowDelay.predictedPairs(),lowDelay.entries(),pushLowDelayExitsText(lowDelay),pushLowDelayExitName(lowDelay.lastExit()),lowDelay.calmNeeded(),calmHave,calmNeed,lowDelay.interruptions(),lowDelay.recentInterruptions(),lowDelay.multiplierPauses(),graph->predictAvailable(),graph->predictFloatFlow(),pipeline::pushPredictCostText(predictCost),lowDelay.lastCostP95(),lowDelay.stallRides(),lowDelayStallRide.engineStalls(),graph->predictFlowName(),graph->predictAloneModeName(),lowDelay.predictedLateSeen(),lowDelay.predictedOutcomesSeen(),lowDelay.gridExits(),sinceLine));
                     }
                 }
                 if(!isImage&&!isCapture&&frames==0){anchor=Clock::now();anchorMs=lastAudioClockMs=pts;}
@@ -3533,7 +3637,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                                 if(generated&&!legacyVsyncQueue){
                                     if(!s.capacityStart)s.capacityStart=Clock::now();
                                     const double outputIntervalMs=sourceIntervalMs/std::max(1u,batch.batch.count);
-                                    if(elapsedMs(*s.capacityStart)>std::min(smoothTransportAnchor?liveSmoothedCapacityWaitMs(outputIntervalMs,fixedCapacityWait?0:liveArrival.jitterMs()):2.0,outputIntervalMs/2)){++generatedDropCapacity;++s.dropped;++s.handled;++s.next;s.deadlineStart.reset();s.capacityStart.reset();continue;}
+                                    if(elapsedMs(*s.capacityStart)>std::min(smoothTransportAnchor?liveSmoothedCapacityWaitMs(outputIntervalMs,fixedCapacityWait?0:liveArrival.jitterMs()):2.0,outputIntervalMs/2)){++generatedDropCapacity;presenter.capacityDropped();++s.dropped;++s.handled;++s.next;s.deadlineStart.reset();s.capacityStart.reset();continue;}
                                 }
                                 return {State::Pending,optionalNow+2000};
                             }
@@ -3546,7 +3650,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                             const auto presentBeginHost=host100ns();
                             const auto begin=Clock::now();const auto before=presenter.submittedCount();
                             presenter.reflexFrame(watch->reflexFrame);
-                            presenter.frameInfo(generated?unsigned(item.subframe):0u,unsigned(batch.batch.count));   // stream "s12-pace": the frame probe's grouping
+                            presenter.frameInfo(generated?unsigned(item.subframe):0u,unsigned(batch.batch.count),   // stream "s12-pace": the frame probe's grouping
+                                sourceIntervalMs*10000.0/std::max(1u,batch.batch.count));   // Package 19 B1: the Present spacing the composed hold checks
                             presenter.observeHdrCoverage(hdrCoverageObserved_.load());
                             if(!presenter.present(ctx,ring,*graph,item.lease->slot,generated,item.lease->referencesValid,comparisonMode_,comparisonBase_,comparisonSplit_,item.identity,previewView(),item.pts100ns))return {State::Failed};
                             const auto presentEndHost=host100ns();
@@ -3670,6 +3775,12 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                             if(didPresent&&flow==frameFlow&&isCapture&&timeline.paced()){   // stream "s12-pace": why a Present was late ([cadence] late*)
                                 const auto deadline=timeline.deadline(item.pts100ns),ready=watch->frameReadyObserved[s.next];
                                 presenter.presentLateness(double(presentBeginHost-deadline)/10000,generated?std::max(1u,unsigned(item.subframe)):0u,ready>0?double(ready-deadline)/10000:-1.0,capacityWaitedMs);
+                                // Package 19 B2: the same Present against the other cap, same frames ([cadence] lateOver1msAtOtherCap).
+                                // With 1.5 ms (test line): deadlines later by the margin above 1 ms. With 1 ms (default): a margin pinned
+                                // at 1 ms could have been up to 0.5 ms larger, so a frame late by up to 1.5 ms might not have been.
+                                presenter.lateAtOldCap(double(presentBeginHost-deadline)/10000,ready>0?double(ready-deadline)/10000:-1e9,
+                                                       deadlineMargin.cap()==LiveDeadlineMargin::kMaxPackage19_100ns?double(std::max<int64_t>(0,pairExtra-LiveDeadlineMargin::kMax100ns))/10000
+                                                                        :pairExtra>=LiveDeadlineMargin::kMax100ns?-0.5:0.0);
                                 presenter.phaseLockPresented(double(deadline-presentBeginHost)/10000);   // counted only with VEYRA_EXP_RP_PHASE_LOCK, only when > 0.5 ms early
                             }
                             // PushRobustAdmitGuard: a robust-admitted pair whose generated frame went out more than 1 ms late or was dropped.
@@ -3862,6 +3973,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     effectFacts.hudFastPath=graph->hudFastPath();effectFacts.hudMark=graph->hudMarkApplied();
                     effectFacts.hudPreCleaned=graph->hudPreCleaned();effectFacts.hudCentreOnly=graph->hudCentreOnly();   // review 1 SHOULD 5
                     effectFacts.turnAssistState=graph->turnAssistState();   // stream "s13-turn"
+                    effectFacts.detailRestoreState=graph->detailRestoreState();   // Package 19 stream "motion"
+                    // Package 19 T7: Turn assist switched itself off for the session (repeated refused put-backs); frame
+                    // generation runs on. Said once.
+                    if(effectFacts.turnAssistState==4&&!turnAssistOffNoticed){
+                        turnAssistOffNoticed=true;
+                        std::lock_guard lock(mutex_);snapshot_.backendWarning=L"转向辅助多次无法放回补帧，本次运行已停用；补帧照常运行";
+                    }
                     effectFacts.vfgQuality=options.settings.vfgQuality;effectFacts.vfgAutoRegulateOn=options.settings.vfgAutoRegulate;effectFacts.vfgFastLoaded=effectFacts.vfg&&graph->vfgFastReady();
                     effectFacts.strictOn=options.settings.fgStrictAdmission;effectFacts.edgeAegisOn=options.settings.fgMotionRefine;
                     effectFacts.nvidiaLowLatencyOn=presentationEffective.nvidiaLowLatency!=NvidiaLowLatency::Off;effectFacts.driverLowLatency=presenter.driverLowLatencyState();
@@ -3888,6 +4006,11 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     // the evidence counter of VFG's GPU shot-change test (cuts: generated frames that are copies of B).
                     effectFacts.turnAssistPairs=effectSince(graph->turnAssistPrepared(),effectTurnBase[0]);effectFacts.turnAssistFrames=effectSince(graph->turnAssistWritten(),effectTurnBase[1]);
                     effectFacts.turnAssisted=effectSince(graph->turnAssistAssisted(),effectTurnBase[2]);effectFacts.vfgGpuCuts=effectSince(graph->vfgGpuShotChangeCuts(),effectTurnBase[3]);
+                    // Package 19 stream "motion": Detail restore's dispatch counters, the span it adds in front of the first
+                    // generated frame (pair + frame 1, one GPU span) and its second frame's stage.
+                    effectFacts.detailPairs=effectSince(graph->detailRestorePairs(),effectDetailBase[0]);effectFacts.detailFrames=effectSince(graph->detailRestoreFrames(),effectDetailBase[1]);
+                    effectFacts.detailSamples=stageSamples(diagnostics::GpuStage::DetailFirst);effectFacts.detailFirstGpuMs=gpuStageTimes[size_t(diagnostics::GpuStage::DetailFirst)].p95();
+                    effectFacts.detailSecondGpuMs=gpuStageTimes[size_t(diagnostics::GpuStage::Detail2)].p95();
                     const auto effectTrigger=effectGate.due(int64_t(host100ns()/10000),options.settings.revision,pacingRevision);
                     if(!effectTrigger.empty()){
                         veyra::log::info("settings-effect",pushSettingsEffectLine(effectFacts,effectTrigger));
@@ -3898,6 +4021,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         effectLogged.pacingFrames=effectPacing.frames;effectLogged.pacingRepaired=effectPacing.repaired;
                         effectLogged.hudLockComposes=graph->hudLockComposes();effectLogged.hudGuardComposes=graph->hudGuardComposes();effectLogged.vfgFastPairs=vfgFastPairs+vfgFastBudgetPairs;
                         effectTurnBase={graph->turnAssistPrepared(),graph->turnAssistWritten(),graph->turnAssistAssisted(),graph->vfgGpuShotChangeCuts()};
+                        effectDetailBase={graph->detailRestorePairs(),graph->detailRestoreFrames()};
                         effectSampleBase=gpuStageSamples;effectExpectedBase=effectExpectedGenerated;
                     }
                     const auto effectShown=pushEffectForDisplay(effectFacts,effectCompleted);   // review 3 SHOULD 5: a young window shows the last completed one
@@ -4001,6 +4125,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         lowDelay.switches()-lowDelaySwitchesAtWindow,windowLowDelayUnusable,windowLowDelayWholeHeld,pushLowDelayExitsText(lowDelay),lowDelay.interruptions(),pipeline::pushPredictCostText(predictCost)):std::string();
                     // Package 15 (PushDelaySplit.h): the readout of the last second and where it goes (always on; -1 unknown).
                     const auto delaySplit=frameFlow?frameFlow->snapshot(host100ns()):diagnostics::FrameFlowMetrics{};
+                    if(delaySplit.softwareLatencyMs)presenter.noteDelayReadout(*delaySplit.softwareLatencyMs);   // Package 19 B1: the hold's whole-way test
                     const std::string delaySplitTiming=std::format(" delayMs={:.2f} delayPictureMs={:.2f} delayFirstGeneratedMs={:.2f} delayWaitMs={:.2f} delayMarginMs={:.2f} delaySplitPct={:.0f} (the readout: capture callback -> real frame's Present returned, 1 s mean; picture + first generated frame + schedule wait + margin; not the game, console, capture card or display)",
                         delaySplit.softwareLatencyMs.value_or(-1.0),delaySplit.latencyPictureMs.value_or(-1.0),delaySplit.latencyFirstGeneratedMs.value_or(-1.0),delaySplit.latencyWaitMs.value_or(-1.0),delaySplit.latencyMarginMs.value_or(-1.0),delaySplit.latencySplitShare*100.0);
                     // Package 16: the parts of "picture" that had no timer (GPU stage mean / P95 of the last second, ms; -1 unknown):
@@ -4008,8 +4133,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     // RealCompose (exclusion boxes + HUD Lock update). P50 / P95 / P99 over 10 s, and submit -> GPU start: [fg-health].
                     const auto pictureStage=[&](diagnostics::GpuStage stage){const auto& g=delaySplit.gpuTiming[size_t(stage)];
                         return std::format("{:.3f}/{:.3f}",g.mean.value_or(-1.0),g.p95.value_or(-1.0));};
-                    const std::string pictureParts=std::format(" pictureBaseTailMs={} pictureVfgCaptureMs={} pictureRealComposeMs={} (mean/P95 this second)",
-                        pictureStage(diagnostics::GpuStage::BaseTail),pictureStage(diagnostics::GpuStage::VfgCapture),pictureStage(diagnostics::GpuStage::RealCompose));
+                    const std::string pictureParts=std::format(" pictureBaseTailMs={} pictureVfgCaptureMs={} pictureShotChangeMs={} pictureRealComposeMs={} (mean/P95 this second; "
+                        "pictureShotChangeMs: VFG's shot-change pass alone with the flash rule's ring, a part of pictureVfgCaptureMs)",
+                        pictureStage(diagnostics::GpuStage::BaseTail),pictureStage(diagnostics::GpuStage::VfgCapture),pictureStage(diagnostics::GpuStage::ShotChange),
+                        pictureStage(diagnostics::GpuStage::RealCompose));
                     veyra::log::info("capture-timing",std::format("revision={} received={} processed={} dropped={} callbackFps={:.2f} readAgeMs={:.3f} callbackToPresentReturnP95Ms={:.3f} processCpuP95Ms={:.3f} gpuReadyP95Ms={:.3f} schedulingWaitP95Ms={:.3f} presentCpuP95Ms={:.3f} gpuColorP95Ms={:.3f} gpuSrP95Ms={:.3f} gpuFlowP95Ms={:.3f} gpuNrP95Ms={:.3f} gpuResidualP95Ms={:.3f} gpuFgBatchP95Ms={:.3f} gpuBlitP95Ms={:.3f} slotWaits={} slotWaitMs={:.3f} commandSubmits={} displaySubmits={} expiredGenerated={} nr={} nvof={} generated={} historyResets={} presentationDrains={} presentationCompletedReal={} presentationSkippedGenerated={} presentationCancelledJobs={} singleGpuOwner=1 batchCapacity=2 gridIntervals={} onGrid1msPct={:.2f} onGridHalfPct={:.2f} shownPct={:.2f} gridLongestMs={:.2f} gridOffRunMax={} robustAdmits={} gridEarly={} skippedPairs={} (not HDMI-to-display latency; grid*: Present call spacing against content interval / M, -1 without frame generation)",options.settings.revision,captureStats.received,sourceFrames-statsSourceBase,captureStats.dropped,captureStats.callbackFps,captureStats.readAgeMs,ageP95,processTimes.p95(),liveScheduler?completed.readyP95:gpuReadyTimes.p95(),waitP95,presentP95,gpuP95(diagnostics::GpuStage::Color),gpuP95(diagnostics::GpuStage::Sr),gpuP95(diagnostics::GpuStage::Flow),gpuP95(diagnostics::GpuStage::Nr),gpuP95(diagnostics::GpuStage::Residual),gpuP95(diagnostics::GpuStage::FgBatch),gpuP95(diagnostics::GpuStage::Blit),slotWaitCount,slotWaitMilliseconds,commandSubmits,submitted,expired,graphStats.nrEvaluateCount,graphStats.nvofExecuteCount,graphStats.fgGeneratedFrames,historyResets.load(),presentationDrains.load(),presentationCompletedReal.load(),presentationSkippedGenerated.load(),presentationCancelledJobs.load(),
                         gridStats.intervals,gridStats.onGrid1msPct(),gridStats.onGridHalfPct(),gridStats.shownPct(),gridStats.longestMs,gridStats.offRunMax,windowRobustAdmits,windowGridEarly,windowSkippedPairs)+lowDelayTiming+delaySplitTiming+pictureParts);
                     windowRobustAdmits=windowGridEarly=windowSkippedPairs=0;

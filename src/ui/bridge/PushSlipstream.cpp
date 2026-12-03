@@ -259,6 +259,9 @@ void QmlPlayerBridge::applyPushSmoothTarget() {
 // (QmlPlayerBridge.cpp), not here.
 void QmlPlayerBridge::applyPushLowDelay() {
     const bool on = impl_->prefBool("pushLowDelay", false);
+    // Stream "s14-present" (the owner's test procedure, 3 Dec): every switch of the row is marked in the log with its time
+    // ([ui-switch] lowDelay=on|off), so a session that tries Lower delay on its own can be cut at the switch.
+    veyra::log::info("ui-switch", std::format("lowDelay={} (the Lower delay row; preference pushLowDelay only, no other setting changes)", on ? "on" : "off"));
     auto& shared = engine::pushLowDelayShared();
     if (on && !shared.wanted.load(std::memory_order_relaxed)) shared.retryEpoch.fetch_add(1, std::memory_order_relaxed);   // review 1 SHOULD 6
     shared.wanted.store(on, std::memory_order_relaxed);

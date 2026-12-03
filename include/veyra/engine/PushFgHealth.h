@@ -92,8 +92,11 @@ struct PushHealthStage {
 };
 // Package 16: BaseTail 35, VfgCapture 36, RealCompose 37 (the parts of the "picture" that had no timer of their own).
 // Stream "s12-hud": HudGuard 38 (HUD Guard's update + pre-clean; -1 while Live HUD Lock is off).
-inline constexpr std::array<PushHealthStage, 9> kPushHealthStages{{{0, "color"}, {5, "fg1"}, {6, "fg2"}, {12, "fgBatch"}, {13, "blit"},
-                                                                  {35, "baseTail"}, {36, "vfgCapture"}, {37, "realCompose"}, {38, "hudGuard"}}};
+inline constexpr std::array<PushHealthStage, 13> kPushHealthStages{{{0, "color"}, {5, "fg1"}, {6, "fg2"}, {12, "fgBatch"}, {13, "blit"},
+                                                                   {35, "baseTail"}, {36, "vfgCapture"}, {37, "realCompose"}, {38, "hudGuard"},
+                                                                   // Package 19 stream "motion": Detail restore (GpuStage::DetailPair..Detail2),
+                                                                   // and detailFirst = the pair + frame 1 as one span (GpuStage::DetailFirst)
+                                                                   {48, "detailPair"}, {49, "detail1"}, {50, "detail2"}, {51, "detailFirst"}}};
 
 // Session totals the engine keeps (cumulative); the window reports their growth. A total that falls (a new session) counts
 // from zero again.

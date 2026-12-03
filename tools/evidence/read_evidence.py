@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 DosukaSOL and the PushFPS contributors. Part of PushFPS, a modified version of Veyra.
-"""Turns evidence crops (logs/evidence/group-NN.slev, include/veyra/pipeline/PushEvidence.h) into PNG pictures.
+"""Turns evidence crops (logs/evidence/*.slev: group-NN.slev up to Package 18, g<seq>-b<block>-s<score>.slev since Package 19;
+include/veyra/pipeline/PushEvidence.h) into PNG pictures. Crop sizes come from each file's header (side crop 384 px since Package 19).
 
     python3 -I tools/evidence/read_evidence.py group-07.slev [out-folder] [--zoom 3]
 
@@ -25,6 +26,9 @@ def read(path):
                   multiplier=v[8], flags=v[9])
     dx, dy = struct.unpack_from('<2i', data, 8 + 40)
     header['shift'] = None if dx == 0x7fffffff else (dx, dy)
+    # Where the shift comes from (include/veyra/pipeline/PushEvidenceRules.h pushEvidenceShiftSource): from stream
+    # "s14-xhair" on the aim refill's checked motion d (flags 16 and 128), else unknown; older files: the side crop's estimate.
+    header['shiftSource'] = 'none' if header['shift'] is None else ('aim' if (header['flags'] & 144) == 144 else 'crop')
     at = 8 + 48
     rects = [struct.unpack_from('<4I', data, at + 16 * i) for i in range(header['crops'])]
     at += 16 * header['crops']
@@ -81,9 +85,15 @@ def main():
     os.makedirs(out, exist_ok=True)
     ten_bit = header['format'] == 24
     base = os.path.splitext(os.path.basename(args[0]))[0]
-    print('%s: %dx%d format=%d mode=%d multiplier=%d preClean=%d fastPath=%d guard=%d mark=%d backgroundShiftPx=%s' % (
-        base, header['width'], header['height'], header['format'], header['outputMode'], header['multiplier'], header['flags'] & 1,
-        (header['flags'] >> 1) & 1, (header['flags'] >> 2) & 1, (header['flags'] >> 3) & 1, header['shift']))
+    # detailRestore (Package 19 stream "motion"): flag 1024 = rawN before Detail restore, generatedN after it (printed 1); flag 2048 =
+    # after Turn assist too (printed 2). Flags 16..512 are stream xhair's (aim refill).
+    f = header['flags']
+    print('%s: %dx%d format=%d mode=%d multiplier=%d preClean=%d fastPath=%d guard=%d mark=%d refill=%d refillSeed=%d refillGrown=%d '
+          'refillMoved=%d refillFilled=%d refillRestored=%d refillCoreLost=%d detailRestore=%d backgroundShiftPx=%s shiftSource=%s' % (
+              base, header['width'], header['height'], header['format'], header['outputMode'], header['multiplier'], f & 1,
+              (f >> 1) & 1, (f >> 2) & 1, (f >> 3) & 1, (f >> 4) & 1, (f >> 5) & 1, (f >> 6) & 1, (f >> 7) & 1, (f >> 8) & 1, (f >> 9) & 1,
+              (f >> 12) & 1, 1 if f & 1024 else 2 if f & 2048 else 0,
+              header['shift'], header['shiftSource']))
     if header['shift']:
         dx, dy = header['shift']
         print('  copies of a still mark at the centre c would lie at: generated 1 (t=1/3): c%+.0f,%+.0f (from A) and c%+.0f,%+.0f (from B); '

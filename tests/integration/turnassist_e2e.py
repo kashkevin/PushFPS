@@ -12,10 +12,34 @@ graph hooks run as the switch says:
                assisted;
   taOff        the switch off (the default): no [turn-assist] line at all, turnAssist=off in [settings-effect];
   taSmall      320 x 180, blurred noise panned about 16 px a frame (review 1 S5): whether frames are presented while pairs
-               are assisted on this machine (a NOTE).
-Every run: frame generation presents generated frames, no device removal, no [d3d12-debug] error, no ERROR line of
-turn-assist. WARP with the fake VFG proves that the hooks run and are safe; it says nothing about timing, picture
-quality or NVIDIA's generator.
+               are assisted on this machine (a NOTE);
+  taRefuse     the same clip with VEYRA_TEST_TURN_FORCE_REFUSE=2 (Package 19 T7): refused put-backs before and after the
+               generator run, then Turn assist off for the session; frame generation stays on and presents frames.
+  drPan        Detail restore (Package 19 stream "motion", off by default) on the pan: [detail-restore] created, frames
+               restored in [settings-effect] (detailFrames > 0), generated frames presented, its GPU stages reported;
+  drPanHud     the same with Live HUD Lock (the pass reads the HUD plan);
+  drTurn       Detail restore with Turn assist on the small clip (its B is the aligned copy, the put-back moves the
+               restored frame);
+  drHigh       Package 19 B4: VFG quality High (mode 2, both positions "H") at 3X with Live HUD Lock, Turn assist and
+               Detail restore: the graph runs with the High level selected (the fake VFG has no models: this is the
+               graph's logic with that level, nothing about NVIDIA's High model or its GPU time).
+  drToggle     Detail restore switched while playing (off, on at 4 s, off at 14 s, on at 18 s): every switch logged with
+               its time, a live settings change each time and no graph rebuild, the passes created once (at the first
+               switch-on) and reused, nothing recorded while it is off, frames restored while it is on.
+  drLegacyHud  Detail restore with Live HUD Lock in Package 17's order (VEYRA_TEST_RP_LEGACY_HUD_FAST=1, review 1 S2 b):
+               no HUD plan exists there, so Detail restore is not used with that graph (one warning, state 2, no passes
+               made) and frame generation runs on.
+  isoSwitch    the owner's test procedure: Detail restore on at 4 s, Turn assist on at 10 s, VFG quality Medium -> High at
+               16 s, one at a time: each switch's [settings] line (with its time) names that one field only, the
+               switches before it stay as they were (the rebuilt graphs make Detail restore's and Turn assist's passes
+               again), Detail restore's own line says when it switched.
+  taHdrPanHud  stream "s14-present" (T9): taPanHud on the pan clip as 10-bit PQ / BT.2020 replayed as an HDR10 card (the
+               native HDR capture path, RTX Video HDR off): the same checks, and frame generation in R10G10B10A2.
+Every run: no device removal, no [d3d12-debug] error, no ERROR line of turn-assist; the turn-assist runs and taOff also
+that generated frames were presented. With Detail restore on, whether WARP presents generated frames is its speed (its
+passes run on the CPU there and admission skips most pairs): reported, not asserted, and no evidence either way; those
+runs assert instead that frames were restored and frame generation was never switched off. WARP with the fake VFG
+proves that the hooks run and are safe; it says nothing about timing, picture quality or NVIDIA's generator.
 
   python turnassist_e2e.py --exe <veyra_lowdelay_e2e_tests.exe> --out <dir> [--runs taPan,...] [--seconds 24]
 
@@ -46,6 +70,23 @@ RUNS = {
     # Review 1 S5: a smaller picture (320 x 180) of a smooth non-repeating texture panned about 16 px a frame, so the
     # software renderer may keep up and present frames of assisted pairs. Reported (NOTE), not asserted.
     "taSmall": ("small", ["--turn-assist"] + QUALITY, {}, "assists"),
+    # Package 19 T7: every 2nd offered pair refuses its put-back (TEST ONLY), alternately before and after its generator
+    # run; frame generation must stay on, Turn assist must go off for the session at the third refusal.
+    "taRefuse": ("small", ["--turn-assist"] + QUALITY, {"VEYRA_TEST_TURN_FORCE_REFUSE": "2"}, "refuse"),
+    # Package 19 stream "motion": Detail restore alone, with Live HUD Lock, and with Turn assist.
+    "drPan": ("pan", ["--detail-restore"] + QUALITY, {}, "detail"),
+    "drPanHud": ("pan", ["--detail-restore", "--hud-lock"] + QUALITY, {}, "detail"),
+    "drTurn": ("small", ["--detail-restore", "--turn-assist"] + QUALITY, {}, "detail"),
+    "drHigh": ("pan", ["--detail-restore", "--turn-assist", "--hud-lock", "--quality", "2", "--sync", "tearing"], {}, "detail"),
+    # Review 1 S2 (b): with Live HUD Lock in Package 17's order there is no HUD plan: Detail restore stays off with the graph.
+    "drLegacyHud": ("pan", ["--detail-restore", "--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_HUD_FAST": "1"}, "legacyhud"),
+    # Detail restore switched while playing (off at the start): live, no rebuild, passes made once and kept.
+    "drToggle": ("pan", ["--detail-toggle-at", "4", "--detail-toggle-at", "14", "--detail-toggle-at", "18"] + QUALITY, {}, "toggle"),
+    # The owner's test procedure: each of the three switched on its own, the others untouched.
+    "isoSwitch": ("pan", ["--quality", "1", "--sync", "tearing", "--detail-toggle-at", "4", "--turn-toggle-at", "10", "--quality-at", "16", "2"], {}, "iso"),
+    # Stream "s14-present" (T9): with Live HUD Lock on the native HDR10 input path.
+    "taHdrPanHud": ("hdrpan", ["--turn-assist", "--hud-lock"] + QUALITY,
+                    {"VEYRA_TEST_ASSUME_HDR_DISPLAY": "1", "VEYRA_TEST_REPLAY_HDR10_CONTRACT": "1"}, "assists"),
 }
 
 
@@ -64,6 +105,9 @@ def analyse(name: str, folder: Path, expect: str, checks: base.Checks, summary: 
     checks.check(not failures, f"{name}: no device removal / GPU failure", failures[0][:300] if failures else "")
     checks.check(not debug_errors, f"{name}: no D3D12 debug-layer error", debug_errors[0][:300] if debug_errors else "")
     checks.check(not turn_errors, f"{name}: no ERROR line of turn-assist", turn_errors[0][:300] if turn_errors else "")
+    if RUNS.get(name, ("",))[0] == "hdrpan":   # stream "s14-present" T9: the HDR10 input path
+        checks.check("HDR input requires an explicit YUV HDR contract" not in text, f"{name}: the graph accepted the HDR10 clip", "")
+        checks.check("format=24" in text, f"{name}: frame generation in R10G10B10A2 (24)", "")
     generated = max([int(base.number(base.kv(e).get("generatedPresented"), 0) or 0) for e in effects] or [0])
     # Where the time went on this machine (WARP: no evidence of timing on a real card, but it says whether the engine kept
     # up): the GPU stages of [fg-health], admission's last count, and the capture stage as [turn-assist] read it.
@@ -78,6 +122,135 @@ def analyse(name: str, folder: Path, expect: str, checks: base.Checks, summary: 
               f"turnAssistCaptureMs={[s.get('gpuVfgCaptureMs') for s in states]} generatedPresentedMax={generated}")
     checks.note(f"{name}: timing on this machine", timing)
     summary[name] = {"created": created, "states": states[-3:], "effect": effects[-1][:600] if effects else "", "timing": timing}
+    fg_off = [l for l in text.splitlines() if "[backend-recovery]" in l and "disabled" in l]
+    if expect == "legacyhud":
+        lines_all = text.splitlines()
+        refused = [l for l in lines_all if "[detail-restore] not used with this graph: Live HUD Lock runs in Package 17's order" in l]
+        made = [l for l in lines_all if "[detail-restore] created" in l or "[detail-restore] passes ready" in l]
+        legacy = [l for l in lines_all if "[hud-lock] Package 17's order" in l]
+        detail_errors = [l for l in lines_all if "[ERROR]" in l and "[detail-restore]" in l]
+        checks.check(bool(legacy), f"{name}: Live HUD Lock ran in Package 17's order", "")
+        checks.check(bool(refused), f"{name}: Detail restore not used with that graph (one warning per graph)", f"{len(refused)} lines")
+        checks.check(not made, f"{name}: no Detail restore passes made", made[0][:200] if made else "")
+        checks.check(not detail_errors, f"{name}: no ERROR line of detail-restore", detail_errors[0][:300] if detail_errors else "")
+        checks.check(not fg_off, f"{name}: frame generation was never switched off", fg_off[0][:200] if fg_off else "")
+        checks.check(bool(effects) and "detailRestoreState=2" in effects[-1] and "detailFrames=0" in effects[-1],
+                     f"{name}: [settings-effect] says detailRestoreState=2 and restored nothing", effects[-1][-300:] if effects else "no line")
+        checks.note(f"{name}: generated frames presented (WARP's speed decides)", str(generated))
+        return
+    if expect == "iso":
+        lines_all = text.splitlines()
+        detail_errors = [l for l in lines_all if "[ERROR]" in l and "[detail-restore]" in l]
+        checks.check(not detail_errors, f"{name}: no ERROR line of detail-restore", detail_errors[0][:300] if detail_errors else "")
+        checks.check(not fg_off, f"{name}: frame generation was never switched off", fg_off[0][:200] if fg_off else "")
+        steps = [("detail restore switch", "detailRestore=1"), ("turn assist switch", "turnAssist=1"), ("quality switch", "vfgQuality=2")]
+        at = []
+        for host_text, field in steps:
+            hosts = [i for i, l in enumerate(lines_all) if f"[e2e-host] {host_text}" in l]
+            checks.check(len(hosts) == 1, f"{name}: the host switched {field.split('=')[0]} once", str(len(hosts)))
+            if len(hosts) != 1:
+                return
+            at.append(hosts[0])
+            after = [l for l in lines_all[hosts[0]:] if "] [settings] " in l and "changed=[" in l]
+            first = after[0] if after else ""
+            listed = re.search(r"changed=\[([^\]]*)\]", first).group(1) if first else None
+            checks.check(listed == field, f"{name}: the [settings] line after the {field.split('=')[0]} switch names that field only",
+                         first[-260:] if first else "no [settings] line after it")
+            # engine.log lines begin with their UTC time, then the thread: "2026-12-03T04:15:07.340Z t=2964 [INFO ] ..."
+            checks.check(bool(re.match(r"\s*\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z\s", first)), f"{name}: that line carries its time", first[:40])
+        # Detail restore's own line, with the time of the switch.
+        dr_on = [i for i, l in enumerate(lines_all) if "[detail-restore] switched on live at" in l]
+        checks.check(bool(dr_on) and dr_on[0] > at[0], f"{name}: Detail restore's switch logged with its time", lines_all[dr_on[0]][-200:] if dr_on else "no line")
+        # The rebuilds for Turn assist and the quality kept Detail restore (and then Turn assist) on: their passes are made again.
+        between = lambda a, b, key: any(key in l for l in lines_all[a:b])
+        checks.check(between(at[1], at[2], "[detail-restore] created") and between(at[1], at[2], "[turn-assist] created"),
+                     f"{name}: after the Turn assist switch the new graph has both Detail restore and Turn assist", "")
+        checks.check(between(at[2], len(lines_all), "[detail-restore] created") and between(at[2], len(lines_all), "[turn-assist] created"),
+                     f"{name}: after the quality switch the new graph still has both", "")
+        quality = [l for l in lines_all[at[2]:] if "[settings-effect]" in l]
+        checks.note(f"{name}: [settings-effect] after the quality switch", quality[-1][-300:] if quality else "no window after it (about 10 s each)")
+        rebuilt_by_dr = [l for l in lines_all[at[0]:at[1]] if "[settings] Applied revision=" in l]
+        checks.check(not rebuilt_by_dr, f"{name}: Detail restore's switch rebuilt nothing", rebuilt_by_dr[0][:200] if rebuilt_by_dr else "")
+        return
+    if expect in ("detail", "toggle"):
+        detail = [l for l in text.splitlines() if "[detail-restore]" in l]
+        detail_errors = [l for l in detail if "[ERROR]" in l]
+        checks.check(not detail_errors, f"{name}: no ERROR line of detail-restore", detail_errors[0][:300] if detail_errors else "")
+        checks.check(not fg_off, f"{name}: frame generation was never switched off", fg_off[0][:200] if fg_off else "")
+        # WARP's speed (its passes run on the CPU there; admission skips most pairs): reported, not asserted, no evidence.
+        checks.note(f"{name}: generated frames presented with Detail restore on (WARP's speed decides; not evidence either way)",
+                    f"largest generatedPresented in a [settings-effect] window: {generated}")
+        checks.note(f"{name}: its GPU stages on this machine (WARP: logic, not timing)",
+                    f"gpu_detailFirstP50Ms={stage('gpu_detailFirstP50Ms'):.2f} gpu_detailPairP50Ms={stage('gpu_detailPairP50Ms'):.2f} "
+                    f"gpu_detail1P50Ms={stage('gpu_detail1P50Ms'):.2f} gpu_detail2P50Ms={stage('gpu_detail2P50Ms'):.2f} gpu_fg1P50Ms={stage('gpu_fg1P50Ms'):.2f}")
+        if expect == "detail":
+            # Review 1 M1: the readout covers everything in front of the first generated frame. detailFirst is one GPU span
+            # from the pair's preparation to frame 1's end, so in every [fg-health] window its P50 is at least frame 1's.
+            pairs = [(float(base.number(h.get("gpu_detailFirstP50Ms"), -1.0) or -1.0), float(base.number(h.get("gpu_detail1P50Ms"), -1.0) or -1.0))
+                     for h in health]
+            pairs = [(f, d) for f, d in pairs if f >= 0 and d >= 0]
+            checks.check(bool(pairs) and all(f >= d for f, d in pairs), f"{name}: [fg-health] gpu_detailFirstP50Ms >= gpu_detail1P50Ms in every window",
+                         str(pairs[:6]))
+            fields = [e for e in effects if "detailRestore=on/" in e]
+            checks.check(bool(fields) and all(" detailFirstGpuP95Ms=" in e and " detailSecondGpuP95Ms=" in e for e in fields),
+                         f"{name}: [settings-effect] reports detailFirstGpuP95Ms (the first frame's whole span) and detailSecondGpuP95Ms",
+                         fields[-1][-300:] if fields else "no line with the switch on")
+    if expect == "toggle":
+        lines_all = text.splitlines()
+        hosts = [i for i, l in enumerate(lines_all) if "[e2e-host] detail restore switch" in l]
+        ons = [i for i, l in enumerate(lines_all) if "[detail-restore] switched on live at" in l]
+        offs = [i for i, l in enumerate(lines_all) if "[detail-restore] switched off live at" in l]
+        created = [i for i, l in enumerate(lines_all) if "[detail-restore] created" in l]
+        checks.check(len(hosts) == 3, f"{name}: the host switched it three times", str(len(hosts)))
+        checks.check(len(ons) == 2 and len(offs) == 1 and ons[0] < offs[0] < ons[1],
+                     f"{name}: every switch logged by the graph with its time (on, off, on)", "; ".join(lines_all[i][-160:] for i in ons + offs)[:600])
+        checks.check(len(created) == 1 and bool(ons) and created[0] > ons[0], f"{name}: the passes were created once, after the first switch-on",
+                     f"created lines={len(created)}")
+        checks.check(len(ons) == 2 and "uses the passes made before" in lines_all[ons[1]], f"{name}: switched on again, the passes made before are used",
+                     lines_all[ons[1]][-200:] if len(ons) == 2 else "")
+        frames_at = lambda i: int(re.search(r" frames=(\d+)", lines_all[i]).group(1)) if re.search(r" frames=(\d+)", lines_all[i]) else -1
+        if len(ons) == 2 and offs:
+            checks.check(frames_at(offs[0]) == frames_at(ons[1]), f"{name}: nothing recorded while it was off (frames at the off and the next on switch)",
+                         f"{frames_at(offs[0])} / {frames_at(ons[1])}")
+            checks.check(frames_at(offs[0]) > 0, f"{name}: generated frames were restored while it was on (frames at the off switch)", str(frames_at(offs[0])))
+        live = [l for l in lines_all if "[settings] live switch (read by the graph once per pair; no rebuild)" in l]
+        rebuilt = [l for l in lines_all[hosts[0]:] if "[settings] Applied revision=" in l] if hosts else []
+        checks.check(len(live) == 3, f"{name}: each switch was a live settings change", str(len(live)))
+        checks.check(not rebuilt, f"{name}: no graph rebuild after the first switch", rebuilt[0][:200] if rebuilt else "")
+        checks.note(f"{name}: [settings-effect] windows (about 10 s each; a live switch starts no window of its own)",
+                    str([m.group(1) for e in effects for m in [re.search(r"detailRestore=(\S+)", e)] if m]))
+        return
+    if expect == "detail":
+        checks.check(any("[detail-restore] created" in l for l in detail), f"{name}: [detail-restore] created", detail[0][:300] if detail else "no line")
+        restored = max([int(base.number(base.kv(e).get("detailFrames"), 0) or 0) for e in effects] or [0])
+        checks.check(restored > 0, f"{name}: [settings-effect] counts generated frames restored (detailFrames > 0)", str(restored))
+        checks.check(bool(effects) and "detailRestore=on/" in effects[-1], f"{name}: the last [settings-effect] line says the switch is on",
+                     effects[-1][:200] if effects else "no line")
+        running = [e for e in effects if "detailRestore=on/run:running" in e]
+        checks.note(f"{name}: windows with detailRestore=on/run:running (GPU samples of its stage)", f"{len(running)} of {len(effects)}")
+        if "--turn-assist" in RUNS[name][1]:
+            checks.check(bool(created), f"{name}: [turn-assist] created beside it", "; ".join(lines[:2])[:300])
+        if "--quality" in RUNS[name][1] and RUNS[name][1][RUNS[name][1].index("--quality") + 1] == "2":
+            checks.check(any("vfgQuality=2 vfgModelsAsSet=H" in e for e in effects), f"{name}: VFG quality High ([settings-effect] vfgQuality=2, models H)",
+                         effects[-1][-400:] if effects else "no line")
+            checks.note(f"{name}: models per position in the windows", str(sorted({m.group(1) for e in effects for m in [re.search(r"vfgModelsAsSet=(\S+)", e)] if m})))
+        return
+    if expect == "refuse":
+        refused_before = [l for l in text.splitlines() if "[turn-assist] put-back refused before the generator run" in l]
+        refused_after = [l for l in text.splitlines() if "[turn-assist] put-back refused after the generator run" in l]
+        session_off = [i for i, l in enumerate(text.splitlines()) if "[turn-assist] off for the rest of this session" in l]
+        fg_off = [l for l in text.splitlines() if "[backend-recovery]" in l and "disabled" in l]
+        checks.check(bool(refused_before), f"{name}: a pair refused before its generator run ran without Turn assist", f"{len(refused_before)} lines")
+        checks.check(bool(refused_after), f"{name}: a frame refused after the generator run was replaced by the real frame", f"{len(refused_after)} lines")
+        checks.check(bool(session_off), f"{name}: Turn assist off for the session after the third refusal", f"{len(session_off)} lines")
+        checks.check(not fg_off, f"{name}: frame generation was never switched off", fg_off[0][:200] if fg_off else "")
+        lines_all = text.splitlines()
+        after_off = [l for l in lines_all[session_off[0]:] if "[settings-effect]" in l] if session_off else []
+        presented_after = max([int(base.number(base.kv(l.split("[settings-effect]", 1)[1]).get("generatedPresented"), 0) or 0) for l in after_off] or [0])
+        checks.check(presented_after > 0, f"{name}: generated frames presented after Turn assist went off", f"largest generatedPresented after: {presented_after}")
+        checks.check(any("turnAssistState=4" in l for l in after_off), f"{name}: [settings-effect] reports turnAssistState=4 (off for the session)",
+                     after_off[-1][-300:] if after_off else "no line after")
+        return
     if expect == "assists":
         # With the assist on WARP may not keep up (its passes run on the CPU there): the engine then offers a pair now and
         # then (budget probes) and shows few generated frames. That is this machine's speed, reported, not asserted.
@@ -159,6 +332,8 @@ def main(argv=None) -> int:
         clips = {"pan": hud.make_pan_clip(out, a.seconds)}
         if any(RUNS[n][0] == "small" for n in names):
             clips["small"] = make_small_pan_clip(out, a.seconds)
+        if any(RUNS[n][0] == "hdrpan" for n in names):
+            clips["hdrpan"] = hud.make_hdr_pan_clip(out, a.seconds)
         for n in names:
             kind, args, env_extra, _ = RUNS[n]
             if not clips.get(kind):

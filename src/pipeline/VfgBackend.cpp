@@ -31,8 +31,8 @@ namespace veyra::pipeline {
 namespace {
 namespace fs=std::filesystem;
 constexpr unsigned kOutputs=2*(FrameBatch::Capacity-1);
-constexpr unsigned kShotChangeConstants=12;  // VfgShotChange.hlsl cbuffer
-constexpr UINT64 kShotChangeBytes=256;       // flags, scores and a cut count
+constexpr unsigned kShotChangeConstants=16;  // VfgShotChange.hlsl cbuffer (stream "s14-present": +4, the flash rule)
+constexpr UINT64 kShotChangeBytes=256+4*2304;   // flags, scores, counts; the flash rule's ring of 4 samples (VfgShotChange.hlsl)
 void transition(D3D12_RESOURCE_BARRIER& barrier,ID3D12Resource* resource,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
     barrier={};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;barrier.Transition={resource,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
 }
@@ -322,7 +322,7 @@ struct VfgBackend::Impl {
     }
     // Runs after the pair's current input was copied (COPY_DEST); leaves both
     // inputs in COMMON for CUDA and the result in PREDICATION for copyOutput().
-    void recordShotChangeTest(ID3D12GraphicsCommandList* list,unsigned parity,bool compare){
+    void recordShotChangeTest(ID3D12GraphicsCommandList* list,unsigned parity,bool compare,unsigned sceneFlags){
         auto* current=inputs[parity].resource.Get();auto* previous=inputs[1-parity].resource.Get();
         std::array<D3D12_RESOURCE_BARRIER,3> barriers{};
         transition(barriers[0],current,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -335,6 +335,10 @@ struct VfgBackend::Impl {
             float(scene.replacementSadThreshold),float(scene.replacementHistogramThreshold),float(scene.flashSadThreshold),float(scene.flashHistogramThreshold)};
         std::array<uint32_t,kShotChangeConstants> constants={width,height,footprint.Footprint.RowPitch,format==DXGI_FORMAT_R10G10B10A2_UNORM?1u:0u,parity,compare?1u:0u};
         std::memcpy(constants.data()+6,thresholds.data(),sizeof(thresholds));
+        // Stream "s14-present" (T8): the flash rule's switch and constants (core/SceneFlash.h, as the CPU analyser).
+        const core::SceneFlashConfig flashRule{};
+        const std::array<float,3> flashValues={float(flashRule.returnRatio),float(flashRule.structureRankSad),float(flashRule.flatSpread)};
+        constants[12]=sceneFlags;std::memcpy(constants.data()+13,flashValues.data(),sizeof(flashValues));
         list->SetComputeRootSignature(cutRoot.Get());list->SetPipelineState(cutPso.Get());
         list->SetComputeRoot32BitConstants(0,kShotChangeConstants,constants.data(),0);
         list->SetComputeRootShaderResourceView(1,previous->GetGPUVirtualAddress());
@@ -711,8 +715,8 @@ bool VfgBackend::created()const{
     return false;
 #endif
 }
-bool VfgBackend::capture(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned parity,bool comparePrevious){
-    if(test_)return test_->capture(list,texture,parity,comparePrevious);   // TEST ONLY
+bool VfgBackend::capture(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned parity,bool comparePrevious,unsigned sceneFlags,PassMark mark){
+    if(test_)return test_->capture(list,texture,parity,comparePrevious,sceneFlags,mark);   // TEST ONLY
 #ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
     auto& p=*impl_;if(!p.ready||p.failed.load()||!list||!texture||parity>1)return false;
     const auto desc=texture->GetDesc();if(desc.Width!=p.width||desc.Height!=p.height||desc.Format!=p.format)return false;
@@ -722,11 +726,11 @@ bool VfgBackend::capture(ID3D12GraphicsCommandList* list,ID3D12Resource* texture
     D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=texture;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=buffer;dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint=p.footprint;
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
-    if(p.gpuShotChange)p.recordShotChangeTest(list,parity,comparePrevious);
+    if(p.gpuShotChange){mark(list,false);p.recordShotChangeTest(list,parity,comparePrevious,sceneFlags);mark(list,true);}
     else{std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(1,&barrier);}
     ++p.inputRevision;return true;
 #else
-    (void)list;(void)texture;(void)parity;(void)comparePrevious;return false;
+    (void)list;(void)texture;(void)parity;(void)comparePrevious;(void)sceneFlags;(void)mark;return false;
 #endif
 }
 bool VfgBackend::fastReady()const{
@@ -775,12 +779,12 @@ VfgBackend::SubmissionState VfgBackend::submissionState(unsigned slot)const{
     (void)slot;return SubmissionState::Failed;
 #endif
 }
-bool VfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned slot,VfgOutputWriter* writer){
-    if(test_)return test_->copyOutput(list,texture,slot,writer);   // TEST ONLY
+bool VfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned slot,VfgOutputWriter* writer,ID3D12Resource* source){
+    if(test_)return test_->copyOutput(list,texture,slot,writer,source);   // TEST ONLY
 #ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
     auto& p=*impl_;if(!p.ready||!list||!texture||slot>=2*(p.maxMultiplier-1))return false;
     const auto desc=texture->GetDesc();if(desc.Width!=p.width||desc.Height!=p.height||desc.Format!=p.format)return false;
-    auto* buffer=p.outputs[slot].resource.Get();
+    auto* buffer=source?source:p.outputs[slot].resource.Get();
     D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=buffer;src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src.PlacedFootprint=p.footprint;
     D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=texture;dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     if(!p.gpuShotChange){
@@ -818,7 +822,15 @@ bool VfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* text
     transition(barriers[1],current,readState,D3D12_RESOURCE_STATE_COMMON);
     list->ResourceBarrier(2,barriers.data());return written;
 #else
-    (void)list;(void)texture;(void)slot;(void)writer;return false;
+    (void)list;(void)texture;(void)slot;(void)writer;(void)source;return false;
+#endif
+}
+ID3D12Resource* VfgBackend::outputBuffer(unsigned slot)const{
+    if(test_)return test_->outputBuffer(slot);   // TEST ONLY
+#ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
+    return impl_->ready&&slot<2*(impl_->maxMultiplier-1)?impl_->outputs[slot].resource.Get():nullptr;
+#else
+    (void)slot;return nullptr;
 #endif
 }
 ID3D12Resource* VfgBackend::alignedBuffer()const{

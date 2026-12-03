@@ -476,11 +476,19 @@ TEST(keyboard_mouse_states_coalesce_in_the_controller_queue){
 #include "PresentPathTests.inc"
 #include "DisplayPathTests.inc"
 #include "OnScreenCadenceTests.inc"
+#include "ComposedHoldTests.inc"   // stream "s14-present"
+#include "CaptureEventTests.inc"   // stream "s14-present"
+#include "SceneFlashTests.inc"   // stream "s14-present"
+#include "GapEvidenceTests.inc"   // stream "s14-present"
+#include "LogGenerationsTests.inc"   // stream "s14-present"
+#include "EvidenceReservoirTests.inc"   // stream "s14-present"
 #include "StallWitnessTests.inc"
 #include "SettingsEffectTests.inc"
 #include "HudGuardTests.inc"
 #include "HudFastTests.inc"   // stream "s13-hud"
+#include "HudAimTests.inc"   // stream "s14-xhair"
 #include "TurnAssistTests.inc"
+#include "DetailTests.inc"   // Package 19 stream "motion": Detail restore
 #include "StageCostTests.inc"   // stream "s13-lat"
 int main(int argc,char**argv){
     std::string filter;

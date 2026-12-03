@@ -58,6 +58,9 @@ struct PushWitnessSample {
     std::uint32_t events = 0;
     double timeJumpMs = 0;        // wall clock moved against the steady clock by this much (a time change or a step)
     double samplerUs = -1;        // what this sample cost the sampler (wall time of the sampling code)
+    // Stream "s14-present" (B4 evidence, PushGapEvidence.h): notifications counted in this second by the witness's own hidden
+    // window (-1: no window).
+    double devnodes = -1, deviceOther = -1, displayChanges = -1, powerBroadcasts = -1, sessionChanges = -1;
 };
 
 enum PushWitnessEvent : std::uint32_t {
@@ -602,6 +605,8 @@ public:
         }
     }
     bool pending() const { return pending_.has_value(); }
+    // The stall that emit() would write now (stream "s14-present": its [capture-gap-cause] line is written beside it).
+    const std::optional<PushStallReport>& pendingReport() const { return pending_; }
     // True once 3 s have passed since the pending stall (the ring then holds the seconds after it).
     bool ready(double nowMonoMs) const { return pending_ && nowMonoMs >= pending_->monoMs + kAfterMs; }
     template <class Names, class Sink>

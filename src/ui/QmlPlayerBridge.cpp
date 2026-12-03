@@ -343,6 +343,10 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
             const bool on = p.value(QStringLiteral("turnAssist")).toBool();
             if (s.turnAssist != on) { s.turnAssist = on; changed = true; }
         }
+        if (p.contains(QStringLiteral("detailRestore"))) {   // Package 19 stream "motion": unset = off
+            const bool on = p.value(QStringLiteral("detailRestore")).toBool();
+            if (s.detailRestore != on) { s.detailRestore = on; changed = true; }
+        }
         {
             // Package 15 "Lower delay" (PushLowDelay.h, pref pushLowDelay; unset = off): the engine's per-pair flag and the
             // graph-shape setting that makes the predicted-frame pass exist (applyPushLowDelay keeps both in step later).

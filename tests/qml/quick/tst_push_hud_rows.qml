@@ -44,6 +44,7 @@ Item {
             for (const k of ["pushHudGuard", "pushHudGuardMark", "pushEvidence"])
                 if (veyra.pushKeys.indexOf(k) < 0) veyra.pushKeys = veyra.pushKeys.concat([k])
             veyra.preferences = ({}); veyra.hudLock = false; veyra.fgEnabled = true; veyra.presentationOwned = false; root.facts = ({})
+            veyra.liveStats = ({ running: false })
         }
         function cleanup() { init() }
         function control(name) { const c = findChild(root, name); verify(c !== null, name); return c }
@@ -58,7 +59,7 @@ Item {
             verify(!control("list-fg-hudguard").enabled)
             compare(control("list-fg-hudguard-row").hint, qsTr("需要先开启实时 HUD 锁定"))
             verify(!control("list-fg-hudmark").enabled)
-            verify(!control("list-fg-hudmark").checked)
+            verify(control("list-fg-hudmark").checked, "unset = on (stream s14-xhair), disabled while nothing can run")
             compare(control("list-fg-hudmark-row").hint, qsTr("需要先开启准星残影保护"))
             // The rule's preference left on from before does not make a disabled row say "on".
             veyra.preferences = ({ pushHudGuardMark: true })
@@ -67,6 +68,11 @@ Item {
         }
         function test_lock_on_rule_off() {
             veyra.hudLock = true
+            // Unset = on (stream "s14-xhair"); switched off it stays off.
+            verify(control("list-fg-hudmark").enabled && control("list-fg-hudmark").checked)
+            compare(control("list-fg-hudmark-row").hint, qsTr("已开启：柔边、描边和光晕也算作准星"))
+            control("list-fg-hudmark").toggled(false)
+            compare(veyra.preferences.pushHudGuardMark, false)
             verify(control("list-fg-hudguard").enabled && control("list-fg-hudguard").checked)
             compare(control("list-fg-hudguard-row").hint, qsTr("补帧之前拿掉静止、不透明的准星线条，补完放回原位（带柔边的准星见下一项）"))
             verify(control("list-fg-hudmark").enabled && !control("list-fg-hudmark").checked)
@@ -113,6 +119,28 @@ Item {
             compare(control("list-fg-hudmark-row").hint, qsTr("需要先开启准星残影保护"))
             veyra.fgEnabled = true
             verify(control("list-fg-hudguard").enabled && control("list-fg-hudmark").enabled)
+        }
+        // Stream "s14-xhair" review 1 S7: under VEYRA_TEST_RP_LEGACY_HUD_MARK_DEFAULT or _PACKAGE18 the engine leaves the
+        // rule off while its preference is unset (pushLiveStats().hudMarkDefault false): the switch shows off and the hint
+        // names the test switch; set explicitly, the preference wins either way.
+        function test_rollback_line_default_shows_what_runs() {
+            veyra.hudLock = true
+            veyra.liveStats = ({ hudMarkDefault: false })
+            verify(control("list-fg-hudmark").enabled && !control("list-fg-hudmark").checked)
+            compare(control("list-fg-hudmark-row").hint, qsTr("已被测试开关关闭（恢复旧版行为）"))
+            verify(control("list-fg-hudmark-row").hint.indexOf("已开启") < 0)
+            control("list-fg-hudmark").toggled(true)
+            compare(veyra.preferences.pushHudGuardMark, true)
+            verify(control("list-fg-hudmark").checked)
+            compare(control("list-fg-hudmark-row").hint, qsTr("已开启：柔边、描边和光晕也算作准星"))
+            control("list-fg-hudmark").toggled(false)
+            verify(!control("list-fg-hudmark").checked)
+            compare(control("list-fg-hudmark-row").hint, qsTr("准星有柔边、描边或光晕，副本去不掉时开启"))
+            // Without the line (the default): unset = on.
+            veyra.preferences = ({})
+            veyra.liveStats = ({ hudMarkDefault: true })
+            verify(control("list-fg-hudmark").checked)
+            compare(control("list-fg-hudmark-row").hint, qsTr("已开启：柔边、描边和光晕也算作准星"))
         }
         function test_hidden_when_the_generator_owns_presentation() {
             veyra.presentationOwned = true

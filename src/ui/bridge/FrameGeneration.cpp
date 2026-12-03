@@ -298,6 +298,18 @@ void QmlPlayerBridge::setTurnAssist(bool value) {
     if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "turn assist not saved");
     emit settingsChanged();
 }
+// Package 19 stream "motion" Detail restore: switched live, without a rebuild (the graph reads it once per pair, makes its
+// passes the first time it is on and keeps them; off records nothing). Off unless the preference detailRestore is true.
+bool QmlPlayerBridge::detailRestore() const { return settings().detailRestore; }
+void QmlPlayerBridge::setDetailRestore(bool value) {
+    auto s = settings();
+    if (s.detailRestore == value) return;
+    s.detailRestore = value;
+    if (!impl_->commit(std::move(s))) { emit notice(tr("引擎未接受细节恢复，原设置保留"), true); return; }
+    impl_->prefs[QStringLiteral("detailRestore")] = value;
+    if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "detail restore not saved");
+    emit settingsChanged();
+}
 bool QmlPlayerBridge::dlssgLiteAvailable() const {
     static const bool present = ngx::dlssgLiteRuntimePresent(runtime::localRuntimeDirectory());
     return present;
@@ -524,6 +536,8 @@ QVariantMap QmlPlayerBridge::pushSettingsEffect() const {
     out["turnAssistState"] = e.turnAssistState;
     out["turnAssistPairs"] = qulonglong(e.turnAssistPairs);
     out["turnAssisted"] = qulonglong(e.turnAssisted);
+    out["detailRestoreState"] = e.detailRestoreState;
+    out["detailFrames"] = qulonglong(e.detailFrames);
     out["dedupOn"] = e.dedupOn;
     out["driverLowLatency"] = e.driverLowLatency;
     out["enhanceWidth"] = int(e.enhanceWidth);

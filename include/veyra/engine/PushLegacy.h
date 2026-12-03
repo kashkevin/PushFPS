@@ -74,6 +74,28 @@
 //                                               pre-clean in front of the generated frames, three whole-picture passes per
 //                                               generated frame (pipeline/PushHudFastPass.h says what the fast path does instead)
 //
+// Since Package 19 (streams "s14-xhair" and "s14-present", 2-3 Dec 2026), restored together by ONE line (every earlier
+// master restores these too):
+//
+//   VEYRA_TEST_RP_LEGACY_PACKAGE18 = 1          every part below as Package 18
+//   VEYRA_TEST_RP_LEGACY_HUD_MARK_DEFAULT = 1   "Soft-edged crosshair" (preference pushHudGuardMark) is off while the
+//                                               preference is unset, as in Package 18 (Package 19: on)
+//   VEYRA_TEST_RP_LEGACY_HUD_REFILL = 1         no aim refill (pipeline/PushHudAimPass.h): what HUD Guard rebuilds in the aim
+//                                               window keeps its own fill, as in Package 18. Since re-check 1 (N1) the
+//                                               refill is off by default anyway and created only with the test line
+//                                               VEYRA_TEST_RP_HUD_REFILL=1; this line (or PACKAGE18) keeps it off even then
+//   VEYRA_TEST_RP_LEGACY_COMPOSED_HOLD = 1      no hold on a composed fixed refresh (PushFPS not in front): every frame
+//                                               presented at its deadline with sync interval 1, as Package 18
+//                                               (engine/PushComposedHold.h says what the hold does instead)
+//   VEYRA_TEST_RP_LEGACY_DEADLINE_MARGIN = 1    a capture-card pair's extra deadline margin stays capped at 1 ms (Package 19's
+//                                               default too) even when the test line VEYRA_TEST_RP_DEADLINE_MARGIN_15 = 1
+//                                               asks for 1.5 ms (LiveDeadlineMargin)
+//   VEYRA_TEST_RP_LEGACY_STALL_CLOCK = 1        a capture stall's pairs move the presentation line and teach the phase
+//                                               learners again (Package 18; VEYRA_EXP_RP_STALL_CLOCK = 1 still turns the
+//                                               stall clock on, as it did in Packages 16-18)
+//   VEYRA_TEST_RP_LEGACY_SCENE_FLASH = 1        every cut-like change is a scene cut again, the end of a flash included
+//                                               (core/SceneFlash.h; the CPU analyser and the GPU pair test)
+//
 // Each value is exactly "1" (anything else, "0" included, restores nothing). The earlier names keep working from the
 // environment as aliases: VEYRA_TEST_RP_FG_SCHED_LEGACY=<parts> (robustAdmit, gridEarly), VEYRA_TEST_RP_DEDUP_LEGACY_CADENCE,
 // VEYRA_TEST_GPU_REAL_WAITS_GROUP, VEYRA_TEST_UPLOAD_LATE_RELEASE, VEYRA_TEST_NR_KEEP_SAVED_ON (each "1"; the
@@ -99,6 +121,9 @@ enum class PushLegacyPart : unsigned {
     // Package 18 (after Package 17): restored by PACKAGE17 = 1 and by the earlier masters.
     HudFast18,   // stream "s13-hud": Live HUD Lock / HUD Guard learn after the generated frames, sparse passes (PushHudFastPass.h)
     BaseCopy18, WorkFlow18, SmoothModel18, StageCost18,   // stream "s13-lat"
+    // Package 19 (after Package 18): restored by PACKAGE18 = 1 and by the earlier masters.
+    HudMarkDefault19, HudRefill19,   // stream "s14-xhair": the soft-edge rule on by default; the aim refill (PushHudAimPass.h)
+    ComposedHold19, DeadlineMargin19, StallClock19, SceneFlash19,   // stream "s14-present"
     Count
 };
 // The first part that Package 14 did not have: PACKAGE14 = 1 restores this one and every later one.
@@ -109,6 +134,9 @@ inline constexpr PushLegacyPart kPushLegacyFirstAfter15 = PushLegacyPart::Displa
 inline constexpr PushLegacyPart kPushLegacyFirstAfter16 = PushLegacyPart::HudGuard17;
 // The first part that Package 17 did not have: PACKAGE17 = 1 restores this one and every later one.
 inline constexpr PushLegacyPart kPushLegacyFirstAfter17 = PushLegacyPart::HudFast18;
+// The first part that Package 18 did not have: PACKAGE18 = 1 restores this one and every later one. Written as "the part
+// after StageCost18" so that it stays right whichever Package 19 stream's parts come first after a merge.
+inline constexpr PushLegacyPart kPushLegacyFirstAfter18 = static_cast<PushLegacyPart>(static_cast<unsigned>(PushLegacyPart::StageCost18) + 1u);
 struct PushLegacyName {
     std::string_view part, name, alias;
 };
@@ -117,6 +145,7 @@ inline constexpr std::string_view kPushLegacyMaster14 = "VEYRA_TEST_RP_LEGACY_PA
 inline constexpr std::string_view kPushLegacyMaster15 = "VEYRA_TEST_RP_LEGACY_PACKAGE15";
 inline constexpr std::string_view kPushLegacyMaster16 = "VEYRA_TEST_RP_LEGACY_PACKAGE16";
 inline constexpr std::string_view kPushLegacyMaster17 = "VEYRA_TEST_RP_LEGACY_PACKAGE17";
+inline constexpr std::string_view kPushLegacyMaster18 = "VEYRA_TEST_RP_LEGACY_PACKAGE18";
 inline constexpr std::array<PushLegacyName, static_cast<std::size_t>(PushLegacyPart::Count)> kPushLegacyNames{{
     {"robustAdmit", "VEYRA_TEST_RP_LEGACY_ROBUST_ADMIT", ""},
     {"gridEarly", "VEYRA_TEST_RP_LEGACY_GRID_EARLY", ""},
@@ -143,6 +172,12 @@ inline constexpr std::array<PushLegacyName, static_cast<std::size_t>(PushLegacyP
     {"workFlow", "VEYRA_TEST_RP_LEGACY_WORK_FLOW", ""},
     {"smoothModel", "VEYRA_TEST_RP_LEGACY_SMOOTH_MODEL", ""},
     {"stageCost", "VEYRA_TEST_RP_LEGACY_STAGE_COST", ""},
+    {"hudMarkDefault", "VEYRA_TEST_RP_LEGACY_HUD_MARK_DEFAULT", ""},
+    {"hudRefill", "VEYRA_TEST_RP_LEGACY_HUD_REFILL", ""},
+    {"composedHold", "VEYRA_TEST_RP_LEGACY_COMPOSED_HOLD", ""},
+    {"deadlineMargin", "VEYRA_TEST_RP_LEGACY_DEADLINE_MARGIN", ""},
+    {"stallClock", "VEYRA_TEST_RP_LEGACY_STALL_CLOCK", ""},
+    {"sceneFlash", "VEYRA_TEST_RP_LEGACY_SCENE_FLASH", ""},
 }};
 // Reads one variable: its value, or nothing when it is not set.
 using PushEnvLookup = std::function<std::optional<std::string>(std::string_view)>;
@@ -175,6 +210,7 @@ inline bool pushLegacyMaster14(const PushEnvLookup& env) { return push_legacy_de
 inline bool pushLegacyMaster15(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster15); }
 inline bool pushLegacyMaster16(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster16); }
 inline bool pushLegacyMaster17(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster17); }
+inline bool pushLegacyMaster18(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster18); }
 // True when this part runs as before its change (Package 13 for the first six, Package 14 for the later ones).
 inline bool pushLegacyRestored(PushLegacyPart part, const PushEnvLookup& env) {
     const auto& n = kPushLegacyNames[static_cast<std::size_t>(part)];
@@ -183,15 +219,18 @@ inline bool pushLegacyRestored(PushLegacyPart part, const PushEnvLookup& env) {
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter15) && pushLegacyMaster15(env)) return true;
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter16) && pushLegacyMaster16(env)) return true;
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter17) && pushLegacyMaster17(env)) return true;
+    if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter18) && pushLegacyMaster18(env)) return true;
     return (part == PushLegacyPart::RobustAdmit || part == PushLegacyPart::GridEarly) && push_legacy_detail::listed(env, n.part);
 }
-// For the start-up lines: "package13=0 package14=0 package15=0 package16=0 package17=0 restored=[robustAdmit gridEarly]" ("restored=[]" without any).
+// For the start-up lines: "package13=0 package14=0 package15=0 package16=0 package17=0 package18=0 restored=[robustAdmit gridEarly]"
+// ("restored=[]" without any).
 inline std::string pushLegacyDescribe(const PushEnvLookup& env) {
     std::string t = pushLegacyMaster(env) ? "package13=1" : "package13=0";
     t += pushLegacyMaster14(env) ? " package14=1" : " package14=0";
     t += pushLegacyMaster15(env) ? " package15=1" : " package15=0";
     t += pushLegacyMaster16(env) ? " package16=1" : " package16=0";
-    t += pushLegacyMaster17(env) ? " package17=1 restored=[" : " package17=0 restored=[";
+    t += pushLegacyMaster17(env) ? " package17=1" : " package17=0";
+    t += pushLegacyMaster18(env) ? " package18=1 restored=[" : " package18=0 restored=[";
     bool first = true;
     for (unsigned i = 0; i < static_cast<unsigned>(PushLegacyPart::Count); ++i)
         if (pushLegacyRestored(static_cast<PushLegacyPart>(i), env)) {

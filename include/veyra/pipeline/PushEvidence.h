@@ -11,15 +11,20 @@
 //   guard touch it) and as it is handed to the presenter (after them).
 // So one look says whether the mark reached the generator (it is in the input crops), or was removed and copies still
 // appeared (clean inputs, copies in the raw output), or the compose put something back (raw clean, shown not).
-// One file per group in logs\evidence\group-NN.slev in the install folder (a ring of kPushEvidenceRing = 24 files,
-// the oldest overwritten; a new session goes on after the newest file of the one before), raw pixel words with a small header (tools/evidence/read_evidence.py turns them into PNG);
-// one [evidence] log line per saved group. Disk use at most 24 x 3.3 MB = 79 MB at 3X (8 pictures a group), 24 x 4.1 =
-// 98 MB at 4X, never more than 24 x 4.9 = 118 MB (pushEvidenceRingBytes). Nothing is uploaded or sent anywhere.
+// One file per group in logs\evidence\ in the install folder, raw pixel words with a small header
+// (tools/evidence/read_evidence.py turns them into PNG); one [evidence] log line per saved group. Package 19 (stream
+// "s14-present", B3; PushEvidenceRules.h pushEvidenceChoose): the side crop is 384 x 384, every moving candidate is scored
+// (a still mark at the centre, a fast turn) and kept by quarter-hour block of the session (at most 2 per block, the best)
+// under g<seq>-b<block>-s<score>.slev, within kPushEvidenceBudgetBytes = 200 MB (about 33 groups of 5.9 MB at 3X: one per
+// quarter hour for 8 hours); over it, earlier sessions' files go first, then the weakest of the fullest other block.
+// Package 18 kept a ring of the last 24 groups (about 8 minutes). Nothing is uploaded or sent anywhere.
 //
 // Cost, by design: the engine thread records at most 2 x (2 + 2 + 2 x generated) small CopyTextureRegion calls for one
 // pair every 2 s while it looks for a moving pair (about 0.4 MB per picture; no wait, no map), and nothing else. A
 // worker thread maps the read-back buffer once its fence has completed, decides whether the picture moved (mean change
-// of the centre crop between A and B), estimates the background's shift from the off-centre crop and writes the file.
+// of the centre crop between A and B) and writes the file. The file's shift is the aim refill's checked motion d of B
+// (setShift, PushEvidenceRules.h pushEvidenceShiftSource), else unknown; the off-centre crop's own estimate goes to the
+// log line only.
 // The capture, engine and present threads never wait for it. Preference pushEvidence (unset = on) turns it off.
 // Only for a capture card or a console stream (PushHudSwitches.h evidenceSource): never a piece of a captured screen or
 // window, a PC stream or a file. The 20 s spacing and the ring are the process's (a rebuilt graph does not start them
@@ -55,6 +60,12 @@ public:
     void record(ID3D12GraphicsCommandList* list, StateTracker& tracker, ID3D12Resource* texture, uint32_t kind, uint32_t timeMille = 0);
     // After the real frame's last list was submitted. flags as in the file; a group whose pair generated nothing is dropped.
     void endFrame(uint64_t fence, uint32_t multiplier, uint32_t flags);
+    // Stream "s14-xhair": more flags for the group handed in by endFrame and not yet collected (the aim refill's result,
+    // known once the frame's record is read back, at the same fence).
+    void addFlags(uint32_t flags) { if (awaiting_) flags_ |= flags; }
+    // ... and that group's shift: the aim refill's motion d of B, only when the refill ran and d passed its local check
+    // (without a call the file's shift stays unknown).
+    void setShift(int32_t dx, int32_t dy) { if (awaiting_) { shiftDx_ = dx; shiftDy_ = dy; } }
     // Hands a finished group to the worker (no wait, no map on this thread).
     void collect(uint64_t completedFence);
     uint64_t saved() const;                 // groups this recorder saved
@@ -80,6 +91,7 @@ private:
     bool generatedSeen_ = false, awaiting_ = false;
     uint64_t fence_ = 0;
     uint32_t multiplier_ = 0, flags_ = 0;
+    int32_t shiftDx_ = kPushEvidenceShiftUnknown, shiftDy_ = kPushEvidenceShiftUnknown;
     int64_t lastTryMs_ = 0;
     uint64_t tries_ = 0;
 };

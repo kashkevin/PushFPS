@@ -10,9 +10,11 @@
 #include "veyra/pipeline/PushHudLock.h"
 #include "veyra/pipeline/PushHudGuardPass.h"
 #include "veyra/pipeline/PushHudFastPass.h"
+#include "veyra/pipeline/PushHudAimPass.h"
 #include "veyra/pipeline/PushHudSwitches.h"
 #include "veyra/pipeline/PushEvidence.h"
 #include "veyra/pipeline/PushTurnAssistPass.h"
+#include "veyra/pipeline/PushDetailPass.h"
 #include "veyra/pipeline/BeautyPass.h"
 #include "veyra/beauty/FaceTracker.h"
 #include "veyra/pipeline/NrInstance.h"
@@ -171,6 +173,7 @@ struct EnhanceGraphDesc {
     bool dlssgLite=false;
     bool hudLock=false; // PushFPS Live HUD Lock (PushHudLock.h), graph frame generation only
     bool turnAssist=false; // stream "s13-turn": dominant-motion pre-compensation around NVIDIA VFG (PushTurnAssistPass.h); off by default
+    bool detailRestore=false; // Package 19 stream "motion": Detail restore after NVIDIA VFG (PushDetailPass.h); off by default
     bool lowDelay=false; // Package 15 "Lower delay" row (EnhancementSettings::lowDelay): create the predicted-frame pass (initPredict)
     uint8_t clean=0; // PushFPS restoration (PushCleanPass.h): above 0 the stage exists; its strength is read live
     engine::ContentRate contentRate=engine::ContentRate::Transport;
@@ -823,8 +826,15 @@ public:
     bool hudMarkApplied() const { return hudMarkOn_; }
     // Stream "s13-turn": Turn assist as it actually runs: 0 not asked for, 1 its passes exist (pairs are offered to the
     // estimate), 2 asked for but it could not be created on this PC (frame generation runs without it), 3 asked for but
-    // this frame generation is not NVIDIA VFG in the graph (nothing to assist).
-    int turnAssistState() const { if(!desc_.turnAssist)return 0; if(turnAssist_)return 1; return vfgBackend_?2:3; }
+    // this frame generation is not NVIDIA VFG in the graph (nothing to assist), 4 (Package 19 T7) off for the rest of this
+    // session after repeated refused put-backs (frame generation runs without it).
+    int turnAssistState() const {
+        if(!desc_.turnAssist)return 0;
+        if(desc_.frameGenerationBackend==engine::FrameGenerationBackend::Vfg&&pushTurnAssistSessionOff().load(std::memory_order_relaxed))return 4;
+        if(turnAssist_)return 1; return vfgBackend_?2:3;
+    }
+    // Package 19 T7: refused put-backs in this process (before / after the pair's first generator run; review 1 S4).
+    const PushTurnRefusals& turnAssistRefusals() const { return pushTurnRefusalsInProcess(); }
     // Pairs offered to the estimate and generated frames written by its pass since the graph was built (CPU counters),
     // and the pairs the estimate assisted (read back from the GPU some frames later).
     uint64_t turnAssistPrepared() const { return turnAssist_?turnAssist_->prepared():0; }
@@ -833,6 +843,21 @@ public:
     // Evidence (30 Nov 2026): pairs VFG's GPU shot-change test called a cut since the graph was built (their generated
     // frames are copies of B); 0 for other generators.
     uint64_t vfgGpuShotChangeCuts() const;
+    // Package 19 stream "motion": Detail restore is switched live, no rebuild (EnhancementSettings::detailRestore is left
+    // out of the configuration comparisons). The engine sets it before every pair; the graph reads it once per pair, creates
+    // the passes and buffers the first time it is on (with VFG) and keeps them; while it is off nothing is recorded and
+    // the generator's frames are copied exactly as without it. Every switch is logged with its time.
+    void setDetailRestore(bool on);
+    // As it actually runs: 0 off, 1 on (its passes exist, or are made with the next VFG pair), 2 on but they could not be
+    // created on this PC (frame generation runs without it), 3 on but this frame generation is not NVIDIA VFG in the
+    // graph. Pairs prepared and generated frames restored since the graph was built (CPU counters of recorded dispatches).
+    int detailRestoreState() const {
+        if(!detailLive_)return 0;
+        if(!vfgBackend_)return 3;
+        return detailFailed_?2:1;
+    }
+    uint64_t detailRestorePairs() const { return detail_?detail_->pairs():0; }
+    uint64_t detailRestoreFrames() const { return detail_?detail_->frames():0; }
     // PushFPS experiment VEYRA_EXP_RP_STREAM_DEDUP (pipeline/StreamChangePass.h): how much a
     // hardware-decoded (D3D12VA, 8-bit NV12) picture differs from the one measured before it.
     // Called by the engine before it decides whether to keep the frame; waits for the GPU until
@@ -1283,6 +1308,24 @@ private:
     const char* hudGuardPreClean_="off-no-pair";  // why the last pair's generator input was or was not cleaned ([hud-guard])
     std::unique_ptr<PushTurnAssistPass> turnAssist_;   // stream "s13-turn": only with VFG and EnhanceGraphDesc::turnAssist
     bool turnPair_=false;                              // this pair's generator input is the aligned copy; its frames are written by the pass
+    // Package 19 T7: the pairs offered so far (the test-only forcing counts them), VEYRA_TEST_TURN_FORCE_REFUSE (TEST
+    // ONLY, 0 = off) and "this pair's frames show B" after a refusal behind the generator run. Refused put-backs are
+    // counted per process (PushTurnAssist.h pushTurnRefusalsInProcess).
+    uint64_t turnOffered_=0;
+    unsigned turnForceEvery_=0;
+    bool turnShowB_=false;
+    void turnRefused(bool afterRun,unsigned parity,uint32_t sub);
+    // Package 19 stream "motion": Detail restore (VFG only; created the first time it is on, setDetailRestore), and its
+    // work for one generated frame in the list that copies that frame back (false: nothing recorded, the generator's frame
+    // is copied).
+    std::unique_ptr<PushDetailPass> detail_;
+    bool detailLive_=false;       // the switch as the engine set it (the graph's description at build time until then)
+    bool detailPair_=false;       // this pair restores (the switch read once per pair, at the capture)
+    bool detailFailed_=false;     // its creation failed with this graph: not tried again (state 2)
+    std::chrono::steady_clock::time_point detailBorn_=std::chrono::steady_clock::now();   // the graph's start, for the switch log
+    uint32_t detailEvidence_=0;   // evidence flags of this pair: 1024 Detail restore ran (rawN before it), 2048 ran after Turn assist's run (rawN after both)
+    bool ensureDetail();
+    bool restoreDetail(ID3D12GraphicsCommandList* list,unsigned parity,uint32_t sub,uint32_t multiplier,bool turnFrame);
     bool hudGuardLegacy_=false;                   // not created: the restoring switch (hudGuardState 3)
     bool hudGuardCleanedPair_=false;              // this pair's VFG input is the cleaned copy (never predicted then)
     // Stream "s13-hud" (PushHudFastPass.h): the fast path (null: Package 17's order), the per-pass GPU timer, the
@@ -1292,6 +1335,12 @@ private:
     PushHudTimer hudTimer_;
     bool hudTimerReady_=false,hudGuardOn_=false,hudGuardWasOn_=false,hudGuardRestart_=false,hudGuardLastPair_=false,hudMarkOn_=false,hudCopiedEarly_=false;
     uint64_t evidenceTriesLogged_=0;
+    // Stream "s14-xhair" (PushHudAimPass.h): the aim refill (null: VEYRA_TEST_RP_LEGACY_HUD_REFILL / _PACKAGE18, no fast path,
+    // no pre-clean, or the FP16 output); this pair's input refilled; its record copied in learnHud; the evidence group's
+    // B frame (its refill result becomes the group's flags 16 and up).
+    std::unique_ptr<PushHudAimPass> hudAim_;
+    bool hudAimPair_=false,hudAimRecorded_=false;
+    uint32_t evidenceAimFrame_=0;
     PushHudFast::Source hudBSource_=PushHudFast::Video;
     uint64_t hudGuardComposes_=0;
     int64_t hudCostLogMs_=0;
@@ -1376,6 +1425,13 @@ private:
     // Per-run state.
     uint64_t realFrameIndex_ = 0;
     uint64_t sceneLastSourceId_ = 0; // source id of the last scene-analysed frame
+    // Stream "s14-present" (T8, core/SceneFlash.h): the flash rule (switch read once at initialize, Package 18 master),
+    // whether it may act on this picture (not with noise reduction or "Lower delay": their history across a flash is
+    // reset as before), the GPU pair test's run of consecutive pictures, and the [scene] flash-end line's rate limit.
+    bool sceneFlash_ = true, sceneFlashNow_ = false, sceneChainBreak_ = false;
+    bool vfgCapturedLast_ = false, vfgFlashLast_ = false;
+    uint64_t vfgLastSource_ = 0, sceneFlashEndsLogged_ = 0;
+    double sceneFlashLogMs_ = -1e18;
     // Only a successful explicit paused/still-frame reset may seed this.
     // Ordinary playback, source changes, failures and non-residual edits
     // invalidate it. No cross-frame/duplicate-source reuse is performed.

@@ -80,6 +80,7 @@ QtObject {
     property bool pacingRepair: false
     property bool hudLock: false
     property bool turnAssist: false
+    property bool detailRestore: false
     property int contentRate: 0
     property string version: ""
     property var nvidiaVrrProfile: null
@@ -96,7 +97,9 @@ QtObject {
     property int lastAppliedPreset: -1
     onFgMultiplierChanged: fgEnabled = fgMultiplier > 1
     onFgEnabledChanged: if (!fgEnabled && fgMultiplier > 1) fgMultiplier = 1
-    function addEffect(type) { if (type === "nr") nrAnyEnabled = true }
+    // nrAddsOff: list mode, where a new enhancement layer arrives switched off (Chain.cpp addEffect); node mode adds it on.
+    property bool nrAddsOff: false
+    function addEffect(type) { if (type === "nr") nrAnyEnabled = !nrAddsOff }
     function setAllNrEnabled(on) { nrAnyEnabled = on }
     property int compareMode: 0
     function setNrLayerParameter(index, key, value) {

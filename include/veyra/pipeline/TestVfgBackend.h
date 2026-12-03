@@ -34,11 +34,12 @@ public:
     TestVfgBackend& operator=(const TestVfgBackend&)=delete;
     bool initialize(gfx::D3D12DeviceContext&,unsigned width,unsigned height,DXGI_FORMAT,unsigned multiplier,unsigned quality,bool asynchronousSubmission,bool alignedInput=false);
     bool created() const;
-    bool capture(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned parity,bool comparePrevious);
+    bool capture(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned parity,bool comparePrevious,unsigned sceneFlags=0,VfgBackend::PassMark mark={});
     bool generate(unsigned parity,unsigned subframe,unsigned multiplier,bool reset,bool fast,bool alone,bool aligned=false);
     bool takePredictRefused();
     VfgBackend::SubmissionState submissionState(unsigned slot) const;
-    bool copyOutput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned slot,VfgOutputWriter* writer=nullptr);
+    bool copyOutput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned slot,VfgOutputWriter* writer=nullptr,ID3D12Resource* source=nullptr);
+    ID3D12Resource* outputBuffer(unsigned slot) const;
     ID3D12Resource* alignedBuffer() const;
     uint64_t gpuShotChangeCuts() const;
     bool copyInput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned parity,bool onlyOnCut);

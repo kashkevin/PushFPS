@@ -2,6 +2,8 @@
 // Copyright (C) 2026 DosukaSOL and the PushFPS contributors. Part of PushFPS, a modified version of Veyra.
 #include "veyra/pipeline/PushEvidence.h"
 #include "veyra/RuntimePaths.h"
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -38,6 +40,7 @@ namespace {
 // not tried every 2 s), the groups saved, and whether the one warning about a failing write has been given.
 std::atomic<int64_t> gLastSavedMs{0};
 std::atomic<uint64_t> gSaved{0};
+std::atomic<bool> gRemoveWarned{false};   // review 1 M5: one warning for the process
 std::atomic<bool> gWriteWarned{false};
 }  // namespace
 
@@ -58,10 +61,13 @@ private:
     std::deque<std::pair<Job, std::shared_ptr<PushEvidenceShared>>> queue_;
     std::thread thread_;
     bool stop_ = false;
-    // The ring's next file. Starts after the newest file a session before left (pushEvidenceNextIndex), so the oldest
-    // are overwritten across sessions too.
-    int group_ = -1;
-    uint32_t nextGroup(const std::filesystem::path& dir);
+    // Package 19 (stream "s14-present", B3; PushEvidenceRules.h pushEvidenceChoose): the groups on disk, by quarter-hour
+    // block of this session; files of earlier sessions (found at the first group) are block -1 and go first.
+    std::vector<PushEvidenceKept> kept_;
+    bool scanned_ = false;
+    int64_t sessionStartMs_ = 0;
+    uint64_t seq_ = 0, notKept_ = 0;
+    void scan(const std::filesystem::path& dir, int64_t nowMs);
     void handle(Job& job, PushEvidenceShared& shared);
 };
 Worker& worker() { static Worker value; return value; }
@@ -94,24 +100,18 @@ void Worker::run() {
     }
 }
 
-uint32_t Worker::nextGroup(const std::filesystem::path& dir) {
-    if (group_ < 0) {
-        int newest = -1;
-        std::filesystem::file_time_type newestTime{};
-        std::error_code ec;
-        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-            const int index = pushEvidenceFileIndex(it->path().filename().string());
-            if (index < 0) continue;
-            std::error_code tec;
-            const auto time = it->last_write_time(tec);
-            if (tec) continue;
-            if (newest < 0 || time > newestTime) { newest = index; newestTime = time; }
-        }
-        group_ = int(pushEvidenceNextIndex(newest));
+void Worker::scan(const std::filesystem::path& dir, int64_t nowMs) {
+    scanned_ = true;
+    sessionStartMs_ = nowMs;
+    // Review 1 M5: only PushFPS's own file names (pushEvidenceOwnFile), oldest first; any other file is never touched.
+    for (const auto& f : pushEvidenceFindOwn(dir)) {
+        PushEvidenceKept k;
+        k.name = f.name;
+        k.block = -1;
+        k.bytes = f.bytes;
+        k.seq = seq_++;
+        kept_.push_back(k);
     }
-    const uint32_t group = uint32_t(group_);
-    group_ = int((group + 1u) % kPushEvidenceRing);
-    return group;
 }
 
 void Worker::handle(Job& job, PushEvidenceShared& shared) {
@@ -136,15 +136,45 @@ void Worker::handle(Job& job, PushEvidenceShared& shared) {
     // Real A and real B are pictures 0 and 2 (the recorder's order).
     const double change = pushEvidenceChange(crops[0].data(), crops[4].data(), crops[0].size(), job.tenBit);
     if (change < 4.0) return;   // less than about one 8-bit code of mean change: the picture did not move, nothing is saved (next try in 2 s)
-    const auto shift = pushEvidenceShift(crops[1].data(), crops[5].data(), job.footprints[1].Footprint.Width, job.footprints[1].Footprint.Height, job.tenBit);
-    if (shift.found) { job.header.dx = shift.dx; job.header.dy = shift.dy; }
+    // The side crop's own estimate (Package 19: searched +-kPushEvidenceShiftRange px): for the log line only (a crop can
+    // match falsely); the file's shift is the one handed in with the group (setShift: the aim refill's checked d), else
+    // unknown. The group's score (stream "s14-present", B3) takes the checked d when there is one, else this estimate.
+    const auto crop = pushEvidenceShift(crops[1].data(), crops[5].data(), job.footprints[1].Footprint.Width, job.footprints[1].Footprint.Height, job.tenBit,
+                                        kPushEvidenceShiftRange);
+    const bool shiftKnown = job.header.dx != kPushEvidenceShiftUnknown;
+    PushEvidenceShift shift = crop;
+    if (shiftKnown) { shift.dx = job.header.dx; shift.dy = job.header.dy; shift.found = true; }
     std::error_code ec;
     const std::filesystem::path dir = PushEvidence::directory();
     std::filesystem::create_directories(dir, ec);
-    job.header.group = nextGroup(dir);
-    const std::string name = std::format("group-{:02}.slev", job.header.group);
-    const auto path = dir / name;
+    // Package 19 (B3): scored and kept by quarter-hour block within the disk budget (PushEvidenceRules.h).
+    if (!scanned_) scan(dir, job.timeMs);
+    const bool mark = pushEvidenceStillMark(crops[0].data(), crops[4].data(), job.footprints[0].Footprint.Width, job.footprints[0].Footprint.Height, job.tenBit);
+    const unsigned score = pushEvidenceScore(change, shift, mark);
+    const int block = pushEvidenceBlock(job.timeMs, sessionStartMs_);
+    job.header.group = uint32_t(seq_);
     const auto header = pushEvidenceHeaderBytes(job.header);
+    uint64_t bytes = header.size();
+    for (const auto& c : crops) bytes += c.size() * 4;
+    gLastSavedMs.store(job.timeMs);   // a moving candidate was judged: the next one is 20 s away, kept or not
+    const auto choice = pushEvidenceChoose(kept_, block, score, bytes);
+    if (!choice.keep) { ++notKept_; return; }
+    // Review 1 M5: a file that could not be deleted stays counted, and then nothing new is written (the bound holds).
+    const bool removed = pushEvidenceApplyRemovals(kept_, choice.remove, [&](const std::string& gone) {
+        std::error_code rec;
+        std::filesystem::remove(dir / gone, rec);
+        std::error_code xec;
+        return !std::filesystem::exists(dir / gone, xec) && !xec;
+    });
+    if (!removed) {
+        ++notKept_;
+        if (!gRemoveWarned.exchange(true))
+            veyra::log::warn("evidence", "an older group could not be deleted (held open or read-only); no new group is written while the "
+                                         "folder would exceed 200 MB (one warning for the process)");
+        return;
+    }
+    const std::string name = std::format("g{:05}-b{:02}-s{}.slev", seq_, block, score);
+    const auto path = dir / name;
     bool ok = false;
     {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -155,7 +185,6 @@ void Worker::handle(Job& job, PushEvidenceShared& shared) {
             ok = f.good();
         }
     }
-    gLastSavedMs.store(job.timeMs);   // written or not: the next group is 20 s away
     if (!ok) {
         // Review 1 SHOULD 3 (d): one warning for the process, then quiet.
         if (!gWriteWarned.exchange(true))
@@ -165,21 +194,41 @@ void Worker::handle(Job& job, PushEvidenceShared& shared) {
     }
     shared.saved.fetch_add(1);
     gSaved.fetch_add(1);
+    kept_.push_back(PushEvidenceKept{name, block, score, bytes, seq_++});
+    uint64_t keptBytes = 0;
+    for (const auto& k : kept_) keptBytes += k.bytes;
     std::string kinds;
     for (const auto& image : job.header.images)
         kinds += image.first == 0 ? "realA " : image.first == 1 ? "inputA " : image.first == 2 ? "realB " : image.first == 3 ? "inputB "
                                                                                                  : image.first >= 32 ? std::format("raw{} ", image.first - 32u)
                                                                                                  : std::format("generated{}@{:.3f} ", image.first - 16u, double(image.second) / 1000.0);
+    // Stream "s14-present" (capture-gap evidence, item f): when the frames were copied (UTC, to the millisecond), so a capture
+    // gap in the same second can be checked against it. Moments come from the session's own clock (pushEvidenceDue: tried at
+    // most every 2 s, at least 20 s after the last group judged), never from a block boundary or a time of the wall clock.
+    const int64_t steadyNowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto takenAt = std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now() - std::chrono::milliseconds(std::max<int64_t>(0, steadyNowMs - job.timeMs)));
     veyra::log::info("evidence", std::format(
-        "group={} file=evidence\\{} pictures={} [{}] multiplier={} preClean={} fastPath={} guard={} mark={} centreChange={:.1f} backgroundShiftPx={} "
-        "crops=centre {}x{} at {},{} + side {}x{} at {},{} format={} (full-resolution crops of one frame group, written by a worker thread after "
-        "the pair was shown; inputA / inputB = what the generator read, rawN = generated frame N as the generator returned it, generatedN = as shown; centreChange: mean change A -> B of the centre crop in 1/1023; backgroundShiftPx from the side crop in steps of 4 px, "
-        "'unknown' when no shift matches clearly; nothing is uploaded; preference pushEvidence turns this off)",
+        "group={} file=evidence\\{} pictures={} [{}] multiplier={} preClean={} fastPath={} guard={} mark={} refill={} refillSeed={} refillGrown={} refillMoved={} "
+        "refillFilled={} refillRestored={} refillCoreLost={} detailRestore={} centreChange={:.1f} backgroundShiftPx={} shiftSource={} cropShiftPx={} "
+        "crops=centre {}x{} at {},{} + side {}x{} at {},{} format={} takenAt={:%H:%M:%S} block={} score={} stillMark={} kept={} keptMB={:.1f} removed={} notKept={} "
+        "(full-resolution crops of one frame group, written by a worker thread after "
+        "the pair was shown; inputA / inputB = what the generator read, rawN = generated frame N as the generator returned it, generatedN = as shown; refillCoreLost=1: the mark's core did not agree between A and B, nothing refilled or restored; detailRestore=1: rawN before Detail restore, generatedN after it; 2: Turn assist "
+        "assisted the pair and rawN is taken after both; centreChange: mean change A -> B of the centre crop in 1/1023; "
+        "backgroundShiftPx = the file's shift A -> B: shiftSource=aim: the aim refill's motion d (the scenery 40-72 px around the aim point, "
+        "checked around the refilled region), 'unknown' (shiftSource=none) when the refill did not run or d did not pass its check; cropShiftPx: "
+        "the side crop's own block match in steps of 4 px, log only (it can match falsely), 'unknown' when no shift matches clearly; "
+        "takenAt = when the frames were copied (UTC; at least 20 s after the last group, on the session's own clock, never at a time of the "
+        "wall clock); block = quarter hour of this session, score = 1 moving + 2 still mark at the centre + 2 fast turn (>= 96 px per real "
+        "frame, from the checked d when known, else the side crop; 40-95: +1; unmatched large change: +1): at most 2 groups per block, the "
+        "best, within 200 MB, earlier sessions' files removed first; nothing is uploaded; preference pushEvidence turns this off)",
         job.header.group, name, images, kinds.empty() ? kinds : kinds.substr(0, kinds.size() - 1), job.header.multiplier, (job.header.flags & 1u) ? 1 : 0,
-        (job.header.flags & 2u) ? 1 : 0, (job.header.flags & 4u) ? 1 : 0, (job.header.flags & 8u) ? 1 : 0, change,
-        shift.found ? std::format("{},{}", shift.dx, shift.dy) : std::string("unknown"), job.header.crops[0].w, job.header.crops[0].h,
+        (job.header.flags & 2u) ? 1 : 0, (job.header.flags & 4u) ? 1 : 0, (job.header.flags & 8u) ? 1 : 0, (job.header.flags & 16u) ? 1 : 0,
+        (job.header.flags & 32u) ? 1 : 0, (job.header.flags & 64u) ? 1 : 0, (job.header.flags & 128u) ? 1 : 0, (job.header.flags & 256u) ? 1 : 0,
+        (job.header.flags & 512u) ? 1 : 0, (job.header.flags & 4096u) ? 1 : 0, (job.header.flags & 1024u) ? 1 : (job.header.flags & 2048u) ? 2 : 0, change,
+        shiftKnown ? std::format("{},{}", job.header.dx, job.header.dy) : std::string("unknown"), pushEvidenceShiftSource(job.header.flags, job.header.dx),
+        crop.found ? std::format("{},{}", crop.dx, crop.dy) : std::string("unknown"), job.header.crops[0].w, job.header.crops[0].h,
         job.header.crops[0].x, job.header.crops[0].y, job.header.crops[1].w, job.header.crops[1].h, job.header.crops[1].x, job.header.crops[1].y,
-        job.header.format));
+        job.header.format, takenAt, block, score, mark ? 1 : 0, kept_.size(), double(keptBytes) / 1048576.0, choice.remove.size(), notKept_));
 }
 
 }  // namespace
@@ -264,6 +313,7 @@ void PushEvidence::endFrame(uint64_t fence, uint32_t multiplier, uint32_t flags)
     // Real A, input A, real B, input B in that order and at least one generated frame: else the group is dropped.
     if (!generatedSeen_ || images_.size() < 5 || images_[0].first != 0 || images_[1].first != 1 || images_[2].first != 2 || images_[3].first != 3) { images_.clear(); return; }
     fence_ = fence; multiplier_ = multiplier; flags_ = flags;
+    shiftDx_ = shiftDy_ = kPushEvidenceShiftUnknown;
     awaiting_ = true;
 }
 
@@ -278,6 +328,7 @@ void PushEvidence::collect(uint64_t completedFence) {
     job.timeMs = lastTryMs_;
     job.header.format = uint32_t(format_); job.header.outputMode = outputMode_; job.header.width = width_; job.header.height = height_;
     job.header.multiplier = multiplier_; job.header.flags = flags_; job.header.crops = rects_; job.header.images = images_;
+    job.header.dx = shiftDx_; job.header.dy = shiftDy_;
     images_.clear();
     {
         std::lock_guard lock(shared_->mutex);

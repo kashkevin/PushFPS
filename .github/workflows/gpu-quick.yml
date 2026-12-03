@@ -36,6 +36,8 @@ on:
       - 'tests/remoteplay/HudGuardScene.h'
       - 'src/pipeline/PushEvidence*'
       - 'include/veyra/pipeline/PushEvidence*'
+      - 'shaders/VfgShotChange.hlsl'
+      - 'include/veyra/core/SceneFlash.h'
   workflow_dispatch:
     inputs:
       cases:
@@ -190,7 +192,7 @@ jobs:
           $env:VEYRA_PUSH_GPU_DEBUG = '1'
           $out = Join-Path $env:RUNNER_TEMP 'gpu-quick'; New-Item -ItemType Directory -Force $out | Out-Null
           $bad = 0
-          foreach ($case in 'frame-thumb', 'present-shrink', 'hud-lock', 'hud-guard', 'hud-guard-hdr10', 'hud-fast', 'hud-fast-hdr10', 'hud-fast-budget', 'hud-fast-budget-hdr10', 'hud-fast-lock', 'hud-fast-lock-hdr10', 'hud-fast-mark-switch', 'hud-evidence', 'turn-assist', 'turn-assist-hdr10', 'turn-assist-4k', 'predict', 'predict-hud-lock', 'predict-flow-marker', 'predict-flow-self-check', 'predict-flow-small-waves', 'predict-fidelityfx-sizes', 'predict-fidelityfx', 'predict-fidelityfx-hdr10') {
+          foreach ($case in 'frame-thumb', 'present-shrink', 'hud-lock', 'hud-guard', 'hud-guard-hdr10', 'hud-fast', 'hud-fast-hdr10', 'hud-fast-budget', 'hud-fast-budget-hdr10', 'hud-fast-lock', 'hud-fast-lock-hdr10', 'hud-fast-mark-switch', 'hud-evidence', 'shot-change-flash', 'shot-change-flash-10bit', 'hud-aim', 'hud-aim-hdr10', 'hud-aim-transition', 'hud-aim-transition-hdr10', 'hud-aim-core', 'hud-aim-core-hdr10', 'turn-assist', 'turn-assist-hdr10', 'turn-assist-4k', 'detail-restore', 'detail-restore-hdr10', 'predict', 'predict-hud-lock', 'predict-flow-marker', 'predict-flow-self-check', 'predict-flow-small-waves', 'predict-fidelityfx-sizes', 'predict-fidelityfx', 'predict-fidelityfx-hdr10') {
             & $exe.FullName --only $case --test-timeout 900 2>&1 | Tee-Object -FilePath "$out\$case.log" | Out-Host
             Write-Host "$case exit $LASTEXITCODE"
             if ($LASTEXITCODE -ne 0) { $bad++ }

@@ -106,9 +106,11 @@ jobs:
             '#include "veyra/engine/PushPerformanceMode.h"',
             '#include "veyra/engine/SlipstreamSettings.h"',
             '#include "veyra/pipeline/PushHudGuard.h"',
+            '#include "veyra/pipeline/PushHudAim.h"',
             '#include "veyra/pipeline/PushEvidenceRules.h"',
             '#include "veyra/pipeline/PushHudSwitches.h"',
             '#include "veyra/pipeline/PushTurnAssist.h"',
+            '#include "veyra/pipeline/PushDetail.h"',
             '#include "veyra/remoteplay/TransportTuning.h"',
             '#include "veyra/remoteplay/ConnectionHealth.h"',
             '#include "veyra/remoteplay/ReorderWindow.h"',
@@ -187,6 +189,11 @@ jobs:
             '#include "veyra/engine/PushBoundedStop.h"',
             '#include "veyra/pipeline/PushPredictCheck.h"',
             '#include "veyra/engine/PushStageCost.h"',
+            '#include "veyra/engine/PushComposedHold.h"',
+            '#include "veyra/engine/PushCaptureEvent.h"',
+            '#include "veyra/engine/PushGapEvidence.h"',
+            '#include "veyra/core/SceneFlash.h"',
+            '#include "veyra/core/SceneCadenceAnalyzer.h"',
             'int main() { return 0; }') | Set-Content -Encoding ascii out\headers.cpp
           $log = cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /permissive- /DNOMINMAX /DUNICODE /D_UNICODE /Iinclude /c /Foout\ out\headers.cpp 2>&1 | ForEach-Object { "$_" }
           $code = $LASTEXITCODE

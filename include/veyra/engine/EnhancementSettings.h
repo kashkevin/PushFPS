@@ -493,6 +493,11 @@ struct EnhancementSettings {
     // frames is taken out before NVIDIA VFG sees the pair and put back into each generated frame. Off by default (it
     // changes how frames are made and is unproven on NVIDIA's generator); its passes exist only while it is on with VFG.
     bool turnAssist=false;
+    // Package 19 stream "motion" "细节恢复（试验）" (Detail restore, pipeline/PushDetail.h): the finest detail of the nearer
+    // real frame, moved by the measured motion, put back into each NVIDIA VFG frame where both agree (never in protected
+    // HUD pixels or the centre box). Off by default (it changes how frames look and is unproven on his PC); its passes
+    // exist only while it is on with VFG.
+    bool detailRestore=false;
     // Package 15 "Lower delay" (engine/PushLowDelay.h, pref pushLowDelay): the predicted-frame pass exists in the graph
     // while it is on with VFG at 3X (lowDelayShapesGraph), so switching it there rebuilds the graph; the engine reads the
     // row itself once a pair (pushLowDelayShared). A global control kept in shell preferences. Package 16: the bridge
@@ -581,6 +586,7 @@ struct EnhancementSettings {
         if(!(multiplier>1&&frameGenerationBackend==FrameGenerationBackend::Dlss))active.dlssgLite=defaults.dlssgLite;
         if(!(multiplier>1&&frameGenerationBackend==FrameGenerationBackend::Vfg))active.vfgAutoRegulate=defaults.vfgAutoRegulate;
         if(!(multiplier>1&&frameGenerationBackend==FrameGenerationBackend::Vfg))active.turnAssist=defaults.turnAssist;   // VFG only
+        if(!(multiplier>1&&frameGenerationBackend==FrameGenerationBackend::Vfg))active.detailRestore=defaults.detailRestore;   // VFG only
         return active;
     }
     bool sameActiveVideoParameters(const EnhancementSettings& other) const {
@@ -588,6 +594,7 @@ struct EnhancementSettings {
         active.revision=target.revision;active.audioSync=target.audioSync;active.audioOffsetMs=target.audioOffsetMs;
         active.captureFlipVertical=target.captureFlipVertical;active.exportBitrateMbps=target.exportBitrateMbps;
         active.fgAdaptive=target.fgAdaptive;active.pacingRepair=target.pacingRepair;
+        active.detailRestore=target.detailRestore;   // Package 19 "motion": read per pair by the graph (EnhanceGraph::setDetailRestore)
         active.clean=target.clean;
         active.lowDelay=target.lowDelay;   // never a live parameter: a graph-shape change or nothing (sameVideoConfiguration)
         return active==target;
@@ -606,6 +613,8 @@ struct EnhancementSettings {
         // PushFPS adaptive multiplier: chosen per pair inside the running graph.
         video.fgAdaptive=target.fgAdaptive;
         video.pacingRepair=target.pacingRepair;
+        // Package 19 "motion" Detail restore: switched live, the graph makes its passes the first time it is on and keeps them.
+        video.detailRestore=target.detailRestore;
         // PushFPS restoration: the strength is read live; only on/off needs another graph.
         if((video.clean>0)==(target.clean>0))video.clean=target.clean;
         // Package 15 "Lower delay": another graph only where the predicted-frame pass would exist (VFG at 3X).

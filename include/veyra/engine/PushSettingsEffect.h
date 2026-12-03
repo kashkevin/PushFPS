@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -100,7 +101,8 @@ enum class PushEffectSetting : std::uint8_t {
     Multiplier = 0, Adaptive, PacingRepair, Dedup, HudLock, VfgQuality, VfgAutoRegulate, StrictCadence, FlowGroup,
     EdgeAegis, NvidiaLowLatency, LowQueue, Vrr, Enhancement,
     HudGuard,   // stream "s13-hud": HUD Guard's own switch under Live HUD Lock (appended: the earlier rows keep their place in the line)
-    TurnAssist,   // stream "s13-turn" (stays the last setting)
+    TurnAssist,   // stream "s13-turn"
+    DetailRestore,   // Package 19 stream "motion" (appended: the earlier rows keep their place in the line)
     Count
 };
 inline constexpr std::size_t kPushEffectSettings = std::size_t(PushEffectSetting::Count);
@@ -123,6 +125,7 @@ constexpr std::string_view pushEffectSettingName(PushEffectSetting s) {
     case PushEffectSetting::Enhancement: return "enhancement";
     case PushEffectSetting::HudGuard: return "hudGuard";
     case PushEffectSetting::TurnAssist: return "turnAssist";
+    case PushEffectSetting::DetailRestore: return "detailRestore";
     case PushEffectSetting::Count: break;
     }
     return "?";
@@ -177,7 +180,8 @@ struct PushEffectFacts {
     // Review 1 SHOULD 5: "run" for the guard means composes were recorded; whether the generator's input was pre-cleaned
     // in the newest pair, and whether the pre-clean was restricted to the centre square, are facts of their own.
     bool hudPreCleaned = false, hudCentreOnly = false;
-    int turnAssistState = 0;          // EnhanceGraph::turnAssistState: 0 off, 1 passes exist, 2 failed, 3 not NVIDIA VFG
+    int turnAssistState = 0;          // EnhanceGraph::turnAssistState: 0 off, 1 passes exist, 2 failed, 3 not NVIDIA VFG, 4 off for the session (P19 T7)
+    int detailRestoreState = 0;       // EnhanceGraph::detailRestoreState: 0 off, 1 passes exist, 2 failed, 3 not NVIDIA VFG (P19 "motion")
     unsigned vfgQuality = 1;
     bool vfgAutoRegulateOn = false, vfgFastLoaded = false;
     bool strictOn = false;
@@ -201,6 +205,12 @@ struct PushEffectFacts {
     // recorded dispatches), pairs the estimate assisted (read back from the GPU, some frames late), and the evidence
     // counter of VFG's GPU shot-change test: pairs it called a cut (their generated frames are copies of B).
     std::uint64_t turnAssistPairs = 0, turnAssistFrames = 0, turnAssisted = 0, vfgGpuCuts = 0;
+    // Package 19 stream "motion": pairs Detail restore prepared and generated frames it restored (CPU counters of recorded
+    // dispatches); the GPU samples in this window of the span it adds in front of the first generated frame (the pair's
+    // preparation + frame 1, GpuStage::DetailFirst) and the P95 of that span and of the second frame's stage (Detail2), ms,
+    // recent samples. Neither alone is "the whole cost": the first is what the first generated frame waits for.
+    std::uint64_t detailPairs = 0, detailFrames = 0, detailSamples = 0;
+    double detailFirstGpuMs = 0, detailSecondGpuMs = 0;
     std::array<double, 4> vfgSubframeMs{};   // GPU time per generated-frame position (Fg1..Fg4 stages, P95 of the stage's recent samples, ms)
     std::array<std::uint64_t, 4> vfgSubframeSamples{};   // GPU samples of those stages IN THIS WINDOW (review 2 SHOULD 5: the evidence)
     double flowGpuMs = 0;                    // optical-flow stage GPU P95 of recent samples
@@ -297,10 +307,22 @@ inline PushEffectRows pushSettingsEffect(const PushEffectFacts& f) {
         const bool ran = f.turnAssistPairs > 0 && f.turnAssistFrames > 0 && f.turnAssisted > 0;
         if (!asked || !fg) why = PushEffectWhy::Off;
         else if (!f.playing) why = PushEffectWhy::NotPlaying;
-        else if (f.turnAssistState == 2) why = PushEffectWhy::Unavailable;
+        else if (f.turnAssistState == 2 || f.turnAssistState == 4) why = PushEffectWhy::Unavailable;   // 4: Package 19 T7
         else if (f.turnAssistState == 3) why = PushEffectWhy::OtherMethod;
         else if (!ran) why = PushEffectWhy::Unknown;
         set(PushEffectSetting::TurnAssist, asked, why, fg && f.playing && f.turnAssistState == 1 && ran);
+    }
+    {   // Package 19 stream "motion": requested = the switch; applied = its passes exist (state 1); executing = pairs were
+        // prepared, frames went through its passes AND the GPU timed them in this window.
+        PushEffectWhy why = PushEffectWhy::Running;
+        const bool asked = f.detailRestoreState != 0;
+        const bool ran = f.detailPairs > 0 && f.detailFrames > 0 && f.detailSamples > 0;
+        if (!asked || !fg) why = PushEffectWhy::Off;
+        else if (!f.playing) why = PushEffectWhy::NotPlaying;
+        else if (f.detailRestoreState == 2) why = PushEffectWhy::Unavailable;
+        else if (f.detailRestoreState == 3) why = PushEffectWhy::OtherMethod;
+        else if (!ran) why = PushEffectWhy::Unknown;
+        set(PushEffectSetting::DetailRestore, asked, why, fg && f.playing && f.detailRestoreState == 1 && ran);
     }
     {
         bool timed = f.executingMultiplier >= 2;
@@ -419,6 +441,7 @@ inline PushEffectFacts pushEffectForDisplay(const PushEffectFacts& current, cons
     f.hudLockComposes = completed.hudLockComposes; f.hudGuardComposes = completed.hudGuardComposes; f.vfgFastPairs = completed.vfgFastPairs;
     f.turnAssistPairs = completed.turnAssistPairs; f.turnAssistFrames = completed.turnAssistFrames; f.turnAssisted = completed.turnAssisted;
     f.vfgGpuCuts = completed.vfgGpuCuts;
+    f.detailPairs = completed.detailPairs; f.detailFrames = completed.detailFrames; f.detailSamples = completed.detailSamples;
     f.vfgSubframeSamples = completed.vfgSubframeSamples; f.flowSamples = completed.flowSamples; f.enhanceSamples = completed.enhanceSamples;
     return f;
 }
@@ -493,11 +516,15 @@ inline std::string pushSettingsEffectLine(const PushEffectFacts& f, std::string_
     s += " turnAssistState=" + std::to_string(f.turnAssistState) + " turnAssistPairs=" + std::to_string(f.turnAssistPairs) +
          " turnAssistFrames=" + std::to_string(f.turnAssistFrames) + " turnAssisted=" + std::to_string(f.turnAssisted);
     s += " vfgGpuCuts=" + std::to_string(f.vfgGpuCuts);
+    s += " detailRestoreState=" + std::to_string(f.detailRestoreState) + " detailPairs=" + std::to_string(f.detailPairs) +
+         " detailFrames=" + std::to_string(f.detailFrames) + " detailSamples=" + std::to_string(f.detailSamples);
+    num("detailFirstGpuP95Ms", f.detailFirstGpuMs, 3);
+    num("detailSecondGpuP95Ms", f.detailSecondGpuMs, 3);
     s += " driverVrr=" + std::to_string(f.driverVrr) + " revision=" + std::to_string(f.revision);
     s += std::string(" lowDelayActive=") + (f.lowDelayActive ? "1" : "0");
     s += " enhanceSize=" + std::to_string(f.enhanceWidth) + "x" + std::to_string(f.enhanceHeight) +
          " outputSize=" + std::to_string(f.outputWidth) + "x" + std::to_string(f.outputHeight);
-    s += " (asked/measured per setting with the reason: run = measured in the window (frames presented, GPU time, dispatch counter or the driver's answer), unknown = asked, not measured; window about 10 s; vfgModelsAsSet from the quality level; turnAssist: state 1 = its passes exist, pairs = offered to the estimate, frames = put-back passes recorded (the GPU skips them for pairs that are not assisted), assisted = pairs whose common shift was taken out (read back a few frames late); vfgGpuCuts = pairs VFG's GPU shot-change test called a cut in the window: their generated frames are copies; evidence only)";
+    s += " (asked/measured per setting with the reason: run = measured in the window (frames presented, GPU time, dispatch counter or the driver's answer), unknown = asked, not measured; window about 10 s; vfgModelsAsSet from the quality level; turnAssist: state 1 = its passes exist, pairs = offered to the estimate, frames = put-back passes recorded (the GPU skips them for pairs that are not assisted), assisted = pairs whose common shift was taken out (read back a few frames late); vfgGpuCuts = pairs VFG's GPU shot-change test called a cut in the window: their generated frames are copies; evidence only; detailRestore: state 1 = its passes exist, pairs / frames = dispatches recorded, samples = GPU samples of the span it adds in front of the first generated frame (the pair's preparation and frame 1 together), detailFirstGpuP95Ms = that span's P95, detailSecondGpuP95Ms = the second generated frame's)";
     return s;
 }
 
@@ -521,6 +548,25 @@ private:
     std::int64_t periodMs_ = 10000, next_ = 0;
     std::uint64_t revision_ = 0, presentation_ = 0;
     bool started_ = false;
+};
+
+// Package 19 (review 1 S1): the settings the next "[settings] Applied ... changed=[...]" line compares against. A rebuild's
+// line waits for the first frame processed after it (pending); a live change (no rebuild) moves the base so that a later
+// rebuild's line names only what changed since, but not while a rebuild's line is pending: that line would then hide the
+// rebuild's own fields. It may repeat the live field (which has its own "[settings] live ..." line); it never drops one.
+template <class Settings>
+struct PushAppliedBase {
+    std::optional<Settings> base;   // none: the line says "first"
+    bool pending = false, rebuilt = false;
+    void transaction(bool rebuild) { pending = true; rebuilt = rebuild; }
+    void live(const Settings& now) { if (!pending) base = now; }
+    struct Due { std::optional<Settings> base; bool rebuilt = false; };
+    // The line is written now: what it compares against and whether its transaction rebuilt the graph.
+    Due applied(const Settings& now) {
+        Due due{base, rebuilt};
+        base = now; pending = rebuilt = false;
+        return due;
+    }
 };
 
 }  // namespace veyra::engine

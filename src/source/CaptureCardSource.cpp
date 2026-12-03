@@ -24,6 +24,7 @@
 #include "veyra/pipeline/ColorMetadata.h"
 #include "veyra/Log.h"
 #include "veyra/engine/PushCaptureStall.h"
+#include "veyra/engine/PushGapEvidence.h"
 #include "veyra/source/PushStallWitnessWin.h"
 #include "veyra/sink/AudioFormat.h"
 #include "veyra/sink/BitstreamAudio.h"
@@ -361,6 +362,16 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
     int64_t nominalDuration100ns=0;pipeline::Rational pendingDuration=pipeline::Rational::unknown();
     engine::PushCaptureStall captureStall;   // stream "s10-display": [capture-stall] (callback thread only)
     bool witnessHeld=false;                  // stream "s10-stall": this source holds the stall witness running
+    std::uint64_t lastExitCycles=0;          // stream "s14-present": the capture thread's cycles when the last callback returned
+    int gapAudioBinding=-1;                  // stream "s14-present": what the capture audio is (PushGapEvidence.h pushGapAudioSourceName)
+    long droppedAtStart=-1;                  // stream "s14-present": the driver's own dropped-frame count after Run (-1 none)
+    // The driver's own dropped-frame count (IAMDroppedFrames on the capture pin, else the filter), read on the thread that
+    // starts and closes the graph (review 1 S2: never on the capture callback or the witness's threads). -1: none.
+    long readDroppedFrames(){
+        Microsoft::WRL::ComPtr<IAMDroppedFrames> d;
+        if(!(config&&SUCCEEDED(config.As(&d)))&&!(device&&SUCCEEDED(device.As(&d))))return -1;
+        long n=0;return SUCCEEDED(d->GetNumDropped(&n))?n:-1;
+    }
     uint64_t received=0,dropped=0,lastDrop=0,sequence=0;
     uint64_t discontinuitySamples=0;
     CaptureDriverDiscontinuity driverDiscontinuity;
@@ -797,6 +808,31 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
         if(enqueued)decodeWake.notify_one();
         if(frameEvent)SetEvent(frameEvent);
         if(timingSequence&&(timingSequence%120==0||lockWaitMs>5))log::info("capture-callback",std::format("source={} entryToLockMs={:.3f} entryToCopiedMs={:.3f} bytes={} compressed={} arrivalDeltaMs={:.3f} ptsDeltaMs={:.3f} sampleDurationMs={:.3f} (callback cost, not display latency)",timingSequence,lockWaitMs,(copied100ns-std::chrono::duration_cast<std::chrono::nanoseconds>(arrival.time_since_epoch()).count()/100)/10000.0,sample->GetActualDataLength(),compressedPath,arrivalDeltaMs,ptsDeltaMs,sampleTime?double(sampleEnd-sampleStart)/10000:-1));
+        if(timingSequence&&cyclesAtEntry){   // stream "s14-present" (PushGapEvidence.h): the picture's 64 x 36 luma points, the sample's flags
+            const double nominalMs=nominalDuration100ns>0?double(nominalDuration100ns)/10000.0:info.averageFps>1?1000.0/info.averageFps:0.0;
+            std::uint32_t flags=sample->IsDiscontinuity()==S_OK?1u:0u;
+            if(nominalMs>0&&arrivalDeltaMs>2.5*nominalMs){   // a gap: the sample's own properties too (rare)
+                ComPtr<IMediaSample2> properties;AM_SAMPLE2_PROPERTIES values{};values.cbData=sizeof(values);
+                if(SUCCEEDED(sample->QueryInterface(IID_PPV_ARGS(&properties)))&&SUCCEEDED(properties->GetProperties(sizeof(values),reinterpret_cast<BYTE*>(&values))))
+                    flags|=(values.dwSampleFlags&0xFFFFFFu)<<8;
+            }
+            const std::uint64_t between=lastExitCycles&&cyclesAtEntry>lastExitCycles?cyclesAtEntry-lastExitCycles:0;
+            const auto* upload=staged&&stagedOk?pipeline::captureUploadFrame(staged):nullptr;
+            // Review 1 S9: the luma byte of one plane-0 pixel by packing (YUY2 / YVYU luma first, UYVY second, P010 / P016
+            // the high byte of a little-endian word); RGB and v210 have no luma byte: no thumbnail.
+            const unsigned lumaByte=layout.packing==CapturePacking::Nv12||layout.packing==CapturePacking::Nv21||layout.packing==CapturePacking::I420||
+                                    layout.packing==CapturePacking::Yv12||layout.packing==CapturePacking::Yuy2||layout.packing==CapturePacking::Yvyu?0u:
+                                    layout.packing==CapturePacking::Uyvy||layout.packing==CapturePacking::P010||layout.packing==CapturePacking::P016?1u:99u;
+            if(upload&&upload->proxyValid&&lumaByte<upload->pixelBytes&&upload->pixelBytes<=2)
+                stall_witness::onThumb(upload->proxy+lumaByte,size_t(upload->proxyPitch()),upload->pixelBytes,timingSequence,flags,between);
+            else if(valid&&!compressedPath&&(layout.packing==CapturePacking::Nv12||layout.packing==CapturePacking::P010)&&layout.width>=64&&layout.height>=36&&layout.stride&&
+                    size_t(sample->GetActualDataLength())>=size_t(layout.stride)*layout.height){
+                std::array<std::uint8_t,64*36> points{};const unsigned bytes=layout.packing==CapturePacking::P010?2u:1u;
+                for(unsigned y=0;y<36;++y){const auto* row=data+size_t(y*layout.height/36)*layout.stride;
+                    for(unsigned x=0;x<64;++x)points[y*64+x]=row[size_t(x*layout.width/64)*bytes+(bytes-1)];}
+                stall_witness::onThumb(points.data(),64,1,timingSequence,flags,between);
+            }
+        }
         if(timingSequence){   // stream "s10-display" hook: [capture-stall] when a callback comes more than 3 intervals late (always on, rare)
             const double intervalMs=nominalDuration100ns>0?double(nominalDuration100ns)/10000.0:info.averageFps>1?1000.0/info.averageFps:0.0;
             if(const auto stall=captureStall.observe(arrivalDeltaMs,ptsDeltaMs,double(copied100ns-std::chrono::duration_cast<std::chrono::nanoseconds>(arrival.time_since_epoch()).count()/100)/10000.0,intervalMs,timingSequence))log::info("capture-stall",*stall);
@@ -805,7 +841,9 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
                 cyclesAtCopied>cyclesAtEntry?cyclesAtCopied-cyclesAtEntry:0,intervalMs,timingSequence,static_cast<std::uint64_t>(sample->GetActualDataLength()));
         }
         if(log::verboseFrameLogs()&&timingSequence)log::info("capture-ingress-sample",std::format("source={} arrival={} copied={} compressed={}",timingSequence,std::chrono::duration_cast<std::chrono::nanoseconds>(arrival.time_since_epoch()).count()/100,copied100ns,compressedPath));
-        wake.notify_one();return S_OK;
+        wake.notify_one();
+        if(cyclesAtEntry)lastExitCycles=stall_witness::threadCycles();   // stream "s14-present": the thread's cycles between callbacks
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE BufferCB(double,BYTE*,long)override{return E_NOTIMPL;}
 };
@@ -852,16 +890,27 @@ std::vector<CaptureFormat> enumerateFormats(IAMStreamConfig* config,bool preferD
         if(SUCCEEDED(hr)&&current)currentKey=captureFormatIdentity(*current);
         log::info("capture-default-format",std::format("GetFormat hr=0x{:08X} key={} configurationOnly=1 notSignalDetection=1",uint32_t(hr),narrowForLog(currentKey)));}
     std::unordered_set<std::wstring> keys;
+    std::string tenBitFormats;   // stream "s14-present" (T9): the 10-bit formats, for the discovery line
     for(size_t capabilityIndex=0;capabilityIndex<discovered.types.size();++capabilityIndex){
         const auto& capability=discovered.types[capabilityIndex];
         const auto header=dshow::captureVideoHeader(*capability.media);
         const auto originalWidth=header.bitmap->biWidth>0?unsigned(header.bitmap->biWidth):0;
         const auto originalHeight=std::abs(int64_t(header.bitmap->biHeight));
         const auto sizes=captureCandidateSizes(capability.range,originalWidth,originalHeight<=16384?unsigned(originalHeight):0,hints);
-        log::info("capture-formats",std::format("cap={} origin={} template={}x{} interval={} range={}x{}..{}x{} step={},{} intervals={}..{} sizeCandidates={}",
+        // Stream "s14-present" (T9): every format's pixel format, so a log says whether the card offers a 10-bit format
+        // (P010: the native HDR path, ElgatoHdrControl) and at which size and rate.
+        const GUID& subtype=capability.media->subtype;
+        const auto packing=capturePacking(subtype);
+        std::wstring pixelName=capturePixelName(subtype);
+        if(pixelName.rfind(L"未知格式",0)==0)pixelName=std::format(L"unknown-0x{:08X}",unsigned(subtype.Data1));
+        const bool tenBit=packing==CapturePacking::P010||packing==CapturePacking::P016||packing==CapturePacking::V210||packing==CapturePacking::Rgb10xLE;
+        log::info("capture-formats",std::format("cap={} origin={} template={}x{} interval={} range={}x{}..{}x{} step={},{} intervals={}..{} sizeCandidates={} pixel={} fourcc=0x{:08X} bits={} tenBit={}",
             capability.nativeIndex,capability.origin==dshow::CaptureTypeOrigin::StreamCaps?"StreamCaps":"EnumMediaTypes",header.bitmap->biWidth,header.bitmap->biHeight,*header.interval,
             capability.range.minWidth,capability.range.minHeight,capability.range.maxWidth,capability.range.maxHeight,capability.range.stepX,capability.range.stepY,
-            capability.range.minInterval,capability.range.maxInterval,sizes.size()));
+            capability.range.minInterval,capability.range.maxInterval,sizes.size(),narrowForLog(pixelName),unsigned(subtype.Data1),header.bitmap->biBitCount,tenBit?1:0));
+        if(tenBit&&tenBitFormats.size()<512)
+            tenBitFormats+=std::format("{}cap{}:{}:{}x{}@{:.2f}",tenBitFormats.empty()?"":",",capability.nativeIndex,narrowForLog(pixelName),
+                                       header.bitmap->biWidth,std::abs(int64_t(header.bitmap->biHeight)),*header.interval>0?1e7/double(*header.interval):0.0);
         for(auto [width,height]:sizes){
             std::vector<int64_t> discrete;
             if(capability.origin==dshow::CaptureTypeOrigin::StreamCaps){
@@ -900,8 +949,10 @@ std::vector<CaptureFormat> enumerateFormats(IAMStreamConfig* config,bool preferD
         }
         if(out.size()>=131072)break;
     }
-    log::info("capture-formats",std::format("discovery hr=0x{:08X} raw={} failed={} rejected={} fallback={} concrete={}",
-        uint32_t(discovered.result),discovered.advertised,discovered.failed,query?query->rejected:discovered.rejected,discovered.fallback,out.size()));
+    log::info("capture-formats",std::format("discovery hr=0x{:08X} raw={} failed={} rejected={} fallback={} concrete={} tenBitFormats={} "
+        "(tenBitFormats: the formats with 10-bit samples, cap:pixel:size@fps; P010 takes the native HDR path, without RTX Video HDR)",
+        uint32_t(discovered.result),discovered.advertised,discovered.failed,query?query->rejected:discovered.rejected,discovered.fallback,out.size(),
+        tenBitFormats.empty()?std::string("none"):tenBitFormats));
     if(query&&out.empty()&&SUCCEEDED(query->code)&&query->advertised){query->code=VFW_E_INVALIDMEDIATYPE;query->stage=L"Parse video capabilities";}
     std::stable_sort(out.begin(),out.end(),[](const CaptureFormat& a,const CaptureFormat& b){return a.driverCurrent!=b.driverCurrent?a.driverCurrent:a.rank<b.rank;});
     if(saved)*saved=std::move(discovered);
@@ -1315,9 +1366,11 @@ bool CaptureCardSource::configure(const SourceOpenDesc& desc){close();error_.cle
     if(p.info.color.isHdrPath())log::info("capture-color",std::format("HDR input transfer={} matrix={} assumed={} primaries={} assumed={}",int(p.info.color.transfer),int(p.info.color.matrix),p.info.color.matrixAssumed,int(p.info.color.primaries),p.info.color.primariesAssumed));
     p.nominalDuration100ns=p.layout.duration;
     log::info("capture-color",std::format("format={} stride={} rowBytes={} bytes={} bottomUp={} matrix={} assumed={} range={} assumed={} workingTransfer={} assumed={} (explicit transfer contract)",int(p.layout.format),p.layout.stride,p.layout.rowBytes,p.layout.sampleBytes,p.layout.bottomUp,int(p.info.color.matrix),p.info.color.matrixAssumed,int(p.info.color.range),p.info.color.rangeAssumed,int(p.info.color.transfer),p.info.color.transferAssumed));
+    p.gapAudioBinding=0;   // stream "s14-present": none unless set below
     if(captureAudioIsWasapi(audio)){
         p.wasapi=std::make_unique<WasapiAudioInput>();
         if(!p.wasapi->configure(selection.audioPath,selection.audio==kCaptureAudioVirtualSpeaker)){p.wasapi.reset();p.audioError=L"WASAPI 音频端点ID无效；视频继续运行";}
+        if(p.wasapi)p.gapAudioBinding=selection.audio==kCaptureAudioVirtualSpeaker?3:2;
         log::info("capture-audio",selection.audio==kCaptureAudioVirtualSpeaker ? "binding=virtual-speaker loopback=1 explicitEndpoint=1" : "binding=wasapi shared=1 explicitEndpoint=1 videoClock=ingress-host-estimate");
     }else if(audio!=kCaptureAudioDisabled){
         std::wstring wantedName,wantedPath;
@@ -1347,6 +1400,7 @@ bool CaptureCardSource::configure(const SourceOpenDesc& desc){close();error_.cle
             if(useVendor)audioReady=connectVendorAudio(wantedName,wantedName,wantedPath);
             if(!audioReady)audioReady=connectDirectShowAudio(desc);
         }
+        if(audioReady)p.gapAudioBinding=audio==kCaptureAudioFromVideoDevice?1:4;   // stream "s14-present"
         if(!audioReady){
             p.audioError=L"采集音频设备或 PCM 格式不可用；视频继续运行";
             log::warn("capture-audio","audio connection unavailable; retaining video capture");
@@ -1884,7 +1938,31 @@ bool CaptureCardSource::start(){
          if(!p.referenceClock)fg->SetDefaultSyncSource();
          if(SUCCEEDED(mf->GetSyncSource(&p.ageClock))&&p.ageClock&&FAILED(p.ageClock->GetTime(&p.runReference)))p.runReference=0;}}
     p.lastFrame=Impl::Clock::now();const auto hr=p.control->Run();p.info.opened=SUCCEEDED(hr);
-    if(p.info.opened&&!p.witnessHeld){stall_witness::acquire();p.witnessHeld=true;}   // stream "s10-stall"
+    if(p.info.opened&&!p.witnessHeld){stall_witness::acquire();p.witnessHeld=true;   // stream "s10-stall"
+        // Stream "s14-present" (PushGapEvidence.h): the picture's width and the driver's dropped-frame counter for the gap
+        // evidence (the capture pin, else the filter), and once which output pins the device offers (a metadata pin would
+        // carry the card's own timestamps; this DirectShow path does not read it).
+        stall_witness::setCaptureWidth(p.layout.width);stall_witness::setAudioBinding(p.gapAudioBinding);p.lastExitCycles=0;
+        p.droppedAtStart=p.readDroppedFrames();const bool droppedCounter=p.droppedAtStart>=0;
+        unsigned outputs=0,video=0,audio=0,other=0;std::string otherTypes;
+        ComPtr<IEnumPins> pins;
+        if(p.device&&SUCCEEDED(p.device->EnumPins(&pins))){
+            for(ComPtr<IPin> pin;pins->Next(1,&pin,nullptr)==S_OK;pin.Reset()){
+                PIN_DIRECTION direction=PINDIR_INPUT;if(FAILED(pin->QueryDirection(&direction))||direction!=PINDIR_OUTPUT)continue;
+                ++outputs;GUID major=GUID_NULL;
+                ComPtr<IEnumMediaTypes> types;AM_MEDIA_TYPE* first=nullptr;
+                if(SUCCEEDED(pin->EnumMediaTypes(&types))&&types->Next(1,&first,nullptr)==S_OK&&first){major=first->majortype;freeType(first);}
+                if(major==MEDIATYPE_Video)++video;else if(major==MEDIATYPE_Audio)++audio;
+                else{++other;if(otherTypes.size()<200)otherTypes+=std::format("{}{:08X}",otherTypes.empty()?"":",",unsigned(major.Data1));}
+            }
+        }
+        log::info("capture-gap-cause",std::format("source pins outputs={} video={} audio={} other={} otherMajor={} droppedFramesCounter={} droppedAtStart={} width={} audioSource={} "
+            "(stream s14-present: the device's output pins once per connect: a metadata pin, which could carry the card's own payload "
+            "timestamps, would show as other; this DirectShow path does not read such timestamps. audioSource = the capture audio the "
+            "gap lines compare with: card = the video device's own audio pin, endpoint = a sound endpoint chosen in PushFPS (the card's "
+            "own or another device), loopback = the PC's speakers, other-device = another capture device, none)",
+            outputs,video,audio,other,otherTypes.empty()?"none":otherTypes,droppedCounter?1:0,p.droppedAtStart,p.layout.width,engine::pushGapAudioSourceName(p.gapAudioBinding)));
+    }
     if(p.vendorDelivering)p.vendorDelivering->store(p.info.opened);
     if(p.info.opened&&p.wasapi&&!p.wasapi->start())p.audioError=L"WASAPI 音频启动失败；视频继续运行";
     if(p.info.opened&&p.magewellWanted){
@@ -2067,6 +2145,14 @@ void CaptureCardSource::close()noexcept{
     // Native stop detaches and joins callbacks before freeing mailbox/audio.
     if(p.decklink){p.decklink->stop();p.decklink.reset();}
     p.magewellDelivering=false;
+    if(p.witnessHeld){   // stream "s14-present": the driver's count over this connect, before the graph stops and the witness ends
+        const long end=p.readDroppedFrames();
+        const long long over=end>=0&&p.droppedAtStart>=0?static_cast<long long>(end)-p.droppedAtStart:-1;
+        stall_witness::setDriverDropped(over);
+        log::info("capture-gap-cause",std::format("source closed driverDroppedOverConnect={} (the driver's own dropped-frame count from start to close, "
+            "read on the source's own thread; -1: the driver offers none)",over));
+        p.droppedAtStart=-1;
+    }
     if(p.magewell){p.magewell->stop();p.magewell.reset();}if(p.control){const HRESULT hr=p.control->Stop();if(FAILED(hr))log::error("capture-close",std::format("Stop failed hr=0x{:08X}; releasing graph",uint32_t(hr)));}if(p.grab){const HRESULT hr=p.grab->SetCallback(nullptr,0);if(FAILED(hr))log::error("capture-close",std::format("detach callback hr=0x{:08X}",uint32_t(hr)));}
     if(p.wasapi)p.wasapi->stop();p.wasapi.reset();
     p.elgatoHdr.reset();

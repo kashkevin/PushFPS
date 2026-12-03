@@ -17,6 +17,7 @@
 #include "veyra/engine/PushFgHealth.h"
 #include "veyra/engine/PushOnScreenCadence.h"
 #include "veyra/engine/PushPhaseLock.h"
+#include "veyra/engine/PushComposedHold.h"
 #include "veyra/engine/PushFrameProbe.h"
 #include "veyra/engine/PushDownscale.h"
 #include <string>
@@ -98,16 +99,28 @@ public:
     // frame is presented at: its deadline, or an earlier slot `offset` after a vblank of the display's own clock. Never later
     // than the deadline. outputInterval100ns: the content interval / multiplier. Owner thread.
     int64_t phaseLockDue(int64_t deadline100ns,int64_t now100ns,double outputInterval100ns);
-    bool phaseLockSwitch()const{return phaseLockSwitch_;}
+    // True with the experiment switch, and (Package 19 B1, engine/PushComposedHold.h) while the hold on a composed fixed
+    // refresh is in its trial or kept: then the lock runs at PushComposedHold::kOffsetMs after the vblank.
+    bool phaseLockSwitch()const{return phaseLockSwitch_||composedHold_.lock();}
     // The frame just presented went out advanceMs before its own deadline (review 1 MUST 2: moves are counted here, at the Present).
-    void phaseLockPresented(double advanceMs){if(phaseLockSwitch_)onScreen_.phaseLockPresented(advanceMs);}
+    void phaseLockPresented(double advanceMs){if(phaseLockSwitch())onScreen_.phaseLockPresented(advanceMs);}
+    // Package 19 B2: this paced Present measured against the other deadline-margin cap ([cadence] lateOver1msAtOtherCap):
+    // shiftMs = how much later its deadlines would be there (negative: earlier).
+    void lateAtOldCap(double lateMs,double readyLateMs,double shiftMs){onScreen_.lateAtOldCap(lateMs,readyLateMs,shiftMs);}
+    void setOtherMarginCapMs(double ms){otherMarginCapMs_=ms;}
+    // Package 19 B1: a generated frame was dropped because it waited too long for display capacity (the hold's trial counts it).
+    void capacityDropped(){++holdCapacityDrops_;}
+    // Package 19 B1: the engine's delay readout of the last second (callback -> real frame's Present returned), for the
+    // composed hold's whole-way test (PushComposedHold::kTotalSlackMs).
+    void noteDelayReadout(double ms){if(ms>0&&ms<1000){holdReadoutSum_+=ms;++holdReadoutSeconds_;}}
     bool waitPresentationReady(unsigned ms){return sink_.waitPresentationReady(ms);}
     uint64_t beginReflex(){const auto id=reflexInputFrame_;reflexInputFrame_=0;reflex_.renderStart(id);return id;}
     void endReflex(uint64_t id){reflex_.renderEnd(id);}
     void cancelReflexInput(){if(reflexInputFrame_)reflex_.mark(reflexInputFrame_,1);reflexInputFrame_=0;}
     void reflexFrame(uint64_t id){reflexFrame_=id;}
     // Stream "s12-pace" (review 2 SHOULD 4): the next presented frame's subframe (0 real) and its group's frame count.
-    void frameInfo(unsigned subframe,unsigned groupFrames){probeSubframe_=subframe;probeGroupFrames_=groupFrames;}
+    // Package 19 B1: outputInterval100ns, the content interval / multiplier of that group (the Present spacing wanted).
+    void frameInfo(unsigned subframe,unsigned groupFrames,double outputInterval100ns=0){probeSubframe_=subframe;probeGroupFrames_=groupFrames;if(outputInterval100ns>0)holdOutputInterval100ns_=outputInterval100ns;}
     // True while XeSS owns Present: the low-latency queue and the output
     // cap cannot reach provider-generated frames, so the UI greys them out.
     bool providerOwnedPresentation()const{return providerOwnedPresentation_;}
@@ -238,6 +251,17 @@ private:
     PushOnScreenCadence::Summary lastOnScreen_{};
     bool phaseLockSwitch_=false;double phaseLockOffsetMs_=kPushPhaseLockDefaultOffsetMs;const char* phaseLockRefusalLogged_=nullptr;int64_t phaseLockCounted_=0;int foreground_=-1;
     void observeOnScreen(bool generated);
+    // Package 19 (stream "s14-present", B1; engine/PushComposedHold.h): the hold on a composed fixed refresh. Owner thread.
+    PushComposedHold composedHold_;
+    bool composedHoldSwitch_=false;   // not rolled back (VEYRA_TEST_RP_LEGACY_COMPOSED_HOLD); read once
+    double otherMarginCapMs_=1.5;     // Package 19 B2: the cap [cadence] lateOver1msAtOtherCap compares with
+    int holdCovers_=-1;               // PushFPS's window covers its monitor (1), not (0), unknown (-1): the 250 ms watch
+    double holdOutputInterval100ns_=0;
+    uint64_t holdCapacityDrops_=0;    // generated frames dropped for display capacity, this [cadence] window
+    double holdToScreenSum_=0;unsigned holdToScreenSeconds_=0;   // per-second Present -> vblank medians of this window
+    double holdReadoutSum_=0;unsigned holdReadoutSeconds_=0;     // per-second delay readouts of this window
+    void applyComposedHold();         // before every Present: the sync interval it asks for
+    void judgeComposedHold(const PushOnScreenCadence::Summary& s,const PushCadenceContext& c,double nowMs);   // every [cadence] window
     // Stream "s12-pace" (review 2 MUST 3): the windows-above walk on its own thread; the presenter reads only these atomics.
     void startAboveWatch();
     void stopAboveWatch();

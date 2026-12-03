@@ -50,7 +50,8 @@ uint32_t mille(float v) { return uint32_t(std::floor(double(v) * 1000.0 + 0.5));
 const char* PushHudTimer::name(unsigned pass) {
     static const char* const names[kPasses] = {"copy", "guardMask", "guardClean", "lockUpdate", "plan", "lockCompose1", "lockCompose2", "lockCompose3",
                                                "guardCompose1", "guardCompose2", "guardCompose3", "guardVote",
-                                               "evidenceReal", "evidenceRaw1", "evidenceShown1"};
+                                               "evidenceReal", "evidenceRaw1", "evidenceShown1",
+                                               "aimFind", "aimFill", "aimRestore1", "aimRestore2", "aimRestore3", "aimRecord"};
     return pass < kPasses ? names[pass] : "?";
 }
 

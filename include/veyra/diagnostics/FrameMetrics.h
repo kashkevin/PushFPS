@@ -25,11 +25,21 @@ enum class GpuStage { Color, Sr, Flow, Nr, Residual, Fg1, Fg2, Fg3, Fg4, Fg5, Fg
     BaseCopy,    // the 1:1 copy (or plain resize) of the source-size result into the work texture
     FinalWrite,  // the working picture written into the real frame (output encode)
     FgRun1, FgRun2,   // VFG: the end of our list -> the start of the list that copies the generated frame back
+    // PushFPS Package 19 (stream "motion"), appended: Detail restore (pipeline/PushDetailPass.h) after NVIDIA VFG, in the
+    // list that copies a generated frame back: the pair's motion (with frame 1), frames 1 and 2 (inside Fg1 / Fg2), and
+    // DetailFirst: everything it adds in front of the first generated frame, one span from DetailPair's start to Detail1's
+    // end (its P95 is the first frame's cost; a P95 plus a P95 is not the P95 of the sum).
+    DetailPair, Detail1, Detail2, DetailFirst,
+    // PushFPS Package 19 (stream "s14-present", review 1 S5): the VFG shot-change pass alone (with the flash rule's ring), inside
+    // VfgCapture, in front of the first generated frame. Appended after stream "motion"'s stages (52): every earlier number is unchanged.
+    ShotChange,
     Count };
 static_assert(unsigned(GpuStage::Fg5)-unsigned(GpuStage::Fg1)==4);
 static_assert(unsigned(GpuStage::FgBatch)>unsigned(GpuStage::Fg7));
 static_assert(unsigned(GpuStage::Count)<=64,"GpuTimer keeps one mask bit per stage");
 static_assert(unsigned(GpuStage::NrReduce3)-unsigned(GpuStage::NrReduce0)==3&&unsigned(GpuStage::FgRun2)-unsigned(GpuStage::FgRun1)==1);
+static_assert(unsigned(GpuStage::DetailPair)==48&&unsigned(GpuStage::Detail2)==50&&unsigned(GpuStage::DetailFirst)==51,"engine/PushFgHealth.h kPushHealthStages names these numbers");
+static_assert(unsigned(GpuStage::ShotChange)==52,"stream s14-present's stage follows stream motion's (merge of Package 19)");
 inline constexpr unsigned kTimedNrLayers=4,kTimedColorNodes=6,kTimedAaNodes=2,kTimedBeautyNodes=6;
 // NR layers are indexed among EXECUTING layers; Color by parameter ordinal.
 constexpr GpuStage nrLayerStage(unsigned layer){return GpuStage(unsigned(GpuStage::NrLayer0)+layer);}

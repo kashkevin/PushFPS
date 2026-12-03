@@ -71,7 +71,8 @@ struct SlipstreamSettings {
 // RESUME_AFTER_DEVICE_LOSS).
 constexpr bool slipstreamPresenceSwitch(std::string_view name) {
     return name == "VEYRA_EXP_RP_ADAPTIVE_PHASE" || name == "VEYRA_EXP_RP_RESUME_AFTER_DEVICE_LOSS" || name.starts_with("VEYRA_TEST_RP_LEGACY_") || name == "VEYRA_TEST_RP_NO_SETTINGS_FILE" ||
-           name == "VEYRA_TEST_RP_LOWDELAY_LEAVE_ON_UNUSABLE";
+           name == "VEYRA_TEST_RP_LOWDELAY_LEAVE_ON_UNUSABLE" || name == "VEYRA_TEST_RP_DEADLINE_MARGIN_15" || name == "VEYRA_TEST_RP_COMPOSED_HOLD" ||
+           name == "VEYRA_TEST_RP_HUD_REFILL";
 }
 
 namespace slipstream_detail {
@@ -247,6 +248,15 @@ inline std::string describeSlipstreamSettings(const SlipstreamSettings& settings
 constexpr bool slipstreamFileMayApply(std::string_view name) {
     if (name.starts_with("VEYRA_TEST_RP_LEGACY_")) return true;   // the original code for one part (rollback)
     if (name == "VEYRA_TEST_RP_LOWDELAY_LEAVE_ON_UNUSABLE") return true;   // "Lower delay": Package 15's first policy (rollback)
+    // Package 19 (stream "s14-present", review 1 M4; the coordinator, 3 Dec): a capture card's 1.5 ms deadline-margin cap is a
+    // test line the owner may write here (LivePairLatency.h capFor); without it every pair keeps Package 18's 1 ms.
+    if (name == "VEYRA_TEST_RP_DEADLINE_MARGIN_15") return true;
+    // Re-check 1 N1 (3 Dec): the hold on a composed fixed refresh is off by default; this test line turns it on
+    // (engine/PushComposedHold.h pushComposedHoldEnabled).
+    if (name == "VEYRA_TEST_RP_COMPOSED_HOLD") return true;
+    // Package 19 (stream "s14-xhair", re-check 1 N1; the coordinator, 3 Dec): the aim refill is off by default; this test
+    // line creates it (pipeline/PushHudAim.h pushHudAimEnabled).
+    if (name == "VEYRA_TEST_RP_HUD_REFILL") return true;
     if (!name.starts_with("VEYRA_EXP_RP_")) return false;         // other VEYRA_TEST_RP_*: test switches, never from the file
     const std::string_view rest = name.substr(13);
     if (rest == "KBM" || rest.starts_with("KBM_") || rest.starts_with("AUDIO_")) return true;

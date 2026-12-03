@@ -287,6 +287,8 @@ TEST(turn_assist_settings_effect_row) {
     CHECK(T::has(line, " vfgGpuCuts=2"));
     f.turnAssistState = 2;   // could not be created on this PC
     CHECK(T::why(pushSettingsEffect(f), PushEffectSetting::TurnAssist) == PushEffectWhy::Unavailable && !T::runs(pushSettingsEffect(f), PushEffectSetting::TurnAssist));
+    f.turnAssistState = 4;   // Package 19 T7: off for the session after refused put-backs (frame generation runs on)
+    CHECK(T::why(pushSettingsEffect(f), PushEffectSetting::TurnAssist) == PushEffectWhy::Unavailable && !T::runs(pushSettingsEffect(f), PushEffectSetting::TurnAssist));
     f.turnAssistState = 3;   // another generator
     CHECK(T::why(pushSettingsEffect(f), PushEffectSetting::TurnAssist) == PushEffectWhy::OtherMethod);
     f.turnAssistState = 1; f.playing = false;
@@ -478,4 +480,28 @@ TEST(turn_assist_fallback_weak_two_peaked_or_still_estimate_is_the_unassisted_pa
     bool engaged = true;
     const auto none = pushTurnDecide(pa, pa, g, false, engaged);
     CHECK(!none.assisted && none.dx == 0 && none.dy == 0 && !engaged && none.reason == PushTurnReason::NoPrevious);
+}
+
+// Package 19 T7: a refused put-back never turns frame generation off. The policy counts refusals of both kinds and asks
+// for Turn assist to be off for the session at the third; the test-only switch alternates the two kinds.
+TEST(turn_assist_refusal_policy_turns_only_turn_assist_off) {
+    using namespace veyra::pipeline;
+    PushTurnRefusals r;
+    CHECK(r.total() == 0);
+    CHECK(!r.add(false));   // refused before the generator ran: that pair is generated as without Turn assist
+    CHECK(!r.add(true));    // refused after it ran: that frame shows B
+    CHECK(r.beforeRun == 1 && r.afterRun == 1 && r.total() == 2);
+    CHECK(r.add(false));    // the third: off for the session
+    CHECK(r.add(true));     // and it stays so
+    CHECK(kPushTurnRefusalsToStop == 3);
+    // Review 1 S4: the graph counts in ONE counter for the process, so a rebuilt graph does not count from zero again.
+    CHECK(&pushTurnRefusalsInProcess() == &pushTurnRefusalsInProcess() && pushTurnRefusalsInProcess().total() == 0);
+    // VEYRA_TEST_TURN_FORCE_REFUSE=2: offered pairs 2, 4, 6, 8 ... refused, alternately before and after the run.
+    CHECK(pushTurnForcedRefusal(1, 2) == 0 && pushTurnForcedRefusal(2, 2) == 1 && pushTurnForcedRefusal(3, 2) == 0);
+    CHECK(pushTurnForcedRefusal(4, 2) == 2 && pushTurnForcedRefusal(6, 2) == 1 && pushTurnForcedRefusal(8, 2) == 2);
+    CHECK(pushTurnForcedRefusal(5, 0) == 0 && pushTurnForcedRefusal(0, 3) == 0 && pushTurnForcedRefusal(3, 1) == 1);
+    // The session switch is one process-wide flag (this test leaves it as it found it).
+    const bool before = pushTurnAssistSessionOff().load();
+    CHECK(&pushTurnAssistSessionOff() == &pushTurnAssistSessionOff());
+    pushTurnAssistSessionOff().store(before);
 }

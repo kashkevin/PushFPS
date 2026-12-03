@@ -28,6 +28,9 @@
 //  - Stream "gpupath" (pipeline/PushGpuPath.h): a second queue waiting for the real frame's own list's fence, submitted
 //    before the graph queue signals it, reads exactly the picture written, as with the pair's last fence; a later list
 //    that writes only the generated frame is not seen by it (gpu-path-real-wait).
+//  - VfgShotChange (stream "s14-present", T8): the generator's GPU pair test turns the end of a flash into no cut exactly
+//    where the CPU's flash rule (core/SceneFlash.h) does, alone, behind the CPU's own cuts, and not at all with the rule off
+//    (shot-change-flash, shot-change-flash-10bit).
 //  - PushFlow (PushFPS's own frame generation, RIFE on DirectML): when VEYRA_PUSHFLOW_TEST_RUNTIME names a
 //    folder holding pushflow\ (the release's runtime), two identical frames give the same picture back,
 //    and a square that moves 16 px lands near the middle at t = 0.5, far closer than a blend of the two
@@ -53,8 +56,10 @@
 #include "veyra/pipeline/PushHudLock.h"
 #include "veyra/pipeline/PushHudGuardPass.h"
 #include "veyra/pipeline/PushHudFastPass.h"
+#include "veyra/pipeline/PushHudAimPass.h"
 #include "veyra/pipeline/PushEvidence.h"
 #include "veyra/pipeline/PushTurnAssistPass.h"
+#include "veyra/pipeline/PushDetailPass.h"   // Package 19 stream "motion"
 #include "veyra/engine/EnhancementSettings.h"   // stream "s13-turn": the switch's default
 #include "../remoteplay/HudGuardScene.h"
 #include "veyra/pipeline/PushCleanPass.h"
@@ -68,6 +73,7 @@
 #include "veyra/engine/PushCanvas.h"
 #include "veyra/engine/PushPresentOverlay.h"
 #include "veyra/pipeline/GpuPassUtils.h"
+#include "veyra/core/SceneCadenceAnalyzer.h"
 
 #include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
@@ -3292,6 +3298,326 @@ void testTurnAssistFullSize(Gpu& gpu) {
     check(!gpu.debugErrors(), tag + ": no D3D12 debug-layer error");
 }
 
+// Package 19 stream "motion": Detail restore (pipeline/PushDetailPass.h) against its CPU reference (pipeline/PushDetail.h)
+// on synthetic scenes of the kind tests/remoteplay/DetailTests.inc uses: a textured plane panned between real frames that
+// carry their own grain, generated frames that are the right picture but soft. 296 x 136 (not a multiple of the tile or
+// the work group: partial tiles and groups at the right and bottom), the centre box and a HUD plan with both channels
+// (HUD Guard's bits, Live HUD Lock's weight). Per generated frame (1/3 and 2/3 of 3X) the GPU's output equals the
+// reference word for word, SDR and HDR10 (layers, refined field and the pair's gate included: the reference makes them
+// the same way); protected pixels keep the generated frame's words; a real frame's pyramid and layer are made once (A
+// reused from the previous pair's B, with the plan in force when it was made) and never reused after its buffer took a
+// new frame, for an aligned B or after the switch was off (forget); a pair not prepared records nothing. SIMULATED
+// scenes: the rules and the bit-exactness, nothing about NVIDIA's frames or his game.
+namespace detail_gpu {
+inline double lattice(double x, double y, int cell, uint32_t seed) {
+    const double fx = std::floor(x / cell), fy = std::floor(y / cell);
+    const double tx = x / cell - fx, ty = y / cell - fy;
+    const auto at = [&](int dx, int dy) { return double(turn_gpu::hash2(int(fx) + dx, int(fy) + dy, seed) & 0xFFFF) / 65535.0; };
+    const double top = at(0, 0) + (at(1, 0) - at(0, 0)) * tx, bottom = at(0, 1) + (at(1, 1) - at(0, 1)) * tx;
+    return top + (bottom - top) * ty;
+}
+// The plane in 10-bit codes: shapes of 48 px, texture of 6 px.
+inline double scene(double x, double y) { return 200.0 + 500.0 * lattice(x, y, 48, 1) + 160.0 * lattice(x, y, 6, 4); }
+}  // namespace detail_gpu
+
+void testDetailRestore(Gpu& gpu, bool tenBit) {
+    using namespace detail_gpu;
+    constexpr uint32_t W = 296, H = 136;
+    const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const std::string tag = tenBit ? "detail restore hdr10" : "detail restore";
+    auto* device = gpu.device.Get();
+    const uint32_t pitch = (W * 4 + 255) & ~255u, pitchWords = pitch / 4;   // as VfgBackend's footprint
+    const uint64_t bytes = uint64_t(pitch) * H;
+    gpu.debugErrors();   // start with an empty message queue
+    struct ShortWait { Gpu& g; explicit ShortWait(Gpu& gpu) : g(gpu) { g.firstWaitMs = 120000; g.failFast = true; } ~ShortWait() { g.firstWaitMs = 60000; g.failFast = false; } } shortWait{gpu};
+    check(!veyra::engine::EnhancementSettings{}.detailRestore, tag + ": off by default: a fresh EnhancementSettings has detailRestore off");
+
+    // A picture: the plane moved by dx (content at plane x is at x + dx), with a real frame's own grain (+-24 codes per
+    // channel, seed 0: none); three different channels; 8-bit words carry the top 8 bits.
+    const auto picture = [&](double dx, uint32_t grainSeed) {
+        std::vector<uint32_t> words(size_t(pitchWords) * H, 0);
+        for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+            double v = scene(double(x) - dx, double(y));
+            if (grainSeed) v += double(int(turn_gpu::hash2(int(x), int(y), grainSeed) % 49u) - 24);
+            const int r = std::clamp(int(v + 0.5), 0, 1023), g = std::clamp(int(0.8 * v + 100.5), 0, 1023), b = 1023 - r;
+            words[size_t(y) * pitchWords + x] = tenBit ? (uint32_t(r) | (uint32_t(g) << 10) | (uint32_t(b) << 20) | (3u << 30))
+                                                       : (uint32_t(r >> 2) | (uint32_t(g >> 2) << 8) | (uint32_t(b >> 2) << 16) | (255u << 24));
+        }
+        return words;
+    };
+    // NVIDIA-like: the right picture without grain, softened by a 3 x 3 binomial twice (per channel).
+    const auto soften = [&](std::vector<uint32_t> words) {
+        const uint32_t bits = tenBit ? 10u : 8u, mask = (1u << bits) - 1u;
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto src = words;
+            for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+                uint32_t out = tenBit ? (3u << 30) : (255u << 24);
+                for (uint32_t c = 0; c < 3; ++c) {
+                    int sum = 0;
+                    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+                        const int qx = std::clamp(int(x) + i, 0, int(W) - 1), qy = std::clamp(int(y) + j, 0, int(H) - 1);
+                        sum += (i == 0 ? 2 : 1) * (j == 0 ? 2 : 1) * int((src[size_t(qy) * pitchWords + size_t(qx)] >> (bits * c)) & mask);
+                    }
+                    out |= uint32_t((sum + 8) / 16) << (bits * c);
+                }
+                words[size_t(y) * pitchWords + x] = out;
+            }
+        }
+        return words;
+    };
+    const auto bufferOf = [&](bool uav) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = bytes; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; bd.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        ComPtr<ID3D12Resource> r;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)))) r.Reset();
+        return r;
+    };
+    const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+        gpu.list->ResourceBarrier(1, &b);
+    };
+    // The generator's buffers as VfgBackend makes them (inputs 0 / 1, the aligned input, two outputs), all in COMMON.
+    std::array<ComPtr<ID3D12Resource>, 2> inputs = {bufferOf(true), bufferOf(true)}, outputs = {bufferOf(true), bufferOf(true)};
+    auto alignedInput = bufferOf(true);
+    check(inputs[0] && inputs[1] && outputs[0] && outputs[1] && alignedInput, tag + ": buffers created");
+    if (!inputs[0] || !inputs[1] || !outputs[0] || !outputs[1] || !alignedInput) return;
+    std::vector<ComPtr<ID3D12Resource>> uploads;   // kept until the list ran
+    const auto recordUpload = [&](const std::vector<uint32_t>& words, ID3D12Resource* target) {
+        auto upload = makeBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD);
+        uint8_t* mapped = nullptr;
+        if (!upload || FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) || !mapped) return false;
+        std::memcpy(mapped, words.data(), size_t(bytes));
+        upload->Unmap(0, nullptr);
+        transition(target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.list->CopyBufferRegion(target, 0, upload.Get(), 0, bytes);
+        transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        uploads.push_back(upload);
+        return true;
+    };
+    // HUD plan (R8G8_UINT, as PushHudFastPass's): HUD Guard bits in x over one block, Live HUD Lock's weight in y over
+    // another; left in NON_PIXEL_SHADER_RESOURCE as the graph's tracker leaves it for the pass.
+    std::vector<uint8_t> hudMask(size_t(W) * H, 0);
+    auto plan = pipeline::makeTexture(device, W, H, DXGI_FORMAT_R8G8_UINT, false);
+    check(plan != nullptr, tag + ": plan texture created");
+    if (!plan) return;
+    {
+        const uint32_t planPitch = (W * 2 + 255) & ~255u;
+        std::vector<uint8_t> texels(size_t(planPitch) * H, 0);
+        for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+            const bool guard = x >= 40 && x < 80 && y >= 24 && y < 64, lock = x >= 200 && x < 240 && y >= 70 && y < 110;
+            texels[size_t(y) * planPitch + x * 2] = guard ? 1u : 0u;
+            texels[size_t(y) * planPitch + x * 2 + 1] = lock ? 200u : 0u;
+            hudMask[size_t(y) * W + x] = (guard || lock) ? 1u : 0u;
+        }
+        auto upload = makeBuffer(device, texels.size(), D3D12_HEAP_TYPE_UPLOAD);
+        uint8_t* mapped = nullptr;
+        const bool ok = upload && SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) && mapped && gpu.begin();
+        if (ok) {
+            std::memcpy(mapped, texels.data(), texels.size()); upload->Unmap(0, nullptr);
+            transition(plan.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+            from.pResource = upload.Get(); from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            from.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8_UINT, W, H, 1, planPitch};
+            to.pResource = plan.Get(); to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            gpu.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            transition(plan.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        check(ok && gpu.submitAndWait(), tag + ": plan uploaded");
+    }
+
+    pipeline::PushDetailParams params;
+    params.protectHalf = 16;
+    pipeline::PushDetailPass pass;
+    check(pass.initialize(device, W, H, F, pitch, params), tag + ": pass created");
+    if (!pass.output()) return;
+    // Review 1 S6: the graph checks the video-memory budget with pushDetailMemoryBytes before it creates the pass.
+    checkValue(pass.memoryBytes() == pipeline::pushDetailMemoryBytes(W, H, pitch, false), tag + ": the pass takes the memory pushDetailMemoryBytes says",
+               pass.memoryBytes(), pipeline::pushDetailMemoryBytes(W, H, pitch, false));
+    const auto geo = pipeline::pushDetailGeometry(W, H);
+    const auto imageOf = [&](const std::vector<uint32_t>& words) { return pipeline::PushDetailImage{words.data(), W, H, pitchWords, tenBit}; };
+    std::array<std::vector<uint32_t>, 2> held;   // what the input buffers hold (the CPU's copy)
+    // Whether the layer the pass holds for input 0 / 1 was made with the HUD plan (a real frame's layer is made once, with
+    // the plan in force when it arrived, and reused as the next pair's A), and which of its parts the pass holds: the
+    // 16-bit plane (made with the pair) and the two words per pixel (made by the pair's first frame that takes detail
+    // from B; if that frame never ran, the next pair makes A's whole layer again).
+    std::array<bool, 2> layerWithPlan = {false, false}, planeHeld = {false, false}, wordsHeld = {false, false};
+
+    // One pair: `frame` goes into input `parity` (a capture), B is that buffer or the aligned input holding `alignedWords`;
+    // the pair's two generated frames are restored on the GPU and compared with the reference. The uploads, the pair's
+    // preparation and each frame are separate submissions, each timed (NOTE lines: the adapter's own time, not a
+    // measurement of the pass on a card): a submission that does not finish names its part.
+    const auto timedSubmit = [&](const std::string& part) {
+        const auto start = std::chrono::steady_clock::now();
+        const bool done = gpu.submitAndWait();
+        std::printf("NOTE %s: %s took %.1f ms on this adapter (submission and wait)\n", currentTest.load(), part.c_str(),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        return done;
+    };
+    const auto runPair = [&](const std::string& label, unsigned parity, const std::vector<uint32_t>& frame, const std::vector<uint32_t>* alignedWords,
+                             const std::array<std::vector<uint32_t>, 2>& generated, bool withPlan, uint64_t framesWanted, uint64_t wordsWanted,
+                             uint32_t framesToRun = 2) {
+        uploads.clear();
+        if (!gpu.begin()) { check(false, label + ": list"); return; }
+        bool ok = recordUpload(frame, inputs[parity].Get()) && (!alignedWords || recordUpload(*alignedWords, alignedInput.Get())) &&
+                  recordUpload(generated[0], outputs[0].Get()) && recordUpload(generated[1], outputs[1].Get());
+        ok = timedSubmit(label + ": uploads") && ok;
+        held[parity] = frame;
+        pass.captured(parity);
+        planeHeld[parity] = wordsHeld[parity] = false;
+        const uint64_t framesBefore = pass.framesMade(), wordsBefore = pass.wordsMade();
+        ID3D12Resource* b = alignedWords ? alignedInput.Get() : inputs[parity].Get();
+        ok = ok && gpu.begin() && pass.preparePair(gpu.list.Get(), inputs[1 - parity].Get(), b, parity, alignedWords != nullptr, withPlan ? plan.Get() : nullptr);
+        ok = ok && timedSubmit(label + ": the real frames' layers, the pair's field and gate");
+        std::array<ComPtr<ID3D12Resource>, 2> readbacks;
+        for (uint32_t index = 1; index <= framesToRun && ok; ++index) {
+            ok = gpu.begin() && pass.apply(gpu.list.Get(), inputs[1 - parity].Get(), b, outputs[index - 1].Get(), index, 3, withPlan ? plan.Get() : nullptr);
+            readbacks[index - 1] = makeBuffer(device, bytes, D3D12_HEAP_TYPE_READBACK);
+            ok = ok && readbacks[index - 1];
+            if (!ok) break;
+            transition(pass.output(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            gpu.list->CopyBufferRegion(readbacks[index - 1].Get(), 0, pass.output(), 0, bytes);
+            transition(pass.output(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            ok = timedSubmit(label + ": frame " + std::to_string(index) + "/3 (shifts and the fused transfer)");
+        }
+        check(ok, label + ": recorded and ran");
+        if (!ok) return;
+        // Review 1 S8, at the pass: it reads the generator's buffers and writes only its own, so with the switch off (the
+        // generator's frame copied as it is) every later pair is what it would have been had it never been on.
+        {
+            const auto readWords = [&](ID3D12Resource* r, std::vector<uint32_t>& out) {
+                auto rb = makeBuffer(device, bytes, D3D12_HEAP_TYPE_READBACK);
+                if (!rb || !gpu.begin()) return false;
+                transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                gpu.list->CopyBufferRegion(rb.Get(), 0, r, 0, bytes);
+                transition(r, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                uint8_t* mapped = nullptr;
+                if (!gpu.submitAndWait() || FAILED(rb->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) || !mapped) return false;
+                out.resize(size_t(pitchWords) * H);
+                std::memcpy(out.data(), mapped, size_t(bytes));
+                const D3D12_RANGE none{0, 0}; rb->Unmap(0, &none);
+                return true;
+            };
+            std::vector<std::pair<ID3D12Resource*, const std::vector<uint32_t>*>> buffers = {
+                {inputs[0].Get(), &held[0]}, {inputs[1].Get(), &held[1]}, {outputs[0].Get(), &generated[0]}, {outputs[1].Get(), &generated[1]}};
+            if (alignedWords) buffers.push_back({alignedInput.Get(), alignedWords});
+            uint32_t untouched = 0;
+            for (const auto& [resource, words] : buffers) {
+                std::vector<uint32_t> now;
+                untouched += readWords(resource, now) && now == *words ? 1u : 0u;
+            }
+            checkValue(untouched == buffers.size(), label + ": the generator's buffers (both inputs" + std::string(alignedWords ? ", the aligned input" : "") +
+                       ", both outputs) still hold what was written into them", untouched, buffers.size());
+        }
+        const uint64_t made = pass.framesMade() - framesBefore, words = pass.wordsMade() - wordsBefore;
+        checkValue(made == framesWanted, label + ": real frames whose pyramid and 16-bit plane were made for the pair", made, framesWanted);
+        checkValue(words == wordsWanted, label + ": layers whose two words were made (B's with its second frame, A's only if it had none)", words,
+                   wordsWanted);
+        // As the pass does (PushDetailPass::preparePair / apply): A's whole layer again unless it has both parts.
+        if (!planeHeld[1 - parity] || !wordsHeld[1 - parity]) layerWithPlan[1 - parity] = withPlan;
+        planeHeld[1 - parity] = wordsHeld[1 - parity] = true;
+        const bool aWithPlan = layerWithPlan[1 - parity];
+        if (!alignedWords) { layerWithPlan[parity] = withPlan; planeHeld[parity] = true; wordsHeld[parity] = framesToRun >= 2; }
+        // The reference: each real frame's layer with the plan it was made with, the field and the pair's gate once.
+        const auto& aWords = held[1 - parity];
+        const auto& bWords = alignedWords ? *alignedWords : held[parity];
+        pipeline::PushDetailPair pair;
+        pair.a = pipeline::pushDetailLayer(imageOf(aWords), params, aWithPlan ? hudMask.data() : nullptr);
+        pair.b = pipeline::pushDetailLayer(imageOf(bWords), params, withPlan ? hudMask.data() : nullptr);
+        pair.field = pipeline::pushDetailRefineField(
+            pipeline::pushDetailSmooth(pipeline::pushDetailCoarse(pipeline::pushDetailPyramid(imageOf(aWords), geo), pipeline::pushDetailPyramid(imageOf(bWords), geo), geo, params), geo),
+            pair.a, pair.b, geo, params);
+        pair.gate = pipeline::pushDetailPairGate(pair.a, pair.b, pair.field, geo, params);
+        for (uint32_t index = 1; index <= framesToRun; ++index) {
+            const auto& g = generated[index - 1];
+            const auto shifts = pipeline::pushDetailShifts(imageOf(aWords), imageOf(bWords), imageOf(g), pair.field, geo, index, 3, params);
+            std::vector<uint32_t> want = g;
+            pipeline::pushDetailFrame(pair.a, pair.b, pair.gate, imageOf(g), shifts, geo, index, 3, params, want.data(), withPlan ? hudMask.data() : nullptr);
+            std::vector<uint32_t> got(size_t(pitchWords) * H);
+            uint8_t* mapped = nullptr;
+            if (FAILED(readbacks[index - 1]->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) || !mapped) { check(false, label + ": read back"); return; }
+            std::memcpy(got.data(), mapped, size_t(bytes));
+            const D3D12_RANGE none{0, 0}; readbacks[index - 1]->Unmap(0, &none);
+            uint64_t different = 0, changed = 0, protectedMoved = 0;
+            std::string first;
+            for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+                const size_t i = size_t(y) * pitchWords + x;
+                if (got[i] != want[i]) { if (!different) first = std::format("({},{}) got {:08x} want {:08x} generated {:08x}", x, y, got[i], want[i], g[i]); ++different; }
+                changed += got[i] != g[i];
+                const bool inBox = int(x) >= int(W / 2) - params.protectHalf && int(x) < int(W / 2) + params.protectHalf &&
+                                   int(y) >= int(H / 2) - params.protectHalf && int(y) < int(H / 2) + params.protectHalf;
+                if ((inBox || (withPlan && hudMask[size_t(y) * W + x])) && got[i] != g[i]) ++protectedMoved;
+            }
+            const std::string what = label + ", frame " + std::to_string(index) + "/3";
+            check(different == 0, what + ": the GPU equals the CPU reference, every word", std::format("{} different, first {}", different, first), "0");
+            checkValue(protectedMoved == 0, what + ": protected pixels (centre box" + std::string(withPlan ? ", HUD plan" : "") + ") keep the generated frame's words",
+                       protectedMoved, 0);
+            checkValue(changed > uint64_t(W) * H / 4, what + ": the detail was restored over much of the picture", changed, std::format("> {}", uint64_t(W) * H / 4));
+        }
+    };
+    const auto G = [&](double dx) { return soften(picture(dx, 0)); };
+    // Input 0 holds A before the first pair (a capture of its own).
+    held[0] = picture(0, 1);
+    {
+        uploads.clear();
+        const bool ok = gpu.begin() && recordUpload(held[0], inputs[0].Get()) && gpu.submitAndWait();
+        check(ok, tag + ": A uploaded");
+        pass.captured(0);
+    }
+    // The pair's preparation one stage at a time on a pass of its own (each a submission, timed): a stage that does not
+    // finish is named before anything else runs (gpu-quick #80 / #84: the first pair's preparation never finished on WARP).
+    {
+        pipeline::PushDetailPass probe;
+        check(probe.initialize(device, W, H, F, pitch, params), tag + ": probe pass created");
+        uploads.clear();
+        const bool uploaded = gpu.begin() && recordUpload(picture(18, 2), inputs[1].Get()) && gpu.submitAndWait();
+        check(uploaded, tag + ": probe B uploaded");
+        probe.captured(0); probe.captured(1);
+        static const char* const kStages[] = {"the layers", "field stage 0", "field stage 1", "field stage 2", "field stage 3", "field stage 4",
+                                              "the refinement", "the gate"};
+        for (int stop = -1; stop <= pipeline::PushDetailPass::kLastStage && uploaded; ++stop) {
+            probe.testStopAfter = stop;
+            probe.forget();   // every stop makes both real frames' layers again
+            const bool recorded = gpu.begin();
+            const bool ready = recorded && probe.preparePair(gpu.list.Get(), inputs[0].Get(), inputs[1].Get(), 1, false, plan.Get());
+            const bool ran = timedSubmit(tag + ": preparation up to " + kStages[stop + 1]);
+            check(recorded && ran && ready == (stop == pipeline::PushDetailPass::kLastStage), tag + ": preparation up to " + kStages[stop + 1] + " ran",
+                  std::format("recorded={} ran={} ready={}", recorded, ran, ready), "ran; ready only with the gate");
+        }
+    }
+    // Per pair: real frames whose pyramid and plane were made, then layers whose two words were made (B's with frame 2/3).
+    // 1. Pan 18 px a real frame, B into input 1; with the HUD plan: both real frames' layers are made.
+    runPair(tag + ": pan 18 px with the HUD plan", 1, picture(18, 2), nullptr, {G(6), G(12)}, true, 2, 2);
+    // 2. The next real frame into input 0: A (input 1) was the previous pair's B: its layer (made with the plan) is reused.
+    runPair(tag + ": next pair, A's layer reused", 0, picture(36, 3), nullptr, {G(24), G(30)}, false, 1, 1);
+    // 3. Turn assist aligned B (the frame moved back by its shift): A reused, the aligned B's layer made (one).
+    {
+        const auto aligned = picture(36, 4);
+        runPair(tag + ": aligned B (Turn assist)", 1, picture(54, 4), &aligned, {G(36), G(36)}, true, 1, 1);
+        checkValue(pass.memoryBytes() == pipeline::pushDetailMemoryBytes(W, H, pitch, true), tag + ": with the aligned frame's buffers, as pushDetailMemoryBytes says",
+                   pass.memoryBytes(), pipeline::pushDetailMemoryBytes(W, H, pitch, true));
+    }
+    // 4. The next pair's A is input 1, whose frame was never B of a plain pair: both layers again.
+    runPair(tag + ": after an aligned pair, A made again", 0, picture(72, 5), nullptr, {G(60), G(66)}, true, 2, 2);
+    // 5. Switched off and on again (EnhanceGraph::setDetailRestore): the pass forgets its layers and makes both again.
+    pass.forget();
+    runPair(tag + ": switched on again, both layers made again", 1, picture(90, 6), nullptr, {G(78), G(84)}, true, 2, 2);
+    // 6. Only the first generated frame runs (the pair's second was never made): B's two words are not made...
+    runPair(tag + ": only frame 1/3 ran", 0, picture(108, 7), nullptr, {G(96), G(102)}, true, 1, 0, 1);
+    // 7. ...so the next pair makes A's whole layer again (its plane, its words) from one blur with this pair's plan.
+    runPair(tag + ": after a pair without its second frame, A's layer made again", 1, picture(126, 8), nullptr, {G(114), G(120)}, false, 1, 2);
+    // A pair that was not prepared records nothing.
+    {
+        pass.pairNotOffered();
+        const bool began = gpu.begin();
+        const bool applied = began && pass.apply(gpu.list.Get(), inputs[1].Get(), inputs[0].Get(), outputs[0].Get(), 1, 3, nullptr);
+        check(began && !applied, tag + ": a pair not prepared records nothing");
+        if (began) gpu.submitAndWait();
+    }
+    check(!gpu.debugErrors(), tag + ": no D3D12 debug-layer error");
+}
+
 // Stream "s12-hud": HUD Guard (pipeline/PushHudGuardPass.h) against its CPU reference (pipeline/PushHudGuard.h) on the
 // synthetic scenes of tests/remoteplay/HudGuardScene.h: a 2-px crosshair at the centre of a picture panned in a circle,
 // a thin bar crossing it, the crosshair changing its value at frame 14 (aiming) and gone from frame 20. Per real frame
@@ -3300,6 +3626,176 @@ void testTurnAssistFullSize(Gpu& gpu) {
 // and a generated frame composed at t = 1/3, 2/3 and 1/2 is bit-identical to the real frame at every composed pixel
 // where A == B, within one code elsewhere, and untouched at every other pixel. SDR (RGBA8) and HDR10 (RGB10A2, PQ
 // thresholds and BT.2020 luma).
+// Stream "s14-present" (T8): the generator's GPU pair test (shaders/VfgShotChange.hlsl, bound as VfgBackend binds it:
+// 16 constants, t0 A, t1 B, u0 results) applies the CPU's flash rule (core/SceneFlash.h) to the same pictures. Every
+// picture's cut flag and end of a flash agree with core::SceneFlashTracker: alone (compare on: a source without a CPU
+// sample), behind the CPU (compare off where the CPU cut, as EnhanceGraph passes !resetFg), and with the rule off the flags
+// are Package 18's (every cut-like pair) and the ring is never written. 8-bit and 10-bit words; grey 10 x 10 px blocks, so
+// the shader's 64 x 36 points read exactly the CPU's sample values.
+void testShotChangeFlash(Gpu& gpu, bool tenBit) {
+    constexpr uint32_t W = 640, H = 360, kConstants = 16;
+    constexpr uint64_t kResults = 256 + 4 * 2304;
+    const std::string tag = tenBit ? "shot change flash 10-bit" : "shot change flash";
+    auto* device = gpu.device.Get();
+    const uint32_t pitch = (W * 4 + 255) & ~255u;
+    const uint64_t bytes = uint64_t(pitch) * H;
+    const auto defaultBuffer = [&](uint64_t size, bool uav) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = size; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; bd.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        ComPtr<ID3D12Resource> r;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)))) r.Reset();
+        return r;
+    };
+    const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+        gpu.list->ResourceBarrier(1, &b);
+    };
+    ComPtr<ID3D12RootSignature> root; ComPtr<ID3D12PipelineState> pso;
+    {
+        std::vector<uint8_t> cs;
+        D3D12_ROOT_PARAMETER1 parameters[4]{};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; parameters[0].Constants.Num32BitValues = kConstants;
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[1].Descriptor.ShaderRegister = 0;
+        parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[2].Descriptor.ShaderRegister = 1;
+        parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; parameters[3].Descriptor.ShaderRegister = 0;
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{}; desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        desc.Desc_1_1.NumParameters = 4; desc.Desc_1_1.pParameters = parameters;
+        ComPtr<ID3DBlob> blob, error;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        const bool made = pipeline::loadShaderBytes("VfgShotChange.dxil", cs) && SUCCEEDED(D3D12SerializeVersionedRootSignature(&desc, &blob, &error)) &&
+            SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
+        if (made) { pd.pRootSignature = root.Get(); pd.CS = {cs.data(), cs.size()}; }
+        check(made && SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso))), tag + ": pair test created");
+        if (!pso) return;
+    }
+    // The pictures (64 x 36 sample values): a textured scene in a slow turn with flashes, a white-out, one frame of an
+    // unrelated picture, a strobe, a dark-and-bright two-picture flash and a cut that stays.
+    const auto sampleOf = [](double pan, unsigned kind, double gain, double offset) {
+        std::vector<uint8_t> v(64 * 36);
+        for (unsigned y = 0; y < 36; ++y) for (unsigned x = 0; x < 64; ++x) {
+            const double fx = double(x) + pan, fy = double(y);
+            const double t = kind == 0
+                ? 120 + 50 * std::sin(fx * 0.21 + 0.7 * std::sin(fy * 0.13)) + 35 * std::sin(fy * 0.29 + fx * 0.05) + 20 * std::sin(fx * 0.67 + fy * 0.41)
+                : 120 + 55 * std::sin(fx * 0.43 + 2.1) * std::cos(fy * 0.37 + 0.4) + 40 * std::sin((fx + fy) * 0.19 + 1.3);
+            v[y * 64 + x] = static_cast<uint8_t>(std::clamp(std::floor(t * gain + offset + 0.5), 0.0, 255.0));
+        }
+        return v;
+    };
+    std::vector<std::vector<uint8_t>> pictures;
+    int i = 0;
+    const auto add = [&](unsigned kind = 0, double gain = 1, double offset = 0) { pictures.push_back(sampleOf(0.25 * i++, kind, gain, offset)); };
+    for (int k = 0; k < 3; ++k) add();
+    add(0, 1.6, 60); for (int k = 0; k < 3; ++k) add();              // a one-picture flash
+    pictures.push_back(std::vector<uint8_t>(64 * 36, 250)); ++i; for (int k = 0; k < 3; ++k) add();   // a white-out
+    add(1, 0.6, 140); for (int k = 0; k < 3; ++k) add();             // one picture of an unrelated scene
+    for (int k = 0; k < 6; ++k) add(0, k % 2 ? 1.6 : 1.0, k % 2 ? 60 : 0);   // a strobe
+    for (int k = 0; k < 3; ++k) add();
+    add(0, 1.6, 60); add(0, 0.25, 0); for (int k = 0; k < 3; ++k) add();   // bright, dark, back
+    for (int k = 0; k < 4; ++k) add(1, 0.6, 140);                    // a cut that stays
+    auto frames = std::array<ComPtr<ID3D12Resource>, 2>{defaultBuffer(bytes, false), defaultBuffer(bytes, false)};
+    auto results = defaultBuffer(kResults, true);
+    auto upload = makeBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD);
+    auto readback = makeBuffer(device, 256, D3D12_HEAP_TYPE_READBACK);
+    check(frames[0] && frames[1] && results && upload && readback, tag + ": buffers created");
+    if (!frames[0] || !frames[1] || !results || !upload || !readback) return;
+    const core::SceneCadenceAnalyzer::Config sceneConfig{};
+    const core::SceneFlashConfig flashConfig{};
+    // mode 0: alone (compare on), 1: behind the CPU (compare off at the CPU's cuts), 2: rule off (Package 18).
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const std::string label = tag + (mode == 0 ? " alone" : mode == 1 ? " behind the CPU" : " rule off");
+        core::SceneFlashTracker cpu;
+        std::vector<uint8_t> last;
+        unsigned agree = 0, cpuCuts = 0, cpuEnds = 0, gpuEnds = 0, gpuFlags = 0;
+        D3D12_RESOURCE_STATES resultsState = D3D12_RESOURCE_STATE_COMMON;
+        // A fresh results buffer per mode (counts, ring): clear it with a copy of zeros from the upload buffer.
+        {
+            uint8_t* mapped = nullptr;
+            if (FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) { check(false, label + ": map"); return; }
+            std::memset(mapped, 0, size_t(std::min<uint64_t>(bytes, kResults))); upload->Unmap(0, nullptr);
+            if (!gpu.begin()) { check(false, label + ": begin"); return; }
+            transition(results.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            gpu.list->CopyBufferRegion(results.Get(), 0, upload.Get(), 0, kResults);
+            transition(results.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            check(gpu.submitAndWait(), label + ": results cleared");
+        }
+        for (size_t n = 0; n < pictures.size(); ++n) {
+            const auto& sample = pictures[n];
+            bool cutLike = false;
+            if (!last.empty()) {
+                core::SceneLuma a, b; a.set(last); b.set(sample);
+                cutLike = core::sceneCutLike(core::sceneSad(a, b), core::sceneHistogramDistance(a, b), cpu.thresholds());
+            }
+            const auto verdict = cpu.observe(sample, cutLike, n > 0, mode != 2);
+            const bool cpuCut = verdict.cutLike && !verdict.flashEnd;
+            cpuCuts += cpuCut ? 1u : 0u; cpuEnds += verdict.flashEnd ? 1u : 0u;
+            last = sample;
+            const unsigned parity = unsigned(n % 2);
+            const bool compare = n > 0 && (mode != 1 || !cpuCut);
+            const unsigned flags = mode == 2 ? 0u : (1u | (n > 0 ? 2u : 0u));
+            uint8_t* mapped = nullptr;
+            if (FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) { check(false, label + ": map"); return; }
+            for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+                const uint32_t v = sample[(y / 10) * 64 + x / 10];
+                const uint32_t word = tenBit ? ((4 * v) | ((4 * v) << 10) | ((4 * v) << 20) | (3u << 30)) : (v | (v << 8) | (v << 16) | 0xFF000000u);
+                std::memcpy(mapped + size_t(y) * pitch + size_t(x) * 4, &word, 4);
+            }
+            upload->Unmap(0, nullptr);
+            if (!gpu.begin()) { check(false, label + ": begin"); return; }
+            transition(frames[parity].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            gpu.list->CopyBufferRegion(frames[parity].Get(), 0, upload.Get(), 0, bytes);
+            transition(frames[parity].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(frames[1 - parity].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(results.Get(), resultsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            std::array<uint32_t, kConstants> constants = {W, H, pitch, tenBit ? 1u : 0u, parity, compare ? 1u : 0u};
+            const std::array<float, 6> thresholds = {float(sceneConfig.sceneCutSadThreshold), float(sceneConfig.sceneCutHistogramThreshold),
+                float(sceneConfig.replacementSadThreshold), float(sceneConfig.replacementHistogramThreshold), float(sceneConfig.flashSadThreshold),
+                float(sceneConfig.flashHistogramThreshold)};
+            std::memcpy(constants.data() + 6, thresholds.data(), sizeof(thresholds));
+            const std::array<float, 3> flashValues = {float(flashConfig.returnRatio), float(flashConfig.structureRankSad), float(flashConfig.flatSpread)};
+            constants[12] = flags; std::memcpy(constants.data() + 13, flashValues.data(), sizeof(flashValues));
+            gpu.list->SetComputeRootSignature(root.Get()); gpu.list->SetPipelineState(pso.Get());
+            gpu.list->SetComputeRoot32BitConstants(0, kConstants, constants.data(), 0);
+            gpu.list->SetComputeRootShaderResourceView(1, frames[1 - parity]->GetGPUVirtualAddress());
+            gpu.list->SetComputeRootShaderResourceView(2, frames[parity]->GetGPUVirtualAddress());
+            gpu.list->SetComputeRootUnorderedAccessView(3, results->GetGPUVirtualAddress());
+            gpu.list->Dispatch(1, 1, 1);
+            transition(results.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            resultsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            gpu.list->CopyBufferRegion(readback.Get(), 0, results.Get(), 0, 256);
+            transition(frames[parity].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            transition(frames[1 - parity].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            if (!gpu.submitAndWait()) { check(false, label + ": submitted"); return; }
+            uint32_t words[64]{};
+            void* data = nullptr; D3D12_RANGE range{0, 256};
+            if (FAILED(readback->Map(0, &range, &data))) { check(false, label + ": read back"); return; }
+            std::memcpy(words, data, sizeof(words)); D3D12_RANGE none{0, 0}; readback->Unmap(0, &none);
+            const bool gpuCut = words[parity * 2] != 0;
+            const unsigned gpuLength = words[4 + parity * 4 + 3];
+            gpuFlags += gpuCut ? 1u : 0u; gpuEnds += gpuLength ? 1u : 0u;
+            // What the GPU must say: alone, the CPU rule's verdict; behind the CPU, no cut anywhere (the CPU's cuts are
+            // not compared, every other pair must agree that it is no cut, ends of flashes included); rule off, every
+            // cut-like pair.
+            const bool wantCut = mode == 1 ? false : n > 0 && (mode == 2 ? verdict.cutLike : cpuCut);
+            const unsigned wantLength = compare && mode != 2 ? verdict.length : 0u;
+            if (gpuCut == wantCut && gpuLength == wantLength) ++agree;
+            else checkValue(false, std::format("{}: picture {} (cut, flash end)", label, n), std::format("{},{}", gpuCut, gpuLength), std::format("{},{}", wantCut, wantLength));
+            if (n + 1 == pictures.size()) {
+                checkValue(words[14] == (mode == 2 ? 0u : unsigned(pictures.size())), label + ": pictures the ring holds", words[14], mode == 2 ? 0u : pictures.size());
+                checkValue(words[13] == gpuEnds, label + ": running flash-end count", words[13], gpuEnds);
+            }
+        }
+        checkValue(agree == pictures.size(), label + ": every picture agrees with the CPU rule", agree, pictures.size());
+        if (mode == 0) { checkValue(cpuEnds >= 6 && cpuCuts >= 5, label + ": the pictures exercise cuts and ends of flashes", cpuEnds, 6); }
+        if (mode == 2) checkValue(gpuEnds == 0 && gpuFlags == cpuCuts, label + ": Package 18's flags", gpuFlags, cpuCuts);
+        if (resultsState != D3D12_RESOURCE_STATE_COMMON) {
+            if (gpu.begin()) { transition(results.Get(), resultsState, D3D12_RESOURCE_STATE_COMMON); (void)gpu.submitAndWait(); }
+        }
+    }
+    check(!gpu.debugErrors(), tag + ": no D3D12 debug layer errors");
+}
+
 void testHudGuard(Gpu& gpu, bool tenBit) {
     using hud_guard_scene::Scene;
     constexpr uint32_t W = 160, H = 112;
@@ -3915,6 +4411,534 @@ void testHudFastMarkSwitch(Gpu& gpu) {
 // Stream "s13-hud": the per-pass GPU timer and the evidence crops (pipeline/PushEvidence.h) end to end on this device:
 // a group of real A, input A, real B, input B and two generated frames (each as returned and as shown) is recorded, read back by the worker thread and
 // written as one file whose header and size are as documented; a group whose picture did not move is not written.
+// Stream "s14-xhair": the aim refill (pipeline/PushHudAimPass.h) against its CPU reference (pipeline/PushHudAim.h) on a
+// synthetic replica: a 12 px white disc with a 2 px dark ring at the centre of a value-noise texture panned by d = (-48, 6)
+// per real frame, the scenery's brightness ramp growing by a quarter code per px each frame (the fill's plane) and the
+// white core's level alternating between 542 and 500 (RTX Video HDR's level drift: the restore's tolerance on the mark),
+// and in the last frame an object behind the crosshair that does not move with the background (the local check of d);
+// HUD Guard's output for B modelled as the owner's crops show it fail (the ring rebuilt from the core, the core kept),
+// its plan composing the mark's pixels. Per real frame in the product's order: the seed, the coarse image,
+// the search and the candidates, the trust test, the region and the fill of the generator's input copy; then the
+// restore in a generated frame. Checked: the refilled copy equals the reference within one code, the restored frame
+// likewise, the record's counters equal the reference's, the motion is found and trusted from the second frame on, from
+// then on the mark's pixels hold the scenery behind them (nothing of the mark reaches the generator), no D3D12 debug error. WARP proves the passes run and
+// match the reference, not their cost or the picture on a real card.
+namespace hud_aim_scene {
+uint32_t hash2(int x, int y, uint32_t seed) {
+    uint32_t h = uint32_t(x) * 0x8da6b343u ^ uint32_t(y) * 0xd8163841u ^ seed * 0xcb1ab31fu;
+    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+    return h;
+}
+int floorDiv(int v, int d) { return v >= 0 ? v / d : -((-v + d - 1) / d); }
+float noise(int x, int y, int cell, uint32_t seed) {
+    const int cx = floorDiv(x, cell), cy = floorDiv(y, cell);
+    const float fx = float(x - cx * cell) / float(cell), fy = float(y - cy * cell) / float(cell);
+    const auto v = [&](int i, int j) { return float(hash2(cx + i, cy + j, seed) & 1023u) / 1023.0f; };
+    const float top = v(0, 0) + fx * (v(1, 0) - v(0, 0)), bottom = v(0, 1) + fx * (v(1, 1) - v(0, 1));
+    return top + fy * (bottom - top);
+}
+struct Scene {
+    uint32_t w, h;
+    bool ten;
+    uint32_t word(uint32_t r, uint32_t g, uint32_t b) const {
+        if (ten) return std::min(r, 1023u) | (std::min(g, 1023u) << 10) | (std::min(b, 1023u) << 20) | (3u << 30);
+        const auto e = [](uint32_t c) { return (std::min(c, 1023u) * 255u + 511u) / 1023u; };
+        return e(r) | (e(g) << 8) | (e(b) << 16) | (255u << 24);
+    }
+    int markAt(uint32_t x, uint32_t y) const {
+        const float dx = float(x) + 0.5f - float(w / 2), dy = float(y) + 0.5f - float(h / 2), r = std::sqrt(dx * dx + dy * dy);
+        return r <= 6.0f ? 1 : r <= 8.0f ? 2 : r <= 9.0f ? 3 : 0;
+    }
+    // ramp: codes per px to the right of the centre added to the scenery (not to the mark's white and dark pixels);
+    // inner != 0: within 30 px of the centre another texture (an object behind the crosshair that does not move with
+    // the background).
+    // level: codes added to the scenery (a flash, an exposure step; re-check 1 N1), not to the mark's white and dark pixels.
+    std::vector<uint32_t> frame(int ox, int oy, bool mark, uint32_t white = 542, float ramp = 0.0f, uint32_t inner = 0, int level = 0) const {
+        std::vector<uint32_t> f(size_t(w) * h);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                const int X = int(x) + ox, Y = int(y) + oy;
+                const float cx = float(x) + 0.5f - float(w / 2), cy = float(y) + 0.5f - float(h / 2);
+                const uint32_t sd = (inner != 0 && cx * cx + cy * cy < 900.0f) ? inner : 0u;
+                const float v = 0.45f * noise(X, Y, 37, 7 + sd) + 0.35f * noise(X, Y, 11, 8 + sd) + 0.2f * float(hash2(X, Y, 9 + sd) & 255u) / 255.0f;
+                const int lift = int(std::lround(ramp * (float(x) - float(w / 2)))) + level;
+                const uint32_t c = uint32_t(std::clamp(80 + int(v * 620.0f) + lift, 24, 990));
+                uint32_t out = word(c, c + 12u, c - 20u);
+                const int k = mark ? markAt(x, y) : 0;
+                if (k == 1) out = word(white, white, white);
+                else if (k == 2) out = word(40, 40, 40);
+                else if (k == 3) out = word((c + 40u) / 2u, (c + 52u) / 2u, (c + 20u) / 2u);
+                f[size_t(y) * w + x] = out;
+            }
+        return f;
+    }
+    std::vector<uint32_t> guardClean(const std::vector<uint32_t>& b) const {
+        std::vector<uint32_t> out = b;
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                if (markAt(x, y) != 2) continue;
+                uint32_t k = 1;
+                while (k < 6 && (markAt(x - k, y) == 2 || markAt(x + k, y) == 2)) ++k;
+                const auto cl = pipeline::pushHudGuardUnpack(b[size_t(y) * w + (x - k)], ten), cr = pipeline::pushHudGuardUnpack(b[size_t(y) * w + (x + k)], ten);
+                out[size_t(y) * w + x] = pipeline::pushHudGuardPack({0.5f * (cl.r + cr.r), 0.5f * (cl.g + cr.g), 0.5f * (cl.b + cr.b), cl.a}, ten);
+            }
+        return out;
+    }
+    // HUD Guard's plan with the soft-edge rule on (R8G8, x = the guard's bits): protected on the mark's white and dark
+    // pixels, the zone over the mark grown by 2 px, MarkCore on the white core.
+    std::vector<uint8_t> markPlan() const {
+        std::vector<uint8_t> p(size_t(w) * h * 2, 0);
+        for (uint32_t y = 2; y + 2 < h; ++y)
+            for (uint32_t x = 2; x + 2 < w; ++x) {
+                uint8_t f = 0;
+                const int k = markAt(x, y);
+                if (k == 1 || k == 2) f |= pipeline::kPushHudPlanProtect;
+                if (k == 1) f |= pipeline::kPushHudPlanMarkCore;
+                bool zone = false;
+                for (int j = -2; j <= 2 && !zone; ++j)
+                    for (int i = -2; i <= 2 && !zone; ++i) zone = markAt(uint32_t(int(x) + i), uint32_t(int(y) + j)) != 0;
+                if (zone) f |= pipeline::kPushHudPlanZone;
+                p[(size_t(y) * w + x) * 2] = f;
+            }
+        return p;
+    }
+};
+// The reference's plane of HUD Guard's plan (PushHudAimReference::region): bit 0 composed (protected or zone), bit 1 the
+// mark's zone or core.
+std::vector<uint8_t> composedOf(const std::vector<uint8_t>& planBytes) {
+    std::vector<uint8_t> c(planBytes.size() / 2, 0);
+    for (size_t i = 0; i < c.size(); ++i) {
+        const uint8_t f = planBytes[i * 2];
+        c[i] = uint8_t(((f & (pipeline::kPushHudPlanProtect | pipeline::kPushHudPlanZone)) ? 1u : 0u) |
+                       ((f & (pipeline::kPushHudPlanZone | pipeline::kPushHudPlanMarkCore)) ? 2u : 0u));
+    }
+    return c;
+}
+}  // namespace hud_aim_scene
+
+void testHudAim(Gpu& gpu, bool tenBit) {
+    constexpr uint32_t W = 512, H = 384;
+    const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const char* tag = tenBit ? "hud aim hdr10" : "hud aim";
+    auto* device = gpu.device.Get();
+    if (!pipeline::PushHudFast::supported(device, F)) { check(false, std::format("{}: typed loads of the output format", tag)); return; }
+    Plane real[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+    Plane video[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+    Plane cleaned{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, generated{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+    Plane plan{pipeline::makeTexture(device, W, H, DXGI_FORMAT_R8G8_UINT, false), DXGI_FORMAT_R8G8_UINT, W, H, 2};
+    check(real[0].texture && real[1].texture && video[0].texture && video[1].texture && cleaned.texture && generated.texture && plan.texture,
+          std::format("{}: textures created", tag));
+    pipeline::PushHudAimPass aim;
+    check(aim.initialize(device, W, H, F), std::format("{}: created", tag));
+    pipeline::DescriptorStager stager;
+    check(stager.initialize(device, 64), std::format("{}: staging heap", tag));
+    ID3D12Resource* gens[1] = {generated.texture.Get()};
+    pipeline::PushHudAimPass::Views views;
+    for (int i = 0; i < 2; ++i) { views.real[i] = real[i].texture.Get(); views.video[i] = video[i].texture.Get(); }
+    views.cleaned = cleaned.texture.Get(); views.plan = plan.texture.Get(); views.generated = gens; views.generatedCount = 1;
+    aim.createViews(device, stager, views);
+    check(aim.ready(), std::format("{}: views", tag));
+    if (!aim.ready()) return;
+    const hud_aim_scene::Scene scene{W, H, tenBit};
+    auto bytes = [](const std::vector<uint32_t>& f) { std::vector<uint8_t> b(f.size() * 4); std::memcpy(b.data(), f.data(), b.size()); return b; };
+    auto toWords = [](const std::vector<uint8_t>& b) { std::vector<uint32_t> f(b.size() / 4); std::memcpy(f.data(), b.data(), f.size() * 4); return f; };
+    auto channelDiff = [&](uint32_t a, uint32_t b) {
+        const auto ca = pipeline::pushHudGuardUnpack(a, tenBit), cb = pipeline::pushHudGuardUnpack(b, tenBit);
+        const float scale = tenBit ? 1023.0f : 255.0f;
+        return int(std::lround(std::max({std::fabs(ca.r - cb.r), std::fabs(ca.g - cb.g), std::fabs(ca.b - cb.b)}) * scale));
+    };
+    // The plan: HUD Guard composes the mark's own pixels (protected) and, with the soft-edge rule on, holds its zone.
+    const std::vector<uint8_t> planBytes = scene.markPlan(), composed = hud_aim_scene::composedOf(planBytes);
+    pipeline::StateTracker states;
+    pipeline::PushHudAimReference ref(W, H, tenBit);
+    const std::vector<uint8_t> clear(pipeline::kPushHudAimPixels, 0);
+    std::vector<uint8_t> regionA;
+    std::vector<uint32_t> prevB, aIn;
+    int fillOff = 0, fillChecked = 0, restoreOff = 0, restoreChecked = 0, counterBad = 0, trustedFrames = 0, markLeft = 0, markChecked = 0;
+    const int dx = -48, dy = 6, kFrames = 6;
+    int refused = 0, lostPairs = 0;
+    for (int k = 0; k < kFrames; ++k) {
+        const unsigned parity = unsigned(k) & 1u;
+        const uint32_t white = (k & 1) ? 500u : 542u;
+        const float ramp = 0.25f * float(k);
+        // The last frame: an object appears behind the crosshair; the background still moves by d, so the search trusts d
+        // and the local check around the region refuses it (the region without d, a smooth fill).
+        const uint32_t inner = k == kFrames - 1 ? 100u : 0u;
+        const auto b = scene.frame(300 - k * dx, -k * dy, true, white, ramp, inner), bTruth = scene.frame(300 - k * dx, -k * dy, false, white, ramp, inner);
+        const auto bClean = scene.guardClean(b);
+        gpu.begin();
+        auto u1 = recordFill(gpu, real[parity], bytes(b), states.get(real[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(real[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        auto u2 = recordFill(gpu, video[parity], bytes(b), states.get(video[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(video[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        auto u3 = recordFill(gpu, cleaned, bytes(bClean), states.get(cleaned.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+        states.set(cleaned.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+        ComPtr<ID3D12Resource> u4;
+        if (k == 0) u4 = recordFill(gpu, plan, planBytes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON);
+        aim.beginFrame();
+        const bool ran = aim.find(gpu.list.Get(), states, parity, pipeline::PushHudAimPass::Video, k == 0) &&
+                         aim.fill(gpu.list.Get(), states, parity, pipeline::PushHudAimPass::Video);
+        auto rbClean = recordRead(gpu, cleaned, states.get(cleaned.texture.Get()));
+        if (!ran || !gpu.submitAndWait()) { check(false, std::format("{}: find and fill ran at frame {}", tag, k)); return; }
+        const auto gpuIn = toWords(mapRead(cleaned, rbClean.Get()));
+        // The reference, in the same order.
+        const auto seedB = ref.seed(b, bClean);
+        const bool active = pipeline::PushHudAimReference::any(pipeline::pushHudAimRegionBits(seedB, clear, ref.params()));
+        auto m = k == 0 ? pipeline::PushHudAimReference::Motion{} : ref.estimate(prevB, b, active);
+        // The region with the local check of d (what the fill pass runs), A's input as the generator holds it.
+        auto regionB = ref.regionChecked(seedB, composed, k == 0 ? b : prevB, b, k == 0 ? clear : regionA, m, k == 0 ? nullptr : &aIn);
+        lostPairs += (k > 0 && ref.dropIfCoreLost(regionB, prevB, b, regionA)) ? 1 : 0;   // the pair's core test (review 1 S3)
+        trustedFrames += m.confident ? 1 : 0;
+        if (k > 0 && k < kFrames - 1) checkValue(m.confident && m.dx == dx && m.dy == dy, std::format("{}: the reference finds and checks d at frame {}", tag, k), std::format("{},{}", m.dx, m.dy), std::format("{},{}", dx, dy));
+        refused += m.checkFailed ? 1 : 0;
+        auto cpuIn = bClean;
+        ref.fill(cpuIn, k == 0 ? b : prevB, b, regionB, k == 0 ? regionB : regionA, m, k == 0 ? nullptr : &aIn);
+        for (size_t i = 0; i < cpuIn.size(); ++i) {
+            if (cpuIn[i] == bClean[i] && gpuIn[i] == bClean[i]) continue;
+            ++fillChecked;
+            fillOff += channelDiff(gpuIn[i], cpuIn[i]) > 1 ? 1 : 0;
+        }
+        // With a trusted d (from the second frame on) every pixel of the mark, its ring and its anti-aliased edge holds the
+        // scenery behind it (the texture pans by exactly d and the brightness plane fits the ramp: within rounding).
+        if (k > 0 && k < kFrames - 1)
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                    if (scene.markAt(x, y) != 0) {
+                        const size_t i = size_t(y) * W + x;
+                        ++markChecked;
+                        markLeft += channelDiff(gpuIn[i], bTruth[i]) > 2 ? 1 : 0;
+                    }
+        // The restore in a generated frame at t = 1/3 (from the frame before on).
+        if (k > 0) {
+            std::vector<uint32_t> g(size_t(W) * H);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x) g[size_t(y) * W + x] = ((x + y) & 1u) ? aIn[size_t(y) * W + x] : gpuIn[size_t(y) * W + x];
+            gpu.begin();
+            auto ug = recordFill(gpu, generated, bytes(g), states.get(generated.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(generated.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            const bool restored = aim.restore(gpu.list.Get(), states, 0, parity, pipeline::PushHudAimPass::Video, 1.0f / 3.0f, 1);
+            auto rbG = recordRead(gpu, generated, states.get(generated.texture.Get()));
+            const bool recorded = aim.record(gpu.list.Get(), states);
+            if (!restored || !recorded || !gpu.submitAndWait()) { check(false, std::format("{}: restore and record ran at frame {}", tag, k)); return; }
+            aim.submittedRecord(uint64_t(k) + 1);
+            aim.collect(uint64_t(k) + 1);
+            const auto out = toWords(mapRead(generated, rbG.Get()));
+            auto cpuG = g;
+            const auto n = ref.restore(cpuG, prevB, b, regionA, regionB, 1.0f / 3.0f);
+            for (size_t i = 0; i < g.size(); ++i) {
+                if (cpuG[i] == g[i] && out[i] == g[i]) continue;
+                ++restoreChecked;
+                restoreOff += channelDiff(out[i], cpuG[i]) > 1 ? 1 : 0;
+            }
+            pipeline::PushHudAimPass::Result r;
+            uint32_t regionPx = 0;
+            for (const auto v : regionB) regionPx += (v & pipeline::kPushHudAimHole) ? 1u : 0u;
+            const bool got = aim.result(aim.frameNumber(), r);
+            counterBad += (!got || !r.seed || r.trusted != m.confident || r.checkFailed != m.checkFailed || r.dx != m.dx || r.dy != m.dy || r.regionPx != regionPx ||
+                           r.restored != n || r.coreLost) ? 1 : 0;
+        }
+        // The next pair's A input is what the GPU wrote (as the generator holds it), so both sides start from the same.
+        regionA = regionB; prevB = b; aIn = gpuIn;
+    }
+    std::printf("INFO %s: %d frames, refilled pixels checked %d, restored pixels checked %d, trusted frames %d\n", tag, kFrames, fillChecked, restoreChecked, trustedFrames);
+    checkValue(fillChecked > 600 && fillOff == 0, std::format("{}: the refilled copy equals the reference within one code", tag), fillOff, 0);
+    checkValue(restoreChecked > 200 && restoreOff == 0, std::format("{}: the restored frame equals the reference within one code", tag), restoreOff, 0);
+    checkValue(counterBad == 0, std::format("{}: the record (seed, trust, d, region, restored) equals the reference", tag), counterBad, 0);
+    checkValue(trustedFrames == kFrames - 2, std::format("{}: the motion is trusted from the second frame on, until the object appears", tag), trustedFrames, kFrames - 2);
+    checkValue(refused == 1, std::format("{}: the local check refuses d once (the object behind the crosshair)", tag), refused, 1);
+    checkValue(markChecked > 800 && markLeft == 0, std::format("{}: the mark's pixels hold the scenery behind them in the refilled copy", tag), markLeft, 0);
+    checkValue(lostPairs == 0, std::format("{}: the mark's core agrees across every pair (its 42-code level change is within the zone's 64)", tag), lostPairs, 0);
+    check(!gpu.debugErrors(), std::format("{}: no D3D12 debug errors", tag));
+}
+
+// Review 1 M1 (3 Dec 2026), the aim refill's transition pairs on the GPU: a pair whose A was pre-cleaned WITHOUT a seed
+// (HUD Guard rebuilt nothing in A: A keeps its crosshair, its region is empty, its input is A) and whose B is seeded, for
+// d = 4, 10, 16 px; and the turn from rest (still, still, then moving with a seed) through every pass: find, fill,
+// restore in a generated frame at t = 1/3 and the record. Checked per seeded pair: the refilled copy equals the
+// reference within one code, NO crosshair pixel in B's refilled input (the mark's flat white / dark colours where the
+// true scenery is far from them, anywhere in the aim window: a moved copy counts), the restored frame equals the
+// reference, the record (seed, trust, d, region, restored) too; no D3D12 debug errors. Synthetic scene only.
+namespace hud_aim_scene {
+int crosshairPixels(const Scene& scene, const std::vector<uint32_t>& f, const std::vector<uint32_t>& truth, uint32_t white, const pipeline::PushHudAimReference& ref) {
+    auto codes = [&](uint32_t w) { const auto c = pipeline::pushHudGuardUnpack(w, scene.ten); return std::array<int, 3>{int(std::lround(c.r * 1023.0f)), int(std::lround(c.g * 1023.0f)), int(std::lround(c.b * 1023.0f))}; };
+    auto closeTo = [](const std::array<int, 3>& c, int v, int tol) { return std::abs(c[0] - v) <= tol && std::abs(c[1] - v) <= tol && std::abs(c[2] - v) <= tol; };
+    int n = 0;
+    for (int y = 0; y < int(pipeline::kPushHudAimWindow); ++y)
+        for (int x = 0; x < int(pipeline::kPushHudAimWindow); ++x) {
+            const size_t i = size_t(ref.windowY() + y) * scene.w + size_t(ref.windowX() + x);
+            const auto c = codes(f[i]), t = codes(truth[i]);
+            if ((closeTo(c, int(white), 24) && !closeTo(t, int(white), 48)) || (closeTo(c, 40, 24) && !closeTo(t, 40, 48))) ++n;
+        }
+    return n;
+}
+}  // namespace hud_aim_scene
+
+void testHudAimTransition(Gpu& gpu, bool tenBit) {
+    constexpr uint32_t W = 512, H = 384;
+    const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const char* tag = tenBit ? "hud aim transition hdr10" : "hud aim transition";
+    auto* device = gpu.device.Get();
+    if (!pipeline::PushHudFast::supported(device, F)) { check(false, std::format("{}: typed loads of the output format", tag)); return; }
+    const hud_aim_scene::Scene scene{W, H, tenBit};
+    auto bytes = [](const std::vector<uint32_t>& f) { std::vector<uint8_t> b(f.size() * 4); std::memcpy(b.data(), f.data(), b.size()); return b; };
+    auto toWords = [](const std::vector<uint8_t>& b) { std::vector<uint32_t> f(b.size() / 4); std::memcpy(f.data(), b.data(), f.size() * 4); return f; };
+    auto channelDiff = [&](uint32_t a, uint32_t b) {
+        const auto ca = pipeline::pushHudGuardUnpack(a, tenBit), cb = pipeline::pushHudGuardUnpack(b, tenBit);
+        return int(std::lround(std::max({std::fabs(ca.r - cb.r), std::fabs(ca.g - cb.g), std::fabs(ca.b - cb.b)}) * (tenBit ? 1023.0f : 255.0f)));
+    };
+    const std::vector<uint8_t> planBytes = scene.markPlan(), composed = hud_aim_scene::composedOf(planBytes);
+    struct Step { int ox, oy; bool seeded; };
+    struct Sequence { std::string name; std::vector<Step> steps; };
+    std::vector<Sequence> sequences;
+    for (const int d : {4, 10, 16}) sequences.push_back({std::format("unseeded A, d={}", d), {{0, 0, false}, {-d, 0, false}, {-2 * d, -d / 2, true}}});
+    sequences.push_back({"turn from rest", {{0, 0, false}, {0, 0, false}, {-6, 0, true}, {-14, -2, true}, {-24, -4, true}}});
+    int seededPairs = 0, crosshairLeft = 0, guardAlone = 0, fillOff = 0, restoreOff = 0, restoreChecked = 0, recordBad = 0;
+    for (const auto& seq : sequences) {
+        Plane real[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+        Plane video[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+        Plane cleaned{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, generated{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+        Plane plan{pipeline::makeTexture(device, W, H, DXGI_FORMAT_R8G8_UINT, false), DXGI_FORMAT_R8G8_UINT, W, H, 2};
+        pipeline::PushHudAimPass aim;
+        pipeline::DescriptorStager stager;
+        if (!real[0].texture || !real[1].texture || !video[0].texture || !video[1].texture || !cleaned.texture || !generated.texture || !plan.texture ||
+            !aim.initialize(device, W, H, F) || !stager.initialize(device, 64)) { check(false, std::format("{} ({}): created", tag, seq.name)); return; }
+        ID3D12Resource* gens[1] = {generated.texture.Get()};
+        pipeline::PushHudAimPass::Views views;
+        for (int i = 0; i < 2; ++i) { views.real[i] = real[i].texture.Get(); views.video[i] = video[i].texture.Get(); }
+        views.cleaned = cleaned.texture.Get(); views.plan = plan.texture.Get(); views.generated = gens; views.generatedCount = 1;
+        aim.createViews(device, stager, views);
+        if (!aim.ready()) { check(false, std::format("{} ({}): views", tag, seq.name)); return; }
+        pipeline::StateTracker states;
+        pipeline::PushHudAimReference ref(W, H, tenBit);
+        const std::vector<uint8_t> clear(pipeline::kPushHudAimPixels, 0);
+        std::vector<uint8_t> regionA = clear;
+        std::vector<uint32_t> prevB, aIn;
+        for (size_t k = 0; k < seq.steps.size(); ++k) {
+            const auto& st = seq.steps[k];
+            const unsigned parity = unsigned(k) & 1u;
+            const uint32_t white = (k & 1) ? 500u : 542u;
+            const auto b = scene.frame(300 + st.ox, st.oy, true, white), bTruth = scene.frame(300 + st.ox, st.oy, false, white);
+            const auto bClean = st.seeded ? scene.guardClean(b) : b;
+            gpu.begin();
+            auto u1 = recordFill(gpu, real[parity], bytes(b), states.get(real[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(real[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            auto u2 = recordFill(gpu, video[parity], bytes(b), states.get(video[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(video[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            auto u3 = recordFill(gpu, cleaned, bytes(bClean), states.get(cleaned.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(cleaned.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            ComPtr<ID3D12Resource> u4;
+            if (k == 0) u4 = recordFill(gpu, plan, planBytes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON);
+            aim.beginFrame();
+            const bool ran = aim.find(gpu.list.Get(), states, parity, pipeline::PushHudAimPass::Video, k == 0) &&
+                             aim.fill(gpu.list.Get(), states, parity, pipeline::PushHudAimPass::Video);
+            auto rbClean = recordRead(gpu, cleaned, states.get(cleaned.texture.Get()));
+            if (!ran || !gpu.submitAndWait()) { check(false, std::format("{} ({}): find and fill ran at frame {}", tag, seq.name, k)); return; }
+            const auto gpuIn = toWords(mapRead(cleaned, rbClean.Get()));
+            const auto seedB = ref.seed(b, bClean);
+            const bool active = pipeline::PushHudAimReference::any(pipeline::pushHudAimRegionBits(seedB, clear, ref.params()));
+            auto m = k == 0 ? pipeline::PushHudAimReference::Motion{} : ref.estimate(prevB, b, active);
+            auto regionB = ref.regionChecked(seedB, composed, k == 0 ? b : prevB, b, k == 0 ? clear : regionA, m, k == 0 ? nullptr : &aIn);
+            recordBad += (k > 0 && ref.dropIfCoreLost(regionB, prevB, b, regionA)) ? 1 : 0;   // no pair here may lose its core
+            auto cpuIn = bClean;
+            if (active) ref.fill(cpuIn, k == 0 ? b : prevB, b, regionB, k == 0 ? regionB : regionA, m, k == 0 ? nullptr : &aIn);
+            for (size_t i = 0; i < cpuIn.size(); ++i) fillOff += channelDiff(gpuIn[i], cpuIn[i]) > 1 ? 1 : 0;
+            if (st.seeded && k > 0) {
+                ++seededPairs;
+                crosshairLeft += hud_aim_scene::crosshairPixels(scene, gpuIn, bTruth, white, ref);
+                guardAlone += hud_aim_scene::crosshairPixels(scene, bClean, bTruth, white, ref);
+                // The restore in a generated frame at t = 1/3, then the record.
+                std::vector<uint32_t> g(size_t(W) * H);
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) g[size_t(y) * W + x] = ((x + y) & 1u) ? aIn[size_t(y) * W + x] : gpuIn[size_t(y) * W + x];
+                gpu.begin();
+                auto ug = recordFill(gpu, generated, bytes(g), states.get(generated.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+                states.set(generated.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+                const bool restored = aim.restore(gpu.list.Get(), states, 0, parity, pipeline::PushHudAimPass::Video, 1.0f / 3.0f, 1);
+                auto rbG = recordRead(gpu, generated, states.get(generated.texture.Get()));
+                const bool recorded = aim.record(gpu.list.Get(), states);
+                if (!restored || !recorded || !gpu.submitAndWait()) { check(false, std::format("{} ({}): restore and record ran at frame {}", tag, seq.name, k)); return; }
+                aim.submittedRecord(uint64_t(k) + 1);
+                aim.collect(uint64_t(k) + 1);
+                const auto out = toWords(mapRead(generated, rbG.Get()));
+                auto cpuG = g;
+                const auto n = ref.restore(cpuG, prevB, b, regionA, regionB, 1.0f / 3.0f);
+                for (size_t i = 0; i < g.size(); ++i) {
+                    if (cpuG[i] == g[i] && out[i] == g[i]) continue;
+                    ++restoreChecked;
+                    restoreOff += channelDiff(out[i], cpuG[i]) > 1 ? 1 : 0;
+                }
+                pipeline::PushHudAimPass::Result r;
+                uint32_t regionPx = 0;
+                for (const auto v : regionB) regionPx += (v & pipeline::kPushHudAimHole) ? 1u : 0u;
+                const bool got = aim.result(aim.frameNumber(), r);
+                recordBad += (!got || !r.seed || r.trusted != m.confident || r.checkFailed != m.checkFailed || r.dx != m.dx || r.dy != m.dy || r.regionPx != regionPx ||
+                              r.restored != n || r.coreLost) ? 1 : 0;
+            }
+            regionA = active ? regionB : clear;   // without a seed the GPU's region of this slot is empty
+            prevB = b; aIn = gpuIn;
+        }
+    }
+    std::printf("INFO %s: seeded pairs %d, crosshair pixels in B's input: HUD Guard alone %d, refilled %d; restored pixels checked %d\n", tag, seededPairs,
+                guardAlone, crosshairLeft, restoreChecked);
+    checkValue(seededPairs == 6, std::format("{}: six seeded pairs (three after an unseeded A, three of the turn from rest)", tag), seededPairs, 6);
+    checkValue(fillOff == 0, std::format("{}: the refilled copy equals the reference within one code", tag), fillOff, 0);
+    checkValue(guardAlone > 300 && crosshairLeft == 0, std::format("{}: no crosshair pixel in B's refilled input after an unseeded A (HUD Guard alone leaves {})", tag, guardAlone), crosshairLeft, 0);
+    checkValue(restoreOff == 0, std::format("{}: the restored frame equals the reference within one code", tag), restoreOff, 0);
+    checkValue(recordBad == 0, std::format("{}: the record equals the reference", tag), recordBad, 0);
+    check(!gpu.debugErrors(), std::format("{}: no D3D12 debug errors", tag));
+}
+
+// Review 1 S2 / S3 (3 Dec 2026), the pair's core test on the GPU, two sequences of moving scenery through every pass (find,
+// fill, restore in a generated frame at t = 1/3, the record):
+//   "crosshair-free": no mark at all; HUD Guard rebuilt a 12 x 12 px square of scenery beside the centre in every frame
+//   (a false positive, protected, no zone). The restore must change no pixel in any pair, and in every pair that can
+//   judge the core (A's core known) the refill is refused: B's input as HUD Guard made it, record bit 16;
+//   "drift beyond the zone": the mark with the soft-edge rule's zone, its white core 82 codes apart from frame to frame
+//   (beyond the zone's 64): every pair refused, nothing refilled or restored, pair after pair;
+//   "level change" (re-check 1 N1): the scenery 45 codes brighter in every second frame (a flash), d = 6 px: the pair's
+//   level comes out of the join test on the GPU as in the reference, so no region is larger than the reference's without
+//   the flash, and no pair is refused (the mark keeps its level).
+// Checked against the reference as well (refilled copy, restored frame, record). Synthetic scene only.
+void testHudAimCore(Gpu& gpu, bool tenBit) {
+    constexpr uint32_t W = 512, H = 384;
+    const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const char* tag = tenBit ? "hud aim core hdr10" : "hud aim core";
+    auto* device = gpu.device.Get();
+    if (!pipeline::PushHudFast::supported(device, F)) { check(false, std::format("{}: typed loads of the output format", tag)); return; }
+    const hud_aim_scene::Scene scene{W, H, tenBit};
+    auto bytes = [](const std::vector<uint32_t>& f) { std::vector<uint8_t> b(f.size() * 4); std::memcpy(b.data(), f.data(), b.size()); return b; };
+    auto toWords = [](const std::vector<uint8_t>& b) { std::vector<uint32_t> f(b.size() / 4); std::memcpy(f.data(), b.data(), f.size() * 4); return f; };
+    auto channelDiff = [&](uint32_t a, uint32_t b) {
+        const auto ca = pipeline::pushHudGuardUnpack(a, tenBit), cb = pipeline::pushHudGuardUnpack(b, tenBit);
+        return int(std::lround(std::max({std::fabs(ca.r - cb.r), std::fabs(ca.g - cb.g), std::fabs(ca.b - cb.b)}) * (tenBit ? 1023.0f : 255.0f)));
+    };
+    const auto square = [&](uint32_t x, uint32_t y) { return x >= W / 2 + 14 && x < W / 2 + 26 && y >= H / 2 - 6 && y < H / 2 + 6; };
+    std::vector<uint8_t> squarePlan(size_t(W) * H * 2, 0);
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x)
+            if (square(x, y)) squarePlan[(size_t(y) * W + x) * 2] = pipeline::kPushHudPlanProtect;
+    for (const int kind : {0, 1, 2}) {
+        const bool markFree = kind == 0, flash = kind == 2;
+        const std::string name = kind == 0 ? "crosshair-free" : kind == 1 ? "drift beyond the zone" : "level change";
+        Plane real[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+        Plane video[2]{{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, {pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}};
+        Plane cleaned{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4}, generated{pipeline::makeTexture(device, W, H, F, true), F, W, H, 4};
+        Plane plan{pipeline::makeTexture(device, W, H, DXGI_FORMAT_R8G8_UINT, false), DXGI_FORMAT_R8G8_UINT, W, H, 2};
+        pipeline::PushHudAimPass aim;
+        pipeline::DescriptorStager stager;
+        if (!real[0].texture || !real[1].texture || !video[0].texture || !video[1].texture || !cleaned.texture || !generated.texture || !plan.texture ||
+            !aim.initialize(device, W, H, F) || !stager.initialize(device, 64)) { check(false, std::format("{} ({}): created", tag, name)); return; }
+        ID3D12Resource* gens[1] = {generated.texture.Get()};
+        pipeline::PushHudAimPass::Views views;
+        for (int i = 0; i < 2; ++i) { views.real[i] = real[i].texture.Get(); views.video[i] = video[i].texture.Get(); }
+        views.cleaned = cleaned.texture.Get(); views.plan = plan.texture.Get(); views.generated = gens; views.generatedCount = 1;
+        aim.createViews(device, stager, views);
+        if (!aim.ready()) { check(false, std::format("{} ({}): views", tag, name)); return; }
+        const std::vector<uint8_t> planBytes = markFree ? squarePlan : scene.markPlan(), composed = hud_aim_scene::composedOf(planBytes);
+        pipeline::StateTracker states;
+        pipeline::PushHudAimReference ref(W, H, tenBit);
+        const std::vector<uint8_t> clear(pipeline::kPushHudAimPixels, 0);
+        std::vector<uint8_t> regionA = clear;
+        std::vector<uint32_t> prevB, aIn;
+        int lostPairs = 0, inputChanged = 0, restoreChanged = 0, fillOff = 0, restoreOff = 0, recordBad = 0, inflated = 0;
+        constexpr int kFrames = 6;
+        std::vector<uint8_t> regionA0 = clear;   // the "level change" reference without the flash
+        std::vector<uint32_t> prevB0, aIn0;
+        for (int k = 0; k < kFrames; ++k) {
+            const unsigned parity = unsigned(k) & 1u;
+            const uint32_t white = flash ? 542u : (k & 1) ? 460u : 542u;
+            const int level = flash && (k & 1) ? 45 : 0;
+            const auto b = flash ? scene.frame(300 - 6 * k, 0, true, white, 0.0f, 0, level) : scene.frame(300 - 12 * k, -2 * k, !markFree, white);
+            auto bClean = markFree ? b : scene.guardClean(b);
+            if (markFree)
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x)
+                        if (square(x, y)) bClean[size_t(y) * W + x] = scene.word(400, 400, 400);   // rebuilt flat
+            gpu.begin();
+            auto u1 = recordFill(gpu, real[parity], bytes(b), states.get(real[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(real[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            auto u2 = recordFill(gpu, video[parity], bytes(b), states.get(video[parity].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(video[parity].texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            auto u3 = recordFill(gpu, cleaned, bytes(bClean), states.get(cleaned.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+            states.set(cleaned.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+            ComPtr<ID3D12Resource> u4;
+            if (k == 0) u4 = recordFill(gpu, plan, planBytes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON);
+            aim.beginFrame();
+            const bool ran = aim.find(gpu.list.Get(), states, parity, pipeline::PushHudAimPass::Video, k == 0) &&
+                             aim.fill(gpu.list.Get(), states, parity, pipeline::PushHudAimPass::Video);
+            auto rbClean = recordRead(gpu, cleaned, states.get(cleaned.texture.Get()));
+            if (!ran || !gpu.submitAndWait()) { check(false, std::format("{} ({}): find and fill ran at frame {}", tag, name, k)); return; }
+            const auto gpuIn = toWords(mapRead(cleaned, rbClean.Get()));
+            const auto seedB = ref.seed(b, bClean);
+            const bool active = pipeline::PushHudAimReference::any(pipeline::pushHudAimRegionBits(seedB, clear, ref.params()));
+            auto m = k == 0 ? pipeline::PushHudAimReference::Motion{} : ref.estimate(prevB, b, active);
+            auto regionB = ref.regionChecked(seedB, composed, k == 0 ? b : prevB, b, k == 0 ? clear : regionA, m, k == 0 ? nullptr : &aIn);
+            uint32_t regionPx = 0;
+            for (const auto v : regionB) regionPx += (v & pipeline::kPushHudAimHole) ? 1u : 0u;
+            const bool lost = k > 0 && ref.dropIfCoreLost(regionB, prevB, b, regionA);
+            lostPairs += lost ? 1 : 0;
+            if (flash) {   // the same pair without the flash, in the reference
+                const auto b0 = scene.frame(300 - 6 * k, 0, true, white);
+                const auto b0Clean = scene.guardClean(b0);
+                const auto seed0 = ref.seed(b0, b0Clean);
+                auto m0 = k == 0 ? pipeline::PushHudAimReference::Motion{} : ref.estimate(prevB0, b0, true);
+                auto region0 = ref.regionChecked(seed0, composed, k == 0 ? b0 : prevB0, b0, k == 0 ? clear : regionA0, m0, k == 0 ? nullptr : &aIn0);
+                uint32_t region0Px = 0;
+                for (const auto v : region0) region0Px += (v & pipeline::kPushHudAimHole) ? 1u : 0u;
+                inflated += regionPx > region0Px ? 1 : 0;
+                auto in0 = b0Clean;
+                ref.fill(in0, k == 0 ? b0 : prevB0, b0, region0, k == 0 ? region0 : regionA0, m0, k == 0 ? nullptr : &aIn0);
+                regionA0 = region0; prevB0 = b0; aIn0 = in0;
+            }
+            auto cpuIn = bClean;
+            ref.fill(cpuIn, k == 0 ? b : prevB, b, regionB, k == 0 ? regionB : regionA, m, k == 0 ? nullptr : &aIn);
+            for (size_t i = 0; i < cpuIn.size(); ++i) {
+                fillOff += channelDiff(gpuIn[i], cpuIn[i]) > 1 ? 1 : 0;
+                if (lost) inputChanged += gpuIn[i] != bClean[i] ? 1 : 0;
+            }
+            if (k > 0) {
+                std::vector<uint32_t> g(size_t(W) * H);
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) g[size_t(y) * W + x] = ((x + y) & 1u) ? aIn[size_t(y) * W + x] : gpuIn[size_t(y) * W + x];
+                gpu.begin();
+                auto ug = recordFill(gpu, generated, bytes(g), states.get(generated.texture.Get()), D3D12_RESOURCE_STATE_COMMON);
+                states.set(generated.texture.Get(), D3D12_RESOURCE_STATE_COMMON);
+                const bool restored = aim.restore(gpu.list.Get(), states, 0, parity, pipeline::PushHudAimPass::Video, 1.0f / 3.0f, 1);
+                auto rbG = recordRead(gpu, generated, states.get(generated.texture.Get()));
+                const bool recorded = aim.record(gpu.list.Get(), states);
+                if (!restored || !recorded || !gpu.submitAndWait()) { check(false, std::format("{} ({}): restore and record ran at frame {}", tag, name, k)); return; }
+                aim.submittedRecord(uint64_t(k) + 1);
+                aim.collect(uint64_t(k) + 1);
+                const auto out = toWords(mapRead(generated, rbG.Get()));
+                auto cpuG = g;
+                const auto n = ref.restore(cpuG, prevB, b, regionA, regionB, 1.0f / 3.0f);
+                for (size_t i = 0; i < g.size(); ++i) {
+                    restoreChanged += out[i] != g[i] ? 1 : 0;
+                    restoreOff += channelDiff(out[i], cpuG[i]) > 1 ? 1 : 0;
+                }
+                pipeline::PushHudAimPass::Result r;
+                const bool got = aim.result(aim.frameNumber(), r);
+                recordBad += (!got || !r.seed || r.coreLost != lost || r.restored != n || r.regionPx != regionPx || (lost && r.filled != 0)) ? 1 : 0;
+            }
+            regionA = active ? regionB : clear;
+            prevB = b; aIn = gpuIn;
+        }
+        std::printf("INFO %s (%s): pairs %d, refused (core lost) %d, input pixels changed in refused pairs %d, pixels changed by the restore %d\n", tag,
+                    name.c_str(), kFrames - 1, lostPairs, inputChanged, restoreChanged);
+        if (flash) {
+            checkValue(lostPairs == 0, std::format("{} ({}): no pair is refused (the mark keeps its level)", tag, name), lostPairs, 0);
+            checkValue(inflated == 0, std::format("{} ({}): no region is larger than the reference's without the flash", tag, name), inflated, 0);
+        } else {
+            checkValue(lostPairs == kFrames - 1, std::format("{} ({}): every pair that can judge the core refuses the refill", tag, name), lostPairs, kFrames - 1);
+            checkValue(inputChanged == 0, std::format("{} ({}): B's input stays as HUD Guard made it in those pairs", tag, name), inputChanged, 0);
+            checkValue(restoreChanged == 0, std::format("{} ({}): the restore changes no pixel", tag, name), restoreChanged, 0);
+        }
+        checkValue(fillOff == 0 && restoreOff == 0, std::format("{} ({}): the GPU equals the reference", tag, name), fillOff + restoreOff, 0);
+        checkValue(recordBad == 0, std::format("{} ({}): the record equals the reference (bit 16 = the core lost)", tag, name), recordBad, 0);
+    }
+    check(!gpu.debugErrors(), std::format("{}: no D3D12 debug errors", tag));
+}
+
 void testHudEvidence(Gpu& gpu) {
     constexpr uint32_t W = 320, H = 200;
     constexpr DXGI_FORMAT F = DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -3938,7 +4962,8 @@ void testHudEvidence(Gpu& gpu) {
     pipeline::StateTracker states;
     const uint64_t before = evidence.saved();
     uint64_t fence = 0;
-    auto group = [&](int64_t nowMs, int shiftB) {
+    // aimShift: the shift the graph hands in for the group (the aim refill's checked d); without it the file's stays unknown.
+    auto group = [&](int64_t nowMs, int shiftB, bool aimShift) {
         // Frame A.
         gpu.begin();
         auto upA = recordFill(gpu, tex[0], picture(0), states.get(tex[0].texture.Get()), D3D12_RESOURCE_STATE_COMMON);
@@ -3966,16 +4991,17 @@ void testHudEvidence(Gpu& gpu) {
         evidence.record(gpu.list.Get(), states, tex[1].texture.Get(), 18, 667);
         ok = ok && phaseB == pipeline::PushEvidence::FrameB && gpu.submitAndWait();
         timer.submitted(++fence);
-        evidence.endFrame(fence, 3, 1u | 2u | 4u);
+        evidence.endFrame(fence, 3, aimShift ? (1u | 2u | 4u | 16u | 128u) : (1u | 2u | 4u));
+        if (aimShift) evidence.setShift(-41, 3);   // not the side crop's -40,0: the file must carry what was handed in
         timer.collect(fence);
         evidence.collect(fence);
         evidence.drain();
         return ok;
     };
-    check(group(1000, 0), "evidence: a group of a still picture is recorded");
+    check(group(1000, 0, false), "evidence: a group of a still picture is recorded");
     checkValue(evidence.saved() == before, "evidence: a picture that did not move is not saved", evidence.saved() - before, 0);
     check(evidence.beginFrame(1500, true, true) == pipeline::PushEvidence::None, "evidence: the next try waits 2 s");
-    check(group(4000, 40), "evidence: a group of a moving picture is recorded");
+    check(group(4000, 40, true), "evidence: a group of a moving picture is recorded");
     checkValue(evidence.saved() == before + 1, "evidence: the moving group is saved by the worker", evidence.saved() - before, 1);
     check(evidence.beginFrame(9000, true, true) == pipeline::PushEvidence::None, "evidence: after a saved group the next waits 20 s");
     {   // Review 1 SHOULD 3 (b): the 20 s are the process's. A second recorder (a rebuilt graph) does not start them again.
@@ -4003,9 +5029,11 @@ void testHudEvidence(Gpu& gpu) {
         checkValue(data.size() == expected, "evidence: file size = header + 8 pictures x 2 crops", data.size(), expected);
         uint32_t v[12]{};
         if (data.size() >= 56) std::memcpy(v, data.data() + 8, sizeof v);
-        check(data.size() >= 56 && std::memcmp(data.data(), "SLEV1", 5) == 0 && v[1] == uint32_t(F) && v[3] == W && v[4] == H && v[5] == 8 && v[8] == 3 && v[9] == 7,
+        check(data.size() >= 56 && std::memcmp(data.data(), "SLEV1", 5) == 0 && v[1] == uint32_t(F) && v[3] == W && v[4] == H && v[5] == 8 && v[8] == 3 && v[9] == 151,
               "evidence: header (magic, format, size, pictures, multiplier, flags)");
-        checkValue(int32_t(v[10]) == -40 && int32_t(v[11]) == 0, "evidence: the background's shift from the side crop (the picture moved 40 px left)", int(int32_t(v[10])), -40);
+        // Stream "s14-xhair": the file's shift is the one handed in (the aim refill's checked d), not the side crop's
+        // block match (which finds -40,0 here and goes to the log line only).
+        checkValue(int32_t(v[10]) == -41 && int32_t(v[11]) == 3, "evidence: the file's shift is the aim refill's d handed in with the group", int(int32_t(v[10])), -41);
         std::printf("INFO evidence: %s %zu bytes, shift %d,%d\n", newest.filename().string().c_str(), data.size(), int(int32_t(v[10])), int(int32_t(v[11])));
     }
     const auto w = timer.take();
@@ -4558,10 +5586,20 @@ int main(int argc, char** argv) {
         {"hud-fast-lock", [](Gpu& g) { testHudFastLock(g, false); }},
         {"hud-fast-lock-hdr10", [](Gpu& g) { testHudFastLock(g, true); }},
         {"hud-fast-mark-switch", [](Gpu& g) { testHudFastMarkSwitch(g); }},
+        {"shot-change-flash", [](Gpu& g) { testShotChangeFlash(g, false); }},          // stream "s14-present" (T8)
+        {"shot-change-flash-10bit", [](Gpu& g) { testShotChangeFlash(g, true); }},
         {"hud-evidence", [](Gpu& g) { testHudEvidence(g); }},
+        {"hud-aim", [](Gpu& g) { testHudAim(g, false); }},                           // stream "s14-xhair"
+        {"hud-aim-hdr10", [](Gpu& g) { testHudAim(g, true); }},
+        {"hud-aim-transition", [](Gpu& g) { testHudAimTransition(g, false); }},     // review 1 M1
+        {"hud-aim-transition-hdr10", [](Gpu& g) { testHudAimTransition(g, true); }},
+        {"hud-aim-core", [](Gpu& g) { testHudAimCore(g, false); }},                 // review 1 S2 / S3
+        {"hud-aim-core-hdr10", [](Gpu& g) { testHudAimCore(g, true); }},
         {"turn-assist", [](Gpu& g) { testTurnAssist(g, false); }},                   // stream "s13-turn"
         {"turn-assist-hdr10", [](Gpu& g) { testTurnAssist(g, true); }},
         {"turn-assist-4k", [](Gpu& g) { testTurnAssistFullSize(g); }},   // review 1 M2: his size and geometry
+        {"detail-restore", [](Gpu& g) { testDetailRestore(g, false); }},             // Package 19 stream "motion"
+        {"detail-restore-hdr10", [](Gpu& g) { testDetailRestore(g, true); }},
         {"gpu-path-real-wait", [](Gpu& g) { testGpuPathRealWait(g); }},
         {"predict", [](Gpu& g) { testPredict(g, false); }},
         {"predict-hdr10", [](Gpu& g) { testPredict(g, true); }},

@@ -48,6 +48,7 @@
 //                 is taken unshifted: always a real pixel of B, never a repeated edge pixel.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -414,5 +415,43 @@ struct PushTurnWindow {
     std::int32_t maxSize() const { return sizes.empty() ? 0 : *std::max_element(sizes.begin(), sizes.end()); }
     void clear() { *this = PushTurnWindow{}; }
 };
+
+// Package 19 stream "motion", T7 (review S13_TURN_REVIEW2 S-A): what a refused put-back does. Frame generation stays
+// on in every case.
+//  - Before the pair's first generator run the graph asks whether every frame of the pair can be put back
+//    (PushTurnAssistPass::canWrite). If not, the pair is generated exactly as without Turn assist (its plain input).
+//  - A refusal after that run (not reachable by construction: it would need the pass's state to change inside one
+//    pair) shows the real frame B for that frame and the pair's later frames, never a frame in the aligned position.
+//  - After kPushTurnRefusalsToStop refusals of either kind in one process, Turn assist is off for the rest of the
+//    session (pushTurnAssistSessionOff); the engine says so once.
+inline constexpr unsigned kPushTurnRefusalsToStop = 3;
+struct PushTurnRefusals {
+    unsigned beforeRun = 0, afterRun = 0;
+    unsigned total() const { return beforeRun + afterRun; }
+    // Counts one refusal; true when Turn assist must now be off for the session.
+    bool add(bool afterGeneratorRun) {
+        (afterGeneratorRun ? afterRun : beforeRun) += 1;
+        return total() >= kPushTurnRefusalsToStop;
+    }
+};
+// The session switch (process-wide, like the session itself): set once, never cleared; the graph makes no Turn assist
+// pass while it is set and stops offering pairs to one that exists.
+inline std::atomic<bool>& pushTurnAssistSessionOff() {
+    static std::atomic<bool> off{false};
+    return off;
+}
+// The refusals counted towards it, process-wide too (review 1 S4: a rebuilt graph does not count from zero again). Only
+// the engine thread, which runs every graph, counts.
+inline PushTurnRefusals& pushTurnRefusalsInProcess() {
+    static PushTurnRefusals refusals;
+    return refusals;
+}
+// TEST ONLY (VEYRA_TEST_TURN_FORCE_REFUSE=N, read once per pass): which refusal the graph forces on the offered pair with
+// this 1-based count. Every Nth offered pair is refused, alternately before (1) and after (2) its first generator run;
+// 0 = none.
+inline int pushTurnForcedRefusal(std::uint64_t offeredPair, unsigned every) {
+    if (every == 0 || offeredPair == 0 || offeredPair % every != 0) return 0;
+    return (offeredPair / every) % 2 == 1 ? 1 : 2;
+}
 
 }  // namespace veyra::pipeline

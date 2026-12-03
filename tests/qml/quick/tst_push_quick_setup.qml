@@ -45,6 +45,8 @@ Item {
             veyra.fgAdaptive = false
             veyra.pacingRepair = false
             veyra.hudLock = false
+            veyra.detailRestore = false
+            veyra.fgBackendName = "dlss"
             veyra.presentationOwned = false
             veyra.contentRate = 0
             veyra.fgMultiplierChoices = [{id:"1"},{id:"2"},{id:"3"},{id:"4"}]
@@ -55,6 +57,53 @@ Item {
         }
         function cleanup() { init() }
         function control(name) { const c = findChild(quick, name); verify(c !== null, name); return c }
+
+        // Package 19 (stream "s14-present"; the owner's test procedure, 3 Dec: AI picture enhancement and Lower delay each
+        // tried on its own, nothing else changed). What the quick setup can change on the fixture bridge, and every
+        // preference key by key; the bridge marks each switch in the log ([ui-switch], Chain.cpp / PushSlipstream.cpp).
+        function settingsSnapshot() {
+            const s = {}
+            for (const k of ["fgEnabled", "fgMultiplier", "fgAdaptive", "pacingRepair", "hudLock", "turnAssist", "contentRate",
+                             "outputRateMode", "outputCustomFps", "displaySync", "variableRefresh", "nvidiaLowLatency", "fgLowQueue",
+                             "nrAnyEnabled", "compareMode", "currentPresetName", "lastAppliedPreset"])
+                s[k] = JSON.stringify(veyra[k])
+            const prefs = veyra.preferences || ({})
+            for (const k of Object.keys(prefs)) s["pref:" + k] = JSON.stringify(prefs[k])
+            return s
+        }
+        function changedKeys(a, b) {
+            const keys = Object.keys(a).concat(Object.keys(b).filter(k => !(k in a)))
+            return keys.filter(k => a[k] !== b[k]).sort()
+        }
+        function test_enhancement_switch_changes_nothing_else() {
+            veyra.fgMultiplier = 3; veyra.hudLock = true; veyra.contentRate = 1; veyra.outputRateMode = 1
+            const before = settingsSnapshot()
+            control("pushfps-enhance").toggled(true)
+            compare(changedKeys(before, settingsSnapshot()), ["nrAnyEnabled"], "on: only the enhancement")
+            const on = settingsSnapshot()
+            control("pushfps-enhance").toggled(false)
+            compare(changedKeys(on, settingsSnapshot()), ["nrAnyEnabled"], "off: only the enhancement")
+            compare(changedKeys(before, settingsSnapshot()), [], "off again: everything as before")
+        }
+        function test_profile_applies_the_enhancement_exactly_as_in_package18() {
+            // Re-check 1 S6: a saved console or game profile still adds a list-mode layer switched off, as Package 18 did;
+            // only the switch itself turns a new layer on.
+            veyra.nrLayers = []
+            veyra.nrAddsOff = true
+            quick.applySnapshot({fps: 30, enhance: true})
+            veyra.nrAddsOff = false
+            verify(!veyra.nrAnyEnabled, "the profile path leaves the new layer off, as in Package 18")
+        }
+        function test_enhancement_first_layer_in_list_mode_is_switched_on_by_one_click() {
+            // List mode (the default) adds a new layer switched off (Chain.cpp addEffect); the switch turns it on.
+            veyra.nrLayers = []
+            veyra.nrAddsOff = true
+            const before = settingsSnapshot()
+            control("pushfps-enhance").toggled(true)
+            veyra.nrAddsOff = false
+            verify(veyra.nrAnyEnabled, "one click turns the enhancement on")
+            compare(changedKeys(before, settingsSnapshot()), ["nrAnyEnabled"], "and nothing else")
+        }
 
         function test_target_sets_multiplier_and_cap() {
             compare(quick.baseFps, 30)
@@ -261,7 +310,7 @@ Item {
             quick.liveStats = ({})
         }
         // Stream "s13-hud": HUD Guard's own switch under Live HUD Lock (preference pushHudGuard, unset = on), the soft-edge
-        // rule (pushHudGuardMark, unset = off) and the evidence crops (pushEvidence, unset = on).
+        // rule (pushHudGuardMark, unset = on since stream "s14-xhair") and the evidence crops (pushEvidence, unset = on).
         function test_hud_guard_has_its_own_switch_under_the_lock() {
             quick.applyTarget("120")
             veyra.preferences = ({})
@@ -306,9 +355,13 @@ Item {
             verify(!control("pushfps-hudmark").enabled)
             control("pushfps-hudguard").toggled(true)
             compare(veyra.preferences.pushHudGuard, true)
-            // The soft-edge rule: off unless asked, only with the guard.
+            // The soft-edge rule: on unless switched off (stream "s14-xhair"), only with the guard.
             verify(control("pushfps-hudmark").enabled)
-            verify(!control("pushfps-hudmark").checked, "unset = off")
+            verify(control("pushfps-hudmark").checked, "unset = on")
+            compare(control("pushfps-hudmark-row").hint, qsTr("已开启：柔边、描边和光晕也算作准星"))
+            control("pushfps-hudmark").toggled(false)
+            compare(veyra.preferences.pushHudGuardMark, false)
+            verify(!control("pushfps-hudmark").checked)
             compare(control("pushfps-hudmark-row").hint, qsTr("准星有柔边、描边或光晕，副本去不掉时开启"))
             control("pushfps-hudmark").toggled(true)
             compare(veyra.preferences.pushHudGuardMark, true)
@@ -345,6 +398,24 @@ Item {
             veyra.hudLock = false
             quick.applyGame("Bloodborne")
             verify(veyra.pacingRepair && veyra.hudLock)
+        }
+        // Package 19 stream "motion": Detail restore has its own row with the frame generation rows, only for NVIDIA VFG,
+        // and it is the same switch as Professional mode's (veyra.detailRestore), off by default.
+        function test_detail_restore_row_is_its_own_switch() {
+            const row = control("pushfps-detail-restore-row")
+            verify(!row.visible, "hidden with another frame generation method")
+            veyra.fgBackendName = "vfg"
+            veyra.fgEnabled = true
+            verify(row.visible, "shown with NVIDIA VFG")
+            const sw = control("pushfps-detail-restore")
+            verify(sw.enabled && !sw.checked, "off by default")
+            sw.toggled(true)
+            verify(veyra.detailRestore === true, "the switch turns it on")
+            verify(sw.checked)
+            sw.toggled(false)
+            verify(veyra.detailRestore === false, "and off again")
+            veyra.fgEnabled = false
+            verify(!sw.enabled, "frame generation off: nothing to restore")
         }
         function test_rows_are_shown() {
             for (const n of ["pushfps-console-row", "pushfps-game-row", "pushfps-game-fps-row",

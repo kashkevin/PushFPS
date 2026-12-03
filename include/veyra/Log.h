@@ -41,6 +41,8 @@ public:
     // fresh file is started. 0 disables either check; off unless called, so worker
     // and test logs keep appending.
     void setRotation(uint64_t startBytes, uint64_t runningBytes);
+    // PushFPS Package 19 (veyra/LogGenerations.h): how many older files a rotation keeps (default 1: "<name>.old<ext>" only).
+    void setGenerations(unsigned keep);
     void closeFile();
     void setConsoleEnabled(bool enabled);
     // Enable before realtime producers start. Output I/O then belongs to a
@@ -85,6 +87,8 @@ private:
     size_t bufferedLogBytes_=0;
     std::wstring path_;
     uint64_t fileBytes_=0,rotateAtOpen_=0,rotateWhileRunning_=0,nextRotation_=0;
+    unsigned generations_=1;
+    bool moveGenerations(const std::wstring& current);   // caller holds sinkMutex_; true when the current file moved
     diagnostics::DiagnosticHistory diagnostics_;std::string latestProblem_;
 };
 

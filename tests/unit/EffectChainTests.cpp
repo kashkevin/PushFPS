@@ -304,6 +304,15 @@ void testExistingChainContracts() {
           check(!requiresGraphRebuild(dlss3, dlss3On) && dlss3.sameVideoConfiguration(dlss3On), "with another method the row changes nothing in the graph");
           auto vfg4 = vfg3; vfg4.multiplier = 4; auto vfg4On = vfg4; vfg4On.lowDelay = true;
           check(requiresGraphRebuild(vfg4, vfg4On), "a 4X ceiling may run 3X pairs: the pass is part of the graph there too"); }
+        // Package 19 stream "motion": Detail restore is switched live (the graph reads it once per pair, makes its passes the
+        // first time it is on and keeps them): never a rebuild, a new configuration or an applySettings parameter.
+        { auto vfg3 = base; vfg3.frameGenerationBackend = FrameGenerationBackend::Vfg; vfg3.multiplier = 3;
+          auto on = vfg3; on.detailRestore = true;
+          check(!requiresGraphRebuild(vfg3, on) && !requiresGraphRebuild(on, vfg3), "Detail restore switches without a rebuild, both ways");
+          check(vfg3.sameVideoConfiguration(on) && on.sameVideoConfiguration(vfg3), "Detail restore is never a new graph configuration (no new revision)");
+          check(on.sameActiveVideoParameters(vfg3), "Detail restore is read by the graph per pair, not through applySettings");
+          auto withTurn = on; withTurn.turnAssist = true;
+          check(requiresGraphRebuild(on, withTurn), "Turn assist beside it still rebuilds (its own passes)"); }
     }
 
     {

@@ -155,6 +155,21 @@ bool VideoPresenter::open(gfx::D3D12DeviceContext& ctx,HWND window,pipeline::Enh
             veyra::log::info("present-path",std::format("defaults statsReadings={} (one more frame-statistics reading per refresh on the presenting thread, only when the next Present is at least 1 ms away; "
                 "[cadence] extraReadings / extraReadingMaxUs; off: VEYRA_EXP_RP_STATS_READINGS=0 or VEYRA_TEST_RP_LEGACY_STATS_READINGS / PACKAGE16)",statsReadings_?1:0));
         }
+        {   // Package 19 (stream "s14-present", B1): the hold on a composed fixed refresh starts over with every graph change.
+            // Re-check 1 N1 (3 Dec): OFF by default. Its keep rule judges whole 10 s windows, and his unfocused windows differ by
+            // a median 1.47 ms on their own, so a free hold and a +1 ms hold would be decided alike: only with the test line
+            // VEYRA_TEST_RP_COMPOSED_HOLD=1 (environment or slipstream.ini) until a per-frame delay measure exists.
+            composedHoldSwitch_=pushComposedHoldEnabled(push_legacy_detail::one(pushEnvironment(),kPushComposedHoldTestLine),
+                                                        pushLegacyRestored(PushLegacyPart::ComposedHold19,pushEnvironment()));
+            composedHold_=PushComposedHold{};holdOutputInterval100ns_=0;holdCapacityDrops_=0;holdToScreenSum_=0;holdToScreenSeconds_=0;
+            holdReadoutSum_=0;holdReadoutSeconds_=0;
+            sink_.setSyncHold(1);
+            veyra::log::info("present-hold",std::format("defaults composedHold={} (OFF unless the test line VEYRA_TEST_RP_COMPOSED_HOLD=1 is set in the environment "
+                "or slipstream.ini: a composed path at the panel's own fixed refresh may then be held, sync interval k and the Present phase "
+                "locked, kept only when measured trials are better; its window-level delay test cannot yet tell a free hold from a +1 ms "
+                "one, PushComposedHold.h; VEYRA_TEST_RP_LEGACY_COMPOSED_HOLD or PACKAGE18 keep it off even with the line)",
+                composedHoldSwitch_?1:0));
+        }
         startAboveWatch();   // stream "s12-pace" (review 2 MUST 3): the windows-above walk, off this thread
         // Stream "s12-pace" (review 2 SHOULD 2): the probe's pipeline and buffers are made here, outside the paced path.
         if(thumbSwitch_&&!thumbs_){thumbs_=std::make_unique<PushFrameThumb>();if(!thumbs_->create(ctx.device())){thumbs_.reset();thumbSwitch_=false;}}
@@ -702,6 +717,7 @@ bool VideoPresenter::dxgiPresent(PendingPresent& p,gfx::CommandSlotRing& ring){
     const auto dxgiStart=std::chrono::steady_clock::now();
     lastPresentCallHost100ns_=std::chrono::duration_cast<std::chrono::nanoseconds>(dxgiStart.time_since_epoch()).count()/100;
     reflex_.presentStart(p.reflexFrame,p.generated);
+    applyComposedHold();   // Package 19 B1: the sync interval of this Present (1 unless the hold's trial or hold runs)
     const bool presented=sink_.present(st);
     reflex_.presentEnd(p.reflexFrame,p.generated);
     // Stream "present" R1: the UI learns that an item's picture is on screen only from a frame that was really presented
@@ -745,6 +761,7 @@ bool VideoPresenter::dxgiPresent(PendingPresent& p,gfx::CommandSlotRing& ring){
             for(const double v:sink_.pendingDisplayLatencyMs())pushFgHealth().toScreen(v,periodMs);
         }
         const auto scanout=displayStats?sink_.takeDisplayLatency():gfx::PresentSink::DisplayLatencySummary{};
+        if(scanout.samples){holdToScreenSum_+=scanout.p50Ms;++holdToScreenSeconds_;}   // Package 19 B1: the window's way to the screen
         if(displayStats)pushToScreenBoard().publish(scanout.p50Ms,scanout.p95Ms,scanout.samples,double(std::chrono::duration_cast<std::chrono::milliseconds>(presentEnd.time_since_epoch()).count()));
         if(scanout.samples||scanout.compositionMode>=0)veyra::log::info("display-latency",std::format("presentToScanoutP50Ms={:.3f} presentToScanoutP95Ms={:.3f} presentToScanoutMaxMs={:.3f} samples={} replacedAtLeast={} compositionMode={} refreshHz={:.3f} (DXGI frame statistics: Present call to the vblank that showed it, VSync and Automatic DXGI presents; Automatic dates only frames named as shown; compositionMode 0 composed 1 overlay 2 none 3 failure -1 unknown; not a photon measurement)",scanout.p50Ms,scanout.p95Ms,scanout.maxMs,scanout.samples,scanout.replacedAtLeast,scanout.compositionMode,sink_.displayRefreshHz()));
         const auto& timing=sink_.lastPresentTiming();
@@ -778,6 +795,9 @@ void VideoPresenter::observeOnScreen(bool generated){
     context.reflex=reflex_.active()?1:0;
     context.lock=phaseLockSwitch_?1:0;
     context.syncInterval=sink_.presentSyncInterval();
+    judgeComposedHold(lastOnScreen_,context,callMs);   // Package 19 B1: decided before the line, which shows the state it left
+    context.hold=PushComposedHold::name(composedHold_.state());context.holdSync=composedHold_.syncInterval();
+    context.holdTrials=composedHold_.trials();context.holdKept=composedHold_.kept();context.holdBackoffs=composedHold_.backoffs();context.otherCapMs=otherMarginCapMs_;
     veyra::log::info("cadence",formatPushCadence(lastOnScreen_,context));
     pushOnScreenBoard().publish(pushCadencePathCode(lastOnScreen_,context),lastOnScreen_.k,lastOnScreen_.evenPctMin,lastOnScreen_.evenPctMax,lastOnScreen_.spacingEvenPct,
         context.directPath==1&&context.driverVrr==1&&context.foreground==1,callMs);
@@ -799,6 +819,15 @@ void VideoPresenter::sampleStatistics(int64_t now100ns){
     onScreen_.extraReading(std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count());
 }
 int64_t VideoPresenter::phaseLockDue(int64_t deadline100ns,int64_t now100ns,double outputInterval100ns){
+    if(!phaseLockSwitch_&&composedHold_.lock()){
+        // Package 19 B1: the hold's lock. The hold itself checked this Present's path (PushComposedHold.h); only a fresh
+        // vblank clock is needed here. Never later than the deadline (pushPhaseLockDue).
+        const auto hold=sink_.refreshGrid();
+        if(!(hold.period100ns>0)||hold.lastVblank100ns<=0||now100ns-hold.lastVblank100ns>kPushPhaseLockMaxGridAge100ns)return deadline100ns;
+        const auto due=pushPhaseLockDue(deadline100ns,now100ns,hold.lastVblank100ns,hold.period100ns,pushPhaseLockOffset100ns(PushComposedHold::kOffsetMs,hold.period100ns));
+        if(due.missed&&deadline100ns!=phaseLockCounted_){onScreen_.phaseLockMissed();phaseLockCounted_=deadline100ns;}
+        return due.due100ns;
+    }
     if(!phaseLockSwitch_)return deadline100ns;
     const auto grid=sink_.refreshGrid();
     PushPhaseLockInputs in;
@@ -817,6 +846,64 @@ int64_t VideoPresenter::phaseLockDue(int64_t deadline100ns,int64_t now100ns,doub
     // Review 1 MUST 2: a move is counted at the Present itself (phaseLockPresented); here only a passed slot, once per frame.
     if(due.missed&&deadline100ns!=phaseLockCounted_){onScreen_.phaseLockMissed();phaseLockCounted_=deadline100ns;}
     return due.due100ns;
+}
+// Package 19 (stream "s14-present", B1; engine/PushComposedHold.h): what the next Present asks Windows for. Only a composed
+// path at the panel's own fixed refresh, with a whole number of refreshes per frame, can be held; everything else (VRR,
+// independent flip, Automatic, tearing, XeSS) presents with sync interval 1 as in Package 18.
+void VideoPresenter::applyComposedHold(){
+    if(!composedHoldSwitch_||sink_.xess()){sink_.setSyncHold(1);return;}
+    PushComposedHoldReading r;
+    r.switchOn=true;
+    r.vsync=sink_.vsyncEnabled()&&!sink_.presentTearing();
+    r.period100ns=sink_.measuredRefreshPeriod100ns();
+    r.nominalPeriod100ns=refreshHz_>=1.0?1e7/refreshHz_:0.0;
+    r.outputInterval100ns=holdOutputInterval100ns_;
+    r.clockStill=onScreen_.clockStillNow();
+    r.directFlip=sleepStatus_.known&&sleepStatus_.fullscreenIFlip;
+    r.driverVrr=sleepStatus_.known&&sleepStatus_.fsVrr;
+    const double nowMs=double(lastPresentCallHost100ns_)/10000;
+    const auto before=composedHold_.state();
+    // Review 1 S3: while the hold is not off, the foreground flag is read on every Present (the 250 ms watch is too slow).
+    if(before!=PushComposedHold::State::Off&&window_){const HWND root=GetAncestor(window_,GA_ROOT);foreground_=root&&GetForegroundWindow()==root?1:0;}
+    sink_.setSyncHold(composedHold_.present(pushComposedHoldRefreshes(r),foreground_,holdCovers_,nowMs));
+    if(composedHold_.state()!=before)
+        veyra::log::info("present-hold",std::format("state={} reason={} syncInterval={} foreground={} coversMonitor={} periodMs={:.3f} nominalMs={:.3f} backoffUntilS={:.0f} (left at once: PushComposedHold.h)",
+            PushComposedHold::name(composedHold_.state()),composedHold_.reason(),sink_.presentSyncInterval(),foreground_,holdCovers_,r.period100ns/10000,
+            r.nominalPeriod100ns/10000,composedHold_.state()==PushComposedHold::State::Backoff?(composedHold_.backoffUntilMs()-nowMs)/1000:0.0));
+}
+// Every [cadence] window: the hold judges the window just measured (baseline, trial or hold) and decides the next one.
+void VideoPresenter::judgeComposedHold(const PushOnScreenCadence::Summary& s,const PushCadenceContext& c,double nowMs){
+    const uint64_t drops=holdCapacityDrops_;
+    const double toScreen=holdToScreenSeconds_?holdToScreenSum_/holdToScreenSeconds_:-1.0;
+    const double readout=holdReadoutSeconds_?holdReadoutSum_/holdReadoutSeconds_:-1.0;
+    holdCapacityDrops_=0;holdToScreenSum_=0;holdToScreenSeconds_=0;holdReadoutSum_=0;holdReadoutSeconds_=0;
+    if(!composedHoldSwitch_)return;
+    const double nominalMs=refreshHz_>=1.0?1000.0/refreshHz_:0.0;
+    PushComposedHoldWindow w;
+    w.composedFixed=std::string_view(pushCadencePath(s,c))=="composed"&&!s.clockFrozen&&nominalMs>0&&s.periodMs>0&&
+                    std::abs(s.periodMs-nominalMs)<=0.02*nominalMs&&s.k>=2;
+    w.k=s.k;w.evenPctMin=s.evenPctMin;w.evenPctMax=s.evenPctMax;w.coveredPct=s.coveredPct;
+    w.waits=s.capacityWaits;w.drops=drops;w.toScreenP50Ms=toScreen;w.readoutMs=readout;
+    const auto before=composedHold_.state();
+    if(!composedHold_.window(w,nowMs))return;
+    const auto b=composedHold_.baseline();
+    const auto& t=before==PushComposedHold::State::Trial?composedHold_.trial():composedHold_.last();
+    veyra::log::info("present-hold",std::format(
+        "state={} from={} reason={} syncInterval={} k={} windowEvenPct={:.1f}..{:.1f} baselineEvenMid={:.1f} measuredEvenMid={:.1f} baselineWaits={} "
+        "measuredWaits={} baselineDrops={} measuredDrops={} baselineToScreenP50Ms={:.2f} measuredToScreenP50Ms={:.2f} baselineReadoutMs={:.2f} "
+        "measuredReadoutMs={:.2f} baselineCaptureToScreenMs={:.2f} measuredCaptureToScreenMs={:.2f} addedMs={:.2f} trials={} kept={} backoffs={} "
+        "backoffUntilS={:.0f} foreground={} coversMonitor={} vrrEnabled={} "
+        "(the hold on a composed fixed refresh, PushComposedHold.h: a baseline window without it, a trial window with sync interval k and "
+        "the Present phase locked kOffsetMs after the vblank, twice; kept only when every trial raises the even share at least 10 points, "
+        "capacity waits by at most 3 and drops by at most 2 per window, and the way from the capture callback to the screen (readout + "
+        "Present-to-screen median; the lock moves time between the two) by at most 0.5 ms; addedMs = that difference, -1 unknown; a window "
+        "without that measure decides nothing; any end but a change of the foreground window backs off 1, 2, 4, 8, then 15 minutes; "
+        "VEYRA_TEST_RP_LEGACY_COMPOSED_HOLD = 1 turns it off)",
+        PushComposedHold::name(composedHold_.state()),PushComposedHold::name(before),composedHold_.reason(),composedHold_.syncInterval(),s.k,
+        s.evenPctMin,s.evenPctMax,b.evenMid,t.evenMid,b.waits,t.waits,b.drops,t.drops,b.toScreenP50Ms,t.toScreenP50Ms,b.readoutMs,t.readoutMs,
+        b.totalMs(),t.totalMs(),b.totalMs()>=0&&t.totalMs()>=0?t.totalMs()-b.totalMs():-1.0,composedHold_.trials(),composedHold_.kept(),
+        composedHold_.backoffs(),composedHold_.state()==PushComposedHold::State::Backoff?(composedHold_.backoffUntilMs()-nowMs)/1000:0.0,
+        foreground_,holdCovers_,vrr_.enabled?1:0));
 }
 void VideoPresenter::recordOverlay(ID3D12Device* device,ID3D12GraphicsCommandList* list,pipeline::EnhanceGraph& graph,ID3D12Resource* backBuffer,unsigned backBufferIndex,unsigned windowW,unsigned windowH,bool& uploaded,bool& drew){
     uploaded=drew=false;
@@ -927,6 +1014,7 @@ void VideoPresenter::watchPresentPath(int64_t now100ns,unsigned windowW,unsigned
     const HWND root=GetAncestor(window_,GA_ROOT);
     foreground_=root&&GetForegroundWindow()==root?1:0;   // stream "s12-pace": also for [cadence]
     aboveCovers_.store(coversMonitor);   // stream "s12-pace": the worker walks only while ours covers its monitor
+    holdCovers_=coversMonitor?1:0;   // Package 19 B1 (review 1 S3): a window not covering its monitor is composed
     const auto region=pushRegionBoard().get();
     // Review S5: Windows' own answer beside the interface's decision (0 none/error, 1 empty, 2 one rectangle, 3 complex).
     int windowRgn=0;

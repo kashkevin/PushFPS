@@ -23,8 +23,8 @@
 namespace veyra::pipeline {
 namespace {
 constexpr unsigned kOutputs=2*(FrameBatch::Capacity-1);   // as VfgBackend
-constexpr unsigned kShotChangeConstants=12;                 // VfgShotChange.hlsl cbuffer
-constexpr UINT64 kShotChangeBytes=256;
+constexpr unsigned kShotChangeConstants=16;                 // VfgShotChange.hlsl cbuffer (stream "s14-present": +4, the flash rule)
+constexpr UINT64 kShotChangeBytes=256+4*2304;   // as VfgBackend (VfgShotChange.hlsl layout)
 constexpr unsigned kBlendConstants=6;                       // TestVfgBlend.hlsl cbuffer
 constexpr unsigned kMotionConstants=8;                      // TestVfgMotion.hlsl cbuffer (stream "s13-turn")
 constexpr unsigned kLists=kOutputs+2;                       // command lists of the fake queue, reused in turn
@@ -127,7 +127,7 @@ struct TestVfgBackend::Impl {
         return hr(context->device()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&resource)),"Create buffer");
     }
     // As VfgBackend::Impl::recordShotChangeTest: the same shader, constants and states.
-    void recordShotChangeTest(ID3D12GraphicsCommandList* list,unsigned parity,bool compare){
+    void recordShotChangeTest(ID3D12GraphicsCommandList* list,unsigned parity,bool compare,unsigned sceneFlags){
         auto* current=inputs[parity].Get();auto* previous=inputs[1-parity].Get();
         std::array<D3D12_RESOURCE_BARRIER,3> barriers{};
         transition(barriers[0],current,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -139,6 +139,10 @@ struct TestVfgBackend::Impl {
             float(scene.replacementSadThreshold),float(scene.replacementHistogramThreshold),float(scene.flashSadThreshold),float(scene.flashHistogramThreshold)};
         std::array<uint32_t,kShotChangeConstants> constants={width,height,footprint.Footprint.RowPitch,format==DXGI_FORMAT_R10G10B10A2_UNORM?1u:0u,parity,compare?1u:0u};
         std::memcpy(constants.data()+6,thresholds.data(),sizeof(thresholds));
+        // Stream "s14-present" (T8): the flash rule's switch and constants (core/SceneFlash.h, as the CPU analyser).
+        const core::SceneFlashConfig flashRule{};
+        const std::array<float,3> flashValues={float(flashRule.returnRatio),float(flashRule.structureRankSad),float(flashRule.flatSpread)};
+        constants[12]=sceneFlags;std::memcpy(constants.data()+13,flashValues.data(),sizeof(flashValues));
         list->SetComputeRootSignature(cutRoot.Get());list->SetPipelineState(cutPso.Get());
         list->SetComputeRoot32BitConstants(0,kShotChangeConstants,constants.data(),0);
         list->SetComputeRootShaderResourceView(1,previous->GetGPUVirtualAddress());
@@ -328,7 +332,7 @@ bool TestVfgBackend::initialize(gfx::D3D12DeviceContext& context,unsigned width,
     return true;
 }
 bool TestVfgBackend::created()const{return impl_->ready;}
-bool TestVfgBackend::capture(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned parity,bool comparePrevious){
+bool TestVfgBackend::capture(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned parity,bool comparePrevious,unsigned sceneFlags,VfgBackend::PassMark mark){
     auto& p=*impl_;if(!p.ready||p.failed.load()||!list||!texture||parity>1)return false;
     const auto desc=texture->GetDesc();if(desc.Width!=p.width||desc.Height!=p.height||desc.Format!=p.format)return false;
     auto* buffer=p.inputs[parity].Get();
@@ -337,7 +341,7 @@ bool TestVfgBackend::capture(ID3D12GraphicsCommandList* list,ID3D12Resource* tex
     D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=texture;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=buffer;dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint=p.footprint;
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
-    if(p.gpuShotChange)p.recordShotChangeTest(list,parity,comparePrevious);
+    if(p.gpuShotChange){mark(list,false);p.recordShotChangeTest(list,parity,comparePrevious,sceneFlags);mark(list,true);}
     else{std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(1,&barrier);}
     ++p.inputRevision;return true;
 }
@@ -351,10 +355,10 @@ VfgBackend::SubmissionState TestVfgBackend::submissionState(unsigned slot)const{
     return slot<kOutputs?impl_->states[slot].load():VfgBackend::SubmissionState::Failed;
 }
 // Identical to VfgBackend::copyOutput (the same predicated choice on the shot-change result).
-bool TestVfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned slot,VfgOutputWriter* writer){
+bool TestVfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* texture,unsigned slot,VfgOutputWriter* writer,ID3D12Resource* source){
     auto& p=*impl_;if(!p.ready||!list||!texture||slot>=2*(p.maxMultiplier-1))return false;
     const auto desc=texture->GetDesc();if(desc.Width!=p.width||desc.Height!=p.height||desc.Format!=p.format)return false;
-    auto* buffer=p.outputs[slot].Get();
+    auto* buffer=source?source:p.outputs[slot].Get();
     D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=buffer;src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src.PlacedFootprint=p.footprint;
     D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=texture;dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     if(!p.gpuShotChange){
@@ -383,6 +387,9 @@ bool TestVfgBackend::copyOutput(ID3D12GraphicsCommandList* list,ID3D12Resource* 
     transition(barriers[0],buffer,readState,D3D12_RESOURCE_STATE_COMMON);
     transition(barriers[1],current,readState,D3D12_RESOURCE_STATE_COMMON);
     list->ResourceBarrier(2,barriers.data());return written;
+}
+ID3D12Resource* TestVfgBackend::outputBuffer(unsigned slot)const{
+    return impl_->ready&&slot<2*(impl_->maxMultiplier-1)?impl_->outputs[slot].Get():nullptr;
 }
 ID3D12Resource* TestVfgBackend::alignedBuffer()const{return impl_->ready?impl_->alignedInput.Get():nullptr;}
 uint64_t TestVfgBackend::gpuShotChangeCuts()const{

@@ -6,7 +6,8 @@
 // by the graph for every real frame (no rebuild; the pattern of pipeline/NisSettings.h and engine/PushDownscale.h).
 //   guard     preference pushHudGuard (unset = on): HUD Guard, the crosshair-copy part of Live HUD Lock. Off: the lock
 //             alone (nothing of the guard is recorded for a frame; its textures stay allocated with the lock).
-//   mark      preference pushHudGuardMark (unset = off): the soft-edge rule for the mark at the aim point
+//   mark      preference pushHudGuardMark (unset = on since stream "s14-xhair"; VEYRA_TEST_RP_LEGACY_HUD_MARK_DEFAULT or
+//             _PACKAGE18 = 1: unset = off, ui/bridge/Preferences.cpp): the soft-edge rule for the mark at the aim point
 //             (PushHudGuardParams::mark). Only with the guard and the fast path.
 //   evidence  preference pushEvidence (unset = on): the evidence crops (pipeline/PushEvidence.h).
 //   evidenceSource  set by the engine when a source opens: true only for a capture card or a console stream (PS5 Remote
@@ -19,7 +20,7 @@
 namespace veyra::pipeline {
 
 struct PushHudSwitches {
-    std::atomic<bool> guard{true}, mark{false}, evidence{true}, evidenceSource{false};
+    std::atomic<bool> guard{true}, mark{true}, evidence{true}, evidenceSource{false};
 };
 inline PushHudSwitches& pushHudSwitches() {
     static PushHudSwitches value;

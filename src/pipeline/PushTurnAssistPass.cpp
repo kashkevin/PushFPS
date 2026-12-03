@@ -206,13 +206,21 @@ bool PushTurnAssistPass::prepare(ID3D12GraphicsCommandList* list, unsigned parit
     return true;
 }
 
+bool PushTurnAssistPass::canWrite(unsigned slot) const {
+    return slot < generatedCount_ && generated_[slot] && resolvePso_ && heap_ && stateNow_ == kStateRead;
+}
+
 bool PushTurnAssistPass::write(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, unsigned slot, ID3D12Resource* generated, ID3D12Resource* current) {
-    if (!list || !texture || !generated || !current || slot >= generatedCount_ || generated_[slot] != texture || !resolvePso_ ||
-        stateNow_ != kStateRead) {
+    const bool forced = refuseNext_;
+    refuseNext_ = false;
+    if (forced || !list || !texture || !generated || !current || !canWrite(slot) || generated_[slot] != texture) {
+        // Package 19 T7: a refusal is handled (the frame shows B; the graph logs its own line with the counts and turns Turn
+        // assist off after the third): a warning, not an error.
         if (refusedTotal_++ == 0)
-            log::error("turn-assist", std::format("put-back refused (slot={} views={} viewMatches={} state={}): frame generation fails for this "
-                                                  "frame instead of showing it in the aligned position (logged once)",
-                                                  slot, generatedCount_, slot < generatedCount_ && generated_[slot] == texture ? 1 : 0, unsigned(stateNow_)));
+            log::warn("turn-assist", std::format("put-back refused (slot={} views={} viewMatches={} state={}{}): this frame shows the real frame "
+                                                  "instead of a frame in the aligned position; frame generation continues (logged once)",
+                                                  slot, generatedCount_, slot < generatedCount_ && generated_[slot] == texture ? 1 : 0, unsigned(stateNow_),
+                                                  forced ? " forced by VEYRA_TEST_TURN_FORCE_REFUSE" : ""));
         return false;
     }
     barrier(list, texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

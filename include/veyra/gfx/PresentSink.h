@@ -159,7 +159,14 @@ public:
     const std::array<DatedScanout,16>& datedScanouts()const{return datedScanouts_;}
     // What the frame statistics did since the last call (PushScanoutAudit.h, line [slipstream-scanout]).
     engine::PushScanoutAudit::Summary takeScanoutAudit(){return scanoutAudit_.take();}
-    int presentSyncInterval()const{return desc_.vsync?1:0;}
+    int presentSyncInterval()const{return desc_.vsync?int(syncHold_):0;}
+    // PushFPS Package 19 (stream "s14-present", B1; engine/PushComposedHold.h): the sync interval of the next Presents while
+    // the presentation has vsync (1..4; 1 = as before). Changing it marks the contract line for logging.
+    void setSyncHold(unsigned k){const unsigned v=k<1?1u:(k>4?4u:k);if(v!=syncHold_){syncHold_=v;presentContractDirty_=true;}}
+    bool vsyncEnabled()const{return desc_.vsync;}
+    // The refresh period measured from the last two frame-statistics readings (100 ns), 0 while none was measured (unlike
+    // refreshGrid(), which falls back to the display's nominal rate).
+    double measuredRefreshPeriod100ns()const;
     bool presentTearing()const{return desc_.tearing&&!desc_.vsync&&tearingSupported_;}
     // SetMaximumFrameLatency in force: 1 while pacing, 3 otherwise, -1 without a waitable chain
     // (DXGI's default then applies).
@@ -258,6 +265,7 @@ private:
     uint64_t replacedPresents_=0;
     int64_t lastSyncQpc_=0;
     double refreshQpc_=0,latchMs_=2;
+    unsigned syncHold_=1;   // Package 19 B1: the sync interval while vsync (setSyncHold)
     bool displayLatencyEnabled_=true;
     std::vector<double> displayLatencyMs_;
     bool slipstreamStats_=false;

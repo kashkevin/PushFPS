@@ -15,14 +15,21 @@
 // Only with VEYRA_EXP_RP_STALL_WITNESS_DEEP=1 (environment only: not on slipstream.ini's allow-list; read once): the 10 ms normal-priority probe
 // thread (a high-resolution timer re-armed below the clock tick keeps the system clock at its fastest rate while it runs)
 // and the disk / network byte counters (the network one queries every adapter driver once a second).
+// Stream "s14-present" (B4 evidence, veyra/engine/PushGapEvidence.h), also always on while a capture card runs: a hidden
+// top-level window counts device-node changes, other device broadcasts, display changes, power broadcasts and session
+// changes per second (on its own thread that only pumps messages: review 1 S2); and 3 s after a gap a [capture-gap-cause]
+// line (beside [capture-stall-cause], same stall=N) gives the card's audio, the picture's continuity, the sample's flags
+// and those counts as evidence of which part held the pictures back; [capture-gap-summary] when the card stops.
 // The sampler measures itself (samplerUs) and spaces the process call when it costs more (PushWitnessBudget).
 // Unverified on Windows.
 #include "veyra/source/PushStallWitnessWin.h"
 #include "veyra/engine/PushStallWitness.h"
+#include "veyra/engine/PushGapEvidence.h"
 #include "veyra/engine/PushBoundedStop.h"
 #include "veyra/engine/PushLegacyEnv.h"
 #include "veyra/Log.h"
 #include <windows.h>
+#include <dbt.h>
 #include <cfgmgr32.h>
 #include <intrin.h>
 #include <pdh.h>
@@ -72,6 +79,15 @@ PushStallMailbox g_mailbox;
 PushAtomicMax g_copyMax, g_pickupMax, g_probeLateMax;
 std::atomic<std::uint32_t> g_events{0};
 PushCopyWatch g_watch;   // capture callback thread only
+// Stream "s14-present": notification counts of the current second (the notification thread's window procedure adds, the
+// sampler takes), whether that window is up, the picture's width, what the capture audio is, and the driver's own
+// dropped-frame count over the connect (read by the capture source on its own thread at start and close; review 1 S2:
+// the witness itself makes no driver call and holds no capture-graph reference).
+std::atomic<std::uint32_t> g_devnodes{0}, g_deviceOther{0}, g_display{0}, g_power{0}, g_session{0};
+std::atomic<int> g_notifyUp{0};
+std::atomic<unsigned> g_captureWidth{0};
+std::atomic<int> g_audioBinding{-1};
+std::atomic<long long> g_driverDropped{-1};
 
 // --- PDH ----------------------------------------------------------------------------------------------------------------
 struct Pdh {
@@ -204,6 +220,68 @@ PushHypervisorInfo readHypervisor() {
     return pushDecodeHypervisor(ecx, maxLeaf, iface, priv);
 }
 
+// --- the notification window (stream "s14-present"): hidden, top-level (message-only windows get no broadcasts) ----------
+LRESULT CALLBACK notifyProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_DEVICECHANGE: (wParam == DBT_DEVNODES_CHANGED ? g_devnodes : g_deviceOther).fetch_add(1, std::memory_order_relaxed); break;
+    case WM_DISPLAYCHANGE: g_display.fetch_add(1, std::memory_order_relaxed); break;
+    case WM_POWERBROADCAST: g_power.fetch_add(1, std::memory_order_relaxed); break;
+    case 0x02B1 /* WM_WTSSESSION_CHANGE */: g_session.fetch_add(1, std::memory_order_relaxed); break;
+    default: break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+// Session notices need WTSRegisterSessionNotification (wtsapi32, loaded here: no new link dependency).
+struct NotifyWindow {
+    HWND hwnd = nullptr;
+    HMODULE wts = nullptr;
+    bool session = false;
+    void open() {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof wc;
+        wc.lpfnWndProc = notifyProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"PushFpsGapWitness";
+        RegisterClassExW(&wc);   // fails harmlessly when a previous capture session registered it
+        hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!hwnd) return;
+        wts = LoadLibraryW(L"wtsapi32.dll");
+        using Register = BOOL(WINAPI*)(HWND, DWORD);
+        if (wts)
+            if (auto reg = reinterpret_cast<Register>(reinterpret_cast<void*>(GetProcAddress(wts, "WTSRegisterSessionNotification"))))
+                session = reg(hwnd, 0 /* NOTIFY_FOR_THIS_SESSION */) != FALSE;
+    }
+    void close() {
+        if (hwnd && session && wts) {
+            using Unregister = BOOL(WINAPI*)(HWND);
+            if (auto unreg = reinterpret_cast<Unregister>(reinterpret_cast<void*>(GetProcAddress(wts, "WTSUnRegisterSessionNotification")))) unreg(hwnd);
+        }
+        if (hwnd) DestroyWindow(hwnd);
+        if (wts) FreeLibrary(wts);
+        hwnd = nullptr;
+        wts = nullptr;
+    }
+};
+// Review 1 S2: the window lives on its own thread that only pumps messages (no counter, no driver call, no COM), so
+// broadcasts (device query-remove, settings, logoff and shutdown) are answered at once, and the thread ends with the
+// witness whatever the sampler does (release() waits for it at most kStopLimit; it cannot block).
+void notifyLoop(HANDLE stop) {
+    NotifyWindow window;
+    window.open();
+    g_notifyUp.store(window.hwnd ? 1 : 0, std::memory_order_release);
+    log::info("capture-gap-cause", std::format("notify window={} sessionNotify={} (stream s14-present: a hidden top-level window on its own thread that "
+                                               "only pumps messages; never shown, never activated, not in Alt-Tab; counts only)",
+                                               window.hwnd ? 1 : 0, window.session ? 1 : 0));
+    for (;;) {
+        const DWORD w = MsgWaitForMultipleObjects(1, &stop, FALSE, INFINITE, QS_ALLINPUT);
+        if (w != WAIT_OBJECT_0 + 1) break;   // the stop event (or a failure)
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
+    g_notifyUp.store(0, std::memory_order_release);
+    window.close();
+}
+
 class Sampler {
 public:
     void run(HANDLE stop) {
@@ -246,13 +324,18 @@ public:
                       "turns the witness off)");
         lastMono_ = monoNowMs();
         wallOffset_ = double(wallNowMs()) - lastMono_;
+        log::info("capture-gap-cause", "witness=on (stream s14-present: evidence of which part held the pictures back at a gap: "
+                                       "[capture-gap-cause] per gap, [capture-gap-summary] when the card stops)");
         std::int64_t second = 0;
         while (WaitForSingleObject(stop, 1000) == WAIT_TIMEOUT) {
             second_ = second;
             sample(second++);
             core_.takeFrom(g_mailbox);
+            analyseEarly();   // stream "s14-present"
             if (core_.ready(monoNowMs())) write();
         }
+        summary_.setDriverDropped(g_driverDropped.load(std::memory_order_acquire));
+        log::info("capture-gap-summary", summary_.line());
 #if defined(_MSC_VER)
         for (auto h : power)
             if (h) PowerSettingUnregisterNotification(h);
@@ -317,6 +400,13 @@ private:
         s.enginePickupMaxMs = g_pickupMax.takeMax();
         s.normalWakeMaxMs = probeOk.load(std::memory_order_relaxed) ? g_probeLateMax.takeMax() : -1;
         s.events = g_events.exchange(0, std::memory_order_relaxed);
+        if (g_notifyUp.load(std::memory_order_acquire)) {   // stream "s14-present"
+            s.devnodes = g_devnodes.exchange(0, std::memory_order_relaxed);
+            s.deviceOther = g_deviceOther.exchange(0, std::memory_order_relaxed);
+            s.displayChanges = g_display.exchange(0, std::memory_order_relaxed);
+            s.powerBroadcasts = g_power.exchange(0, std::memory_order_relaxed);
+            s.sessionChanges = g_session.exchange(0, std::memory_order_relaxed);
+        }
         const double offset = double(s.wallMs) - t0;
         if (std::abs(offset - wallOffset_) > 20.0) { s.timeJumpMs = offset - wallOffset_; s.events |= kWitnessTimeJump; }
         wallOffset_ = offset;
@@ -371,7 +461,51 @@ private:
                              });
         s.topOtherCpuPct = s.topCount > 0 ? s.topCpuPct[0] : 0.0;
     }
+    // Stream "s14-present": the pictures and the audio around a pending gap are read from their rings at the first second
+    // that is 0.45 s after it (0.45-1.45 s; the thumbnail ring holds 4.3 s at 120 Hz); the line itself waits for the 3 s after.
+    PushGapCause analyse(const PushStallReport& r) const {
+        const unsigned width = g_captureWidth.load(std::memory_order_relaxed);
+        return pushAnalyseGap(0, r.wallMs, r.monoMs, r.received, r.gapMs, pushCaptureThumbs(), pushCardAudioArrivals().snapshot(), monoNowMs(),
+                              width ? double(width) / kPushThumbW : 60.0);
+    }
+    void analyseEarly() {
+        const auto& p = core_.pendingReport();
+        if (!p || p->kind != 1 || monoNowMs() < p->monoMs + 450.0) return;
+        if (early_ && earlyMonoMs_ == p->monoMs && earlyReceived_ == p->received) return;
+        early_ = analyse(*p);
+        earlyMonoMs_ = p->monoMs;
+        earlyReceived_ = p->received;
+    }
+    // The [capture-gap-cause] line of the stall just written (gaps only), with the per-second samples around it.
+    void writeGapCause(const PushStallReport& r) {
+        PushGapCause g = early_ && earlyMonoMs_ == r.monoMs && earlyReceived_ == r.received ? *early_ : analyse(r);
+        early_.reset();
+        g.stall = core_.stalls();
+        g.audioSource = pushGapAudioSourceName(g_audioBinding.load(std::memory_order_relaxed));
+        const auto& ring = core_.ring();
+        const auto add = [](double& total, double v) { if (v >= 0) total = (total < 0 ? 0 : total) + v; };
+        for (std::size_t i = 0; i < ring.size(); ++i) {
+            const auto& s = ring.at(i);
+            const double dt = s.monoMs - r.monoMs;
+            if (dt >= -1000.0 && dt <= 1500.0) {
+                add(g.devnodes, s.devnodes);
+                add(g.deviceOther, s.deviceOther);
+                add(g.display, s.displayChanges);
+                add(g.power, s.powerBroadcasts);
+                add(g.session, s.sessionChanges);
+            }
+        }
+        summary_.add(g);
+        log::info("capture-gap-cause", pushFormatGapCause(g));
+    }
     void write() {
+        const auto report = core_.pendingReport();   // stream "s14-present": emit() consumes it
+        const std::uint64_t written = core_.stalls();
+        writeCore();
+        if (report && report->kind == 1 && core_.stalls() != written) writeGapCause(*report);
+        if (!core_.pending()) early_.reset();
+    }
+    void writeCore() {
         PushWitnessContext context;
         context.hypervisor = hv_;
         context.vmWorkers = vmWorkers_;
@@ -384,6 +518,10 @@ private:
     Pdh pdh_;
     PushHypervisorInfo hv_;
     PushStallWitnessCore core_;
+    PushGapSummary summary_;   // stream "s14-present"
+    std::optional<PushGapCause> early_;
+    double earlyMonoMs_ = -1;
+    std::uint64_t earlyReceived_ = 0;
     PushWitnessBudget budget_;
     PushProcessCpuTable table_;
     std::vector<std::uint8_t> procBuffer_;
@@ -424,10 +562,10 @@ struct Runner {
     std::mutex mutex;   // acquire / release only (capture source start / close), never the frame path
     int users = 0;
     HANDLE stop = nullptr;
-    std::thread sampler, probe;
+    std::thread sampler, probe, notify;   // notify: stream "s14-present" (review 1 S2), the hidden window's own thread
     Sampler* state = nullptr;
     // Set by each thread as its last action (pushJoinWithin); heap, so a detached thread never writes freed memory.
-    std::shared_ptr<std::atomic<bool>> samplerDone, probeDone;
+    std::shared_ptr<std::atomic<bool>> samplerDone, probeDone, notifyDone;
 };
 // Release review REL16 SHOULD 1: a sampler that did not stop within kStopLimit (stuck inside PDH) switched the witness off
 // for the rest of the process.
@@ -454,12 +592,16 @@ void acquire() {
     r.state = new Sampler();
     r.samplerDone = std::make_shared<std::atomic<bool>>(false);
     r.probeDone = std::make_shared<std::atomic<bool>>(false);
+    r.notifyDone = std::make_shared<std::atomic<bool>>(false);
+    g_driverDropped.store(-1, std::memory_order_release);
     try {
         if (deepOn()) r.probe = std::thread([stop = r.stop, ok = &r.state->probeOk, done = r.probeDone] { probeLoop(stop, ok); done->store(true, std::memory_order_release); });
+        r.notify = std::thread([stop = r.stop, done = r.notifyDone] { notifyLoop(stop); done->store(true, std::memory_order_release); });
         r.sampler = std::thread([stop = r.stop, state = r.state, done = r.samplerDone] { state->run(stop); done->store(true, std::memory_order_release); });
     } catch (...) {
         SetEvent(r.stop);
         if (r.probe.joinable()) r.probe.join();
+        if (r.notify.joinable()) r.notify.join();
         CloseHandle(r.stop);
         r.stop = nullptr;
         delete r.state;
@@ -480,12 +622,17 @@ void release() {
     SetEvent(r.stop);
     // Bounded (REL16 SHOULD 1): the engine thread waits at most kStopLimit per thread. A thread that does not finish keeps
     // its Sampler and stop event for ever (leaked, never freed under it) and the witness is off for the process.
+    // The window's thread first: it only pumps messages, so it ends at once and the window is gone even if the sampler is
+    // stuck below (review 1 S2: PushFPS never hangs on exit and never keeps an unpumped window).
+    // Re-check 1 N3: its result counts like the others': a thread that did not stop keeps the stop event (never closed under
+    // a thread that may still wait on it) and the witness is off for the process.
+    const bool notifyStopped = pushJoinWithin(r.notify, *r.notifyDone, kStopLimit);
     const bool samplerStopped = pushJoinWithin(r.sampler, *r.samplerDone, kStopLimit);
     const bool probeStopped = pushJoinWithin(r.probe, *r.probeDone, kStopLimit);
-    if (!samplerStopped || !probeStopped) {
+    if (!samplerStopped || !probeStopped || !notifyStopped) {
         g_stuck.store(true, std::memory_order_release);
         log::warn("capture-stall-cause", std::format("witness=off reason=sampler-stuck (did not stop within {} ms: {}; its objects are kept, the witness is off for this run of PushFPS)",
-                                                     kStopLimit.count(), !samplerStopped ? "sampler" : "probe"));
+                                                     kStopLimit.count(), !samplerStopped ? "sampler" : !probeStopped ? "probe" : "notify window"));
         r.stop = nullptr;
         r.state = nullptr;
         return;
@@ -511,6 +658,16 @@ void onCallback(double arrivalDeltaMs, double ptsDeltaMs, double copyMs, std::ui
 
 void onEnginePickup(double ms) {
     if (g_active.load(std::memory_order_relaxed)) g_pickupMax.note(ms);
+}
+
+void setCaptureWidth(unsigned width) { g_captureWidth.store(width, std::memory_order_relaxed); }
+void setAudioBinding(int code) { g_audioBinding.store(code, std::memory_order_relaxed); }
+
+void setDriverDropped(long long overConnect) { g_driverDropped.store(overConnect, std::memory_order_release); }
+
+void onThumb(const std::uint8_t* luma, std::size_t pitch, std::size_t step, std::uint64_t number, std::uint32_t flags, std::uint64_t betweenCycles) {
+    if (!g_active.load(std::memory_order_relaxed) || !luma) return;
+    pushCaptureThumbs().push(monoNowMs(), number, flags, betweenCycles, luma, pitch, step);
 }
 
 }  // namespace veyra::source::stall_witness

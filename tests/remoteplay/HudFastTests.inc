@@ -13,17 +13,18 @@
 
 TEST(hud_switch_defaults) {
     using namespace veyra::pipeline;
-    // The defaults: the guard on, the soft-edge rule off, the evidence crops on but only once the engine has said that a
-    // capture card or a console stream plays (review 1 SHOULD 3 c: never a piece of a captured screen, a window or a file).
+    // The defaults: the guard on, the soft-edge rule on (stream "s14-xhair": the owner's choice after Package 18), the
+    // evidence crops on but only once the engine has said that a capture card or a console stream plays (review 1 SHOULD 3
+    // c: never a piece of a captured screen, a window or a file).
     PushHudSwitches fresh;
-    CHECK(fresh.guard.load() && !fresh.mark.load() && fresh.evidence.load() && !fresh.evidenceSource.load());
+    CHECK(fresh.guard.load() && fresh.mark.load() && fresh.evidence.load() && !fresh.evidenceSource.load());
 }
 
 TEST(evidence_crops_lie_at_the_centre_and_at_a_quarter_of_the_width) {
     using namespace veyra::pipeline;
     const auto c = pushEvidenceRect(0, 3840, 2160), s = pushEvidenceRect(1, 3840, 2160);
     CHECK(c.w == 192 && c.h == 192 && c.x == 1920 - 96 && c.y == 1080 - 96);
-    CHECK(s.w == 256 && s.h == 256 && s.x == 960 - 128 && s.y == 1080 - 128);
+    CHECK(s.w == 384 && s.h == 384 && s.x == 960 - 192 && s.y == 1080 - 192);   // Package 19 (stream "s14-present" B3): 384 px
     // A picture smaller than a crop: the whole picture, never outside it.
     const auto small1 = pushEvidenceRect(1, 160, 112), small0 = pushEvidenceRect(0, 160, 112);
     CHECK(small1.x == 0 && small1.y == 0 && small1.w == 160 && small1.h == 112 && small0.w == 160 && small0.h == 112);
@@ -80,6 +81,15 @@ TEST(evidence_motion_measures_and_header) {
     std::uint32_t last[2];
     std::memcpy(last, bytes.data() + bytes.size() - 8, sizeof last);
     CHECK(last[0] == 18 && last[1] == 667);
+    // Stream "s14-xhair": the shift's source. A fresh header's shift is unknown; known with the refill's flags 16 and 128
+    // it is the aim refill's checked d; known without them (files before that stream) the side crop's estimate.
+    PushEvidenceHeader fresh;
+    std::memcpy(v, pushEvidenceHeaderBytes(fresh).data() + 8, sizeof v);
+    CHECK(std::int32_t(v[10]) == kPushEvidenceShiftUnknown && std::int32_t(v[11]) == kPushEvidenceShiftUnknown);
+    CHECK(std::string(pushEvidenceShiftSource(1u | 2u | 4u | 16u | 128u, kPushEvidenceShiftUnknown)) == "none");
+    CHECK(std::string(pushEvidenceShiftSource(1u | 2u | 4u | 16u | 128u, -48)) == "aim");
+    CHECK(std::string(pushEvidenceShiftSource(1u | 2u | 4u | 16u, -48)) == "crop");
+    CHECK(std::string(pushEvidenceShiftSource(7u, -40)) == "crop");
 }
 
 // Review 1 SHOULD 3 (b): the ring of evidence files goes on after the newest file an earlier session left.

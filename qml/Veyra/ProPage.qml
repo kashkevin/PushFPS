@@ -1903,6 +1903,19 @@ VPage {
                                 }
                             }
                             PushEffectNote { objectName: "list-fg-note-turnAssist"; effect: fgEffect.facts; setting: "turnAssist"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 1 }
+                            // Package 19 stream "motion": Detail restore, NVIDIA VFG only, off by default (EnhancementSettings::detailRestore).
+                            VRow {
+                                objectName: "list-fg-detailrestore-row"
+                                label: qsTr("细节恢复（试验）")
+                                visible: veyra.fgBackendName === "vfg"
+                                hint: qsTr("只用于 NVIDIA VFG。画面运动时，补帧会丢掉大部分最细的细节。开启后，每一帧补帧从时间上更近的那张原帧里，按测得的运动取回最细的一层细节；补帧的位置和较粗的画面不变。只在两张原帧彼此一致、又与补帧一致的地方取回，同一对原帧之间的补帧在同样的地方取回。离线模拟中大部分最细的细节回到了原帧的水平，少数细节很密的地方（如草木）比原帧稍锐；在真实显卡上的效果还没有验证。已知不足（离线模拟）：草木等不规则运动一两个像素的地方，细节可能放到稍有偏差的位置；“实时 HUD 锁定”还没识别出的 HUD（开始的几秒，或关闭“实时 HUD 锁定”时）只有画面正中的准星区域受保护，对比度低、带描边的 HUD 元素可能在旁边出现淡淡的副本或变淡；两张原帧之间转动超过约 200 像素时不取回（开启转向辅助时除外）。“实时 HUD 锁定”已识别的像素和准星区域既不改动、也不取用；“实时 HUD 锁定”以没有识别结果的旧方式运行时不开启。第一次开启时要创建约 210 MB（4K；开启转向辅助时约 300 MB）显存的缓冲区，可能卡顿一次；显存不足时不开启。每一帧补帧都多一次处理，补帧会因此稍晚显示（估计第一帧约 0.6–1.0 毫秒，第二帧约 1.2–1.7 毫秒，开启转向辅助时更多；未实测）。开启“更低延迟”时，被预测的那一对帧不处理")
+                                VSwitch {
+                                    objectName: "list-fg-detailrestore"
+                                    checked: veyra.detailRestore === true
+                                    onToggled: checked => veyra.detailRestore = checked
+                                }
+                            }
+                            PushEffectNote { objectName: "list-fg-note-detailRestore"; effect: fgEffect.facts; setting: "detailRestore"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 1 }
                             VRow {
                                 label: qsTr("DLSS 性能模式")
                                 visible: veyra.fgBackendName === "dlss"

@@ -8,6 +8,7 @@
 #include "veyra/sink/AudioPopGuard.h"
 #include "veyra/remoteplay/SmartLinkShared.h"
 #include "veyra/diagnostics/CapturePcmRecording.h"
+#include "veyra/engine/PushGapEvidence.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -640,6 +641,9 @@ bool CaptureAudioSession::start(std::wstring excludedEndpoint){
 void CaptureAudioSession::stop(){p_->stop=true;p_->wake.notify_all();if(p_->thread.joinable())p_->thread.join();std::lock_guard lock(p_->mutex);p_->recording.finish();p_->input.clear();p_->inputBytes=p_->convertingBytes=0;p_->clearPcmLocked();p_->state.bufferedMs=0;p_->state.driftCorrectionPpm=0;}
 bool CaptureAudioSession::push(const void* data,size_t bytes,double pts,bool discontinuity){
     auto& p=*p_;if(!data||!p.format.nBlockAlign||bytes%p.format.nBlockAlign||bytes>p.format.nAvgBytesPerSec/2||!std::isfinite(pts))return false;if(!bytes)return true;
+    // Stream "s14-present" (engine/PushGapEvidence.h): every block's arrival, for the capture-gap evidence (did the card's
+    // audio stop with its picture?). One 64-bit store, no lock.
+    engine::pushCardAudioArrivals().push(engine::pushGapClockMs(),discontinuity);
     std::lock_guard lock(p.mutex);
     if(p.stop||(!p.state.error.empty()&&!p.state.outputRecovering))return true;
     const auto arrival=hostTime();

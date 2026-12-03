@@ -102,6 +102,7 @@ class Run:
     submit_ts: list = field(default_factory=list)        # log seconds of each [submit] (parallel to submits)
     exit_totals: list = field(default_factory=list)      # (log seconds, {exit: session total}) from [capture-timing] lowDelayExits=
     fg_drops: list = field(default_factory=list)         # dicts of [fg-drops] (session totals of generated frames dropped)
+    capture_gaps: list = field(default_factory=list)     # dicts of [capture-gap] (Package 19 B4: one per capture event)
 
 
 def parse_log(text: str, run: Run) -> None:
@@ -158,6 +159,8 @@ def parse_log(text: str, run: Run) -> None:
             run.predict.append(msg)
         elif tag == "fg-drops":
             run.fg_drops.append(kv(msg))
+        elif tag == "capture-gap":
+            run.capture_gaps.append(kv(msg))
         elif tag == "capture-test":
             run.capture_test.append(msg)
         elif tag == "log-backpressure":
@@ -397,6 +400,10 @@ RUNS = {
     # (before / after; notes, not asserted: the model shows it is not never-later for every real frame).
     "stallRideClock": ("card30", OWNER, dict(OWNER_ENV, VEYRA_TEST_REPLAY_STALL="6,120", VEYRA_EXP_RP_STALL_CLOCK="1"), "main"),
     "stallRideClock60": ("card60", OWNER + ["--content-auto"], dict(OWNER_ENV, VEYRA_TEST_REPLAY_STALL="6,120", VEYRA_EXP_RP_STALL_CLOCK="1"), "main"),
+    # Package 19 B4 (PushCaptureEvent.h): his gap shape (140 ms, then the held frames every 87 % of an interval until the card is
+    # back on its line), with the capture event (default) and as Package 18 (VEYRA_TEST_RP_LEGACY_STALL_CLOCK=1).
+    "stallCatchUp": ("card30", OWNER, dict(OWNER_ENV, VEYRA_TEST_REPLAY_STALL="6,140,87"), "main"),
+    "stallCatchUpP18": ("card30", OWNER, dict(OWNER_ENV, VEYRA_TEST_REPLAY_STALL="6,140,87", VEYRA_TEST_RP_LEGACY_STALL_CLOCK="1"), "main"),
     # Secondary: 59.94 Hz with every picture twice.
     "A": ("card60", ["--content-auto"], {}, "main"),
     "B": ("card60", ["--content-auto", "--low-delay"], {}, "main"),
@@ -595,6 +602,38 @@ def check_stall(name: str, run: Run, summary: dict, checks: Checks, expect: str)
                      f"active={share(st, 'rowState', 'active'):.2f}")
         exits = [m for m in lowdelay_lines(run) if re.search(r"exits=\S*(skipped|held|refused|late):[1-9]", m)]
         checks.check(not exits, f"{name}: no exits counted for the stalls", exits[-1][:220] if exits else "")
+
+
+def check_capture_events(name: str, run: Run, summary: dict, checks: Checks, legacy) -> None:
+    """Package 19 B4 (PushCaptureEvent.h): every injected gap is one [capture-gap] event that ends steady, with the catch-up
+    counted, and the presentation line moved once per event (the reseat), not re-snapped through the catch-up. WARP: no timing
+    is asserted; the snaps of Package 18 (stallCatchUpP18) are noted beside it."""
+    ev = run.capture_gaps
+    injected = len(run.stalls_injected)
+    summary[name]["captureGaps"] = ev
+    checks.check(injected >= 2 and len(ev) >= injected - 1, f"{name}: one [capture-gap] line per injected stall", f"injected={injected} events={len(ev)}")
+    # WARP's replay timing moves the arrival offset by far more than 0.5 ms a pair, so an event there ends by its 5 s limit
+    # (e2e-quick 46847053747: outcome=timeout); on a card the offset is steady within ~4 ms (his callbacks: 0-3.75 ms).
+    checks.note(f"{name}: how the events ended (steady = arrivals settled; timeout = the 5 s limit, expected on WARP)",
+                "; ".join(f"{e.get('outcome')}" for e in ev))
+    checks.check(any(number(e.get("fastCallbacks"), 0) > 0 for e in ev), f"{name}: the catch-up after the gap is part of the event",
+                 "; ".join(f"fast={e.get('fastCallbacks')} pairs={e.get('pairs')}" for e in ev))
+    checks.check(all(number(e.get("snapsInEvent"), 0) == 0 for e in ev), f"{name}: no snap of the line inside an event",
+                 "; ".join(str(e.get("snapsInEvent")) for e in ev))
+    snaps = [number(a.get("snaps")) for a in run.anchors if number(a.get("snaps")) is not None]
+    legacy_snaps = [number(a.get("snaps")) for a in legacy.anchors if number(a.get("snaps")) is not None] if legacy else []
+    span = (snaps[-1] - snaps[0]) if len(snaps) >= 2 else None
+    legacy_span = (legacy_snaps[-1] - legacy_snaps[0]) if len(legacy_snaps) >= 2 else None
+    # The line's snaps over the whole run against Package 18's run of the same clip and stalls (stallCatchUpP18): on WARP the
+    # smoother snaps all through a run (e2e-quick 46847053747: 140 here, 175 there), so the bound is relative.
+    if legacy_span is not None:
+        checks.check(span is not None and span <= legacy_span, f"{name}: no more line moves over the run than Package 18's run",
+                     f"snaps={span} injected={injected} (Package 18 run: {legacy_span})")
+    else:
+        checks.note(f"{name}: line moves over the run (no Package 18 run to compare)", f"snaps={span} injected={injected}")
+    checks.note(f"{name}: capture events (WARP, not a timing result)",
+                json.dumps({"events": [{k: e.get(k) for k in ("gaps", "freezeMs", "pairs", "fastCallbacks", "lineMovedMs", "phaseBeforeMs", "phaseNowMs")} for e in ev],
+                            "snapsOverRun": span, "package18SnapsOverRun": legacy_span}))
 
 
 def check_mechanics(name: str, run: Run, summary: dict, checks: Checks) -> None:
@@ -895,9 +934,11 @@ def assert_runs(runs: dict, checks: Checks, expect: str = "p15") -> dict:
         if expect == "fixed":
             had3 = check_step_down("ownerToggle", runs["ownerToggle"], summary, checks)
             check_signal30("ownerToggle", runs["ownerToggle"], summary, checks, "ownerOff" if "ownerOff" in runs else None, hud=True, asserted=had3)
-    for name in ("stallRide", "stallRideOn", "stallRide60", "stallRideOn60", "stallRideClock", "stallRideClock60"):
+    for name in ("stallRide", "stallRideOn", "stallRide60", "stallRideOn60", "stallRideClock", "stallRideClock60", "stallCatchUp", "stallCatchUpP18"):
         if name in runs:
             check_stall(name, runs[name], summary, checks, expect)
+    if "stallCatchUp" in runs:
+        check_capture_events("stallCatchUp", runs["stallCatchUp"], summary, checks, runs.get("stallCatchUpP18"))
     for before, after in (("stallRide", "stallRideClock"), ("stallRide60", "stallRideClock60")):
         if before in summary and after in summary:
             def agg(n):

@@ -40,7 +40,15 @@ public:
     // the other parity's input (comparePrevious=false when the pair has no
     // valid A, e.g. after a reset); copyOutput() of the pair's subframes is
     // predicated on its result and shows the current input on a cut.
-    bool capture(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned parity,bool comparePrevious=true);
+    // sceneFlags (stream "s14-present", T8): kShotChangeFlashRule lets the GPU pair test treat the end of a flash as no cut
+    // (core/SceneFlash.h, the rule the CPU analyser applies); kShotChangeConsecutive says this picture directly follows the
+    // previous one given. 0 = the test as in Package 18.
+    static constexpr unsigned kShotChangeFlashRule=1u,kShotChangeConsecutive=2u;
+    // Re-check 1 S5: a timestamp hook around the shot-change pass alone (begin, then end), for its own GPU stage; none = not timed.
+    // An aggregate without member initializers, so `PassMark{}` (all null) can be a default argument inside this class.
+    struct PassMark{void(*fn)(void* context,ID3D12GraphicsCommandList* list,bool end);void* context;
+        void operator()(ID3D12GraphicsCommandList* list,bool end)const{if(fn)fn(context,list,end);}};
+    bool capture(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned parity,bool comparePrevious=true,unsigned sceneFlags=0,PassMark mark={});
     // Signals an OWNED producer fence and queues a GPU wait before copyOutput.
     // Preview offloads the serial CUDA wait/run/signal to a bounded worker;
     // synchronous/export callers retain the immediate SDK rejection verdict.
@@ -64,7 +72,12 @@ public:
     SubmissionState submissionState(unsigned slot) const;
     // writer (stream "s13-turn"): runs after the copy of the generated frame and before the copy of B a cut asks for
     // (so a cut still shows B, whatever the writer wrote).
-    bool copyOutput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned slot,VfgOutputWriter* writer=nullptr);
+    // source (Package 19 stream "motion", Detail restore): a buffer of the output buffer's layout (in COMMON) copied in
+    // place of the generator's own output buffer, also handed to the writer as the generated frame; null: the output.
+    bool copyOutput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned slot,VfgOutputWriter* writer=nullptr,ID3D12Resource* source=nullptr);
+    // Package 19 stream "motion": the generator's output buffer of a slot (pitch-linear words, inputRowPitch() bytes per
+    // row, in COMMON), readable in the list that copies that slot back (after the generator's run for it).
+    ID3D12Resource* outputBuffer(unsigned slot) const;
     // Stream "s13-turn": a third shared input buffer (the layout of the two others, UAV-capable, in COMMON) for a pair's
     // aligned second input; null unless initialize() was asked for it and could make it.
     ID3D12Resource* alignedBuffer() const;

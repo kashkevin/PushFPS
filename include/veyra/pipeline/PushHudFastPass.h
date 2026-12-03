@@ -52,12 +52,19 @@ public:
         // Evidence crops (PushEvidence.h), only in the one pair of a try: the copies of the real frame and of the generator's
         // input, and on generated frame 1 the copies before and after the composes (review 1 SHOULD 3 a).
         EvidenceReal, EvidenceRaw1, EvidenceShown1,
+        // Stream "s14-xhair" (PushHudAimPass.h): the aim refill's find (seed, coarse image, search, candidates) and fill in
+        // the real frame's list, its restore on generated frame 1, 2, 3, the copy of its record.
+        AimFind, AimFill, AimRestore1, AimRestore2, AimRestore3, AimRecord,
         kPasses
     };
     static const char* name(unsigned pass);
     static Pass compose(unsigned generatedIndex, bool guardOwn) {   // generatedIndex 1..; beyond 3: counted with 3
         const unsigned i = generatedIndex < 1 ? 0u : generatedIndex > 3 ? 2u : generatedIndex - 1u;
         return Pass(unsigned(guardOwn ? GuardCompose1 : Compose1) + i);
+    }
+    static Pass aimRestore(unsigned generatedIndex) {
+        const unsigned i = generatedIndex < 1 ? 0u : generatedIndex > 3 ? 2u : generatedIndex - 1u;
+        return Pass(unsigned(AimRestore1) + i);
     }
     bool initialize(ID3D12Device* device, ID3D12CommandQueue* queue);
     // Lets go of the query heap and the read-back buffer (a graph without the lock, shutdown).

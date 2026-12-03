@@ -138,6 +138,17 @@ public:
             if (f.id == lastId_) f.late = true;
         }
     }
+    // PushFPS Package 19 (stream "s14-present", B2): would this paced Present have been over 1 ms late with the other
+    // deadline-margin cap? shiftMs = how much later its deadlines would be there: with the 1.5 ms test line, the margin above
+    // 1 ms (>= 0); with Package 18's 1 ms (the default), -0.5 when the margin sits at its cap (a 1.5 ms cap could have moved
+    // the deadlines up to 0.5 ms earlier), else 0. The frame's own lateness is the later of its Present and its first-seen
+    // readiness against its deadline. Counted for every paced Present, so lateOver1ms and lateOver1msAtOtherCap of one window
+    // compare the two caps on the same frames.
+    void lateAtOldCap(double lateMs, double readyLateMs, double shiftMs) {
+        if (!std::isfinite(lateMs) || !std::isfinite(shiftMs)) return;
+        const double own = std::isfinite(readyLateMs) && readyLateMs > lateMs ? readyLateMs : lateMs;
+        if (own + shiftMs > 1.0) ++lateAtCap1_;
+    }
     // The opt-in phase lock: a Present went out advanceMs before its deadline (counted at the Present itself, only when more
     // than 0.5 ms: review 1 MUST 2), or a slot had passed (missed).
     void phaseLockPresented(double advanceMs) {
@@ -182,6 +193,7 @@ public:
         double extraReadingMaxUs = -1;
         std::uint64_t late = 0, lateReadySeenLate = 0, lateCapacity = 0, lateOther = 0;
         std::array<std::uint64_t, 4> lateBySubframe{};   // real, first generated, second, third or later
+        std::uint64_t lateAtCap1 = 0;                    // Package 19 B2: late over 1 ms had the margin been capped at 1 ms
     };
     bool due(double nowMs) const { return windowStartMs_ > 0 && nowMs - windowStartMs_ >= kWindowMs; }
     // Summarises the window that ends now and starts the next one. The ring of recent presents stays (a hold may span windows).
@@ -227,6 +239,7 @@ public:
         s.lateCapacity = lateCapacity_;
         s.lateOther = lateOther_;
         s.lateBySubframe = lateBySubframe_;
+        s.lateAtCap1 = lateAtCap1_;
         reset(nowMs);
         return s;
     }
@@ -316,6 +329,7 @@ private:
         lockAdvanceSum_ = extraReadingMaxUs_ = 0;
         late_ = lateReadySeenLate_ = lateCapacity_ = lateOther_ = 0;
         lateBySubframe_ = {};
+        lateAtCap1_ = 0;
     }
     std::array<Frame, kRing> ring_{};
     Frame named_{};
@@ -329,7 +343,7 @@ private:
     std::uint64_t presents_ = 0, generated_ = 0, clockReadings_ = 0, clockStill_ = 0, capacityWaits_ = 0, lockMoves_ = 0, lockMissed_ = 0;
     double lockAdvanceSum_ = 0, extraReadingMaxUs_ = 0;
     std::uint64_t extraReadings_ = 0;
-    std::uint64_t late_ = 0, lateReadySeenLate_ = 0, lateCapacity_ = 0, lateOther_ = 0;
+    std::uint64_t late_ = 0, lateReadySeenLate_ = 0, lateCapacity_ = 0, lateOther_ = 0, lateAtCap1_ = 0;
     std::array<std::uint64_t, 4> lateBySubframe_{};
     double windowStartMs_ = 0, lastCallMs_ = 0, lastReadingCallMs_ = 0, lastSyncMs_ = 0, periodMs_ = 0;
     std::uint32_t lastShown_ = 0, lastSyncRefresh_ = 0, lastId_ = 0;
@@ -344,6 +358,11 @@ struct PushCadenceContext {
     int reflex = 0;        // NVIDIA low latency active (Sleep called)
     int lock = 0;          // VEYRA_EXP_RP_PHASE_LOCK in force
     int syncInterval = -1;
+    // Package 19 (stream "s14-present", B1; engine/PushComposedHold.h): the hold on a composed fixed refresh.
+    const char* hold = "off";      // off | baseline | trial | hold | backoff (the state at the window's end)
+    unsigned holdSync = 1;         // the sync interval the hold applied at the window's end (1 = none)
+    unsigned long long holdTrials = 0, holdKept = 0, holdBackoffs = 0;   // session totals
+    double otherCapMs = 1.5;       // Package 19 B2: the deadline-margin cap lateOver1msAtOtherCap is counted against
 };
 // Review 1 MUST 3 / SHOULD 1: "direct" only when the driver reports independent flip; a still refresh clock alone is "frozen"
 // (variable refresh or independent flip LIKELY, not reported); "composed": the clock runs and no direct flip is reported.
@@ -386,7 +405,8 @@ inline std::string formatPushCadence(const PushOnScreenCadence::Summary& s, cons
         "judderPct=%s evenRealPct=%s evenGeneratedPct=%s longestUnevenRun=%llu longHolds=%llu shortHolds=%llu beatS=%s replaced=%llu "
         "holdHistogram=%s holdsByPhase=%s lateFrameHolds=%llu lateFrameUneven=%llu spacingEvenPct=%s phaseAfterVblank=%s capacityWaits=%llu "
         "capacityWaitP99Ms=%s lock=%d earlyPresents=%llu lockMissed=%llu earlyMeanAdvanceMs=%s extraReadings=%llu extraReadingMaxUs=%s lateOver1ms=%llu lateReadySeenLate=%llu lateCapacity=%llu "
-        "lateOther=%llu lateBySubframe=real:%llu,g1:%llu,g2:%llu,g3+:%llu directFlip=%d driverVrr=%d foreground=%d reflex=%d syncInterval=%d",
+        "lateOther=%llu lateBySubframe=real:%llu,g1:%llu,g2:%llu,g3+:%llu directFlip=%d driverVrr=%d foreground=%d reflex=%d syncInterval=%d "
+        "hold=%s holdSync=%u holdTrials=%llu holdKept=%llu holdBackoffs=%llu lateOver1msAtOtherCap=%llu otherCapMs=%.1f",
         s.seconds, pushCadencePath(s, c), s.clockFrozen ? "frozen" : s.clockStillPct >= 0 ? "fixed" : "unknown", num(s.clockStillPct, 1).c_str(),
         num(s.outFps, 2).c_str(), num(s.periodMs, 3).c_str(), num(s.intervalP50Ms, 3).c_str(), s.k, num(s.beatFloorPerS, 2).c_str(),
         static_cast<unsigned long long>(s.holds), num(s.measuredPct, 1).c_str(), static_cast<unsigned long long>(s.gaps),
@@ -401,7 +421,8 @@ inline std::string formatPushCadence(const PushOnScreenCadence::Summary& s, cons
         static_cast<unsigned long long>(s.extraReadings), num(s.extraReadingMaxUs, 1).c_str(), static_cast<unsigned long long>(s.late), static_cast<unsigned long long>(s.lateReadySeenLate), static_cast<unsigned long long>(s.lateCapacity),
         static_cast<unsigned long long>(s.lateOther), static_cast<unsigned long long>(s.lateBySubframe[0]), static_cast<unsigned long long>(s.lateBySubframe[1]),
         static_cast<unsigned long long>(s.lateBySubframe[2]), static_cast<unsigned long long>(s.lateBySubframe[3]), c.directPath, c.driverVrr, c.foreground,
-        c.reflex, c.syncInterval);
+        c.reflex, c.syncInterval, c.hold ? c.hold : "off", c.holdSync, c.holdTrials, c.holdKept, c.holdBackoffs,
+        static_cast<unsigned long long>(s.lateAtCap1), c.otherCapMs);
     return std::string(line) +
         " (how long each frame stayed on the screen, from DXGI frame statistics, not photons: PresentRefreshCount of two shown presents named by "
         "consecutive readings; one reading per Present, so short holds are named less often: evenPct (frames with their own hold) is biased "
@@ -414,7 +435,10 @@ inline std::string formatPushCadence(const PushOnScreenCadence::Summary& s, cons
         "or independent flip, not reported): no hold can be dated (holdHistogram n/a), spacingEvenPct = Present intervals within 1 ms of their "
         "median, a measure before the screen; capacityWaits = generated frames that waited for display-queue capacity; late* = paced Presents "
         "over 1 ms after their deadline: GPU work first seen done after the deadline (a late thread wake looks the same), a capacity wait over "
-        "0.5 ms, or neither)";
+        "0.5 ms, or neither; hold* = the hold on a composed fixed refresh (PushComposedHold.h: baseline window without it, trial window "
+        "with sync interval holdSync and the Present phase locked, kept only when measured better); lateOver1msAtOtherCap = paced Presents "
+        "that would have been over 1 ms late with the other deadline-margin cap otherCapMs (1.5 ms with Package 18's default 1 ms: an "
+        "upper bound of what the higher cap would save; 1 ms with the VEYRA_TEST_RP_DEADLINE_MARGIN_15 test line))";
 }
 
 // The last window's result for the interface (written by the presenter, read by the bridge once a second).

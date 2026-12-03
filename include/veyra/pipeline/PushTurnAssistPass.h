@@ -46,9 +46,14 @@ public:
                  bool comparePrevious);
     // The generated frame the next write() is for.
     void setFrame(unsigned index, unsigned multiplier) { index_ = index; multiplier_ = multiplier; }
+    // Package 19 T7: true when write() for this output slot can be recorded now (the conditions write() checks, after
+    // this pair's prepare()). The graph asks before the pair's first generator run and generates the pair without
+    // Turn assist when any of its slots cannot be written.
+    bool canWrite(unsigned slot) const;
     // VfgOutputWriter: texture in COPY_DEST (left so) and already holding the plain copy; generated / current readable
     // as shader resources. Leaves the list without predication. A refusal is logged once and counted (refused());
-    // VfgBackend::copyOutput then fails, so frame generation fails loudly instead of showing a frame left in aligned space.
+    // VfgBackend::copyOutput then returns false and the graph shows the real frame B for that frame (Package 19 T7;
+    // frame generation stays on).
     bool write(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, unsigned slot, ID3D12Resource* generated, ID3D12Resource* current) override;
     // A pair the graph did not offer although B was copied into input slot `parity` (why: a fixed name such as "reset",
     // "lower-delay"): counted for the line; that slot's projections are no longer of the frame in it, and (review 1 S3)
@@ -66,6 +71,8 @@ public:
     uint64_t written() const { return writtenTotal_; }
     uint64_t assisted() const { return assistedTotal_; }
     uint64_t refused() const { return refusedTotal_; }
+    // TEST ONLY (VEYRA_TEST_TURN_FORCE_REFUSE): the next write() refuses as if its conditions did not hold.
+    void refuseNextWrite() { refuseNext_ = true; }
     const PushTurnGeometry& geometry() const { return geometry_; }
     const PushTurnParams& params() const { return params_; }
     ID3D12Resource* state() const { return state_.Get(); }
@@ -94,6 +101,7 @@ private:
     bool projected_[2]{};            // the slot holds the projections of the frame now in that input buffer
     bool forgetEngaged_ = false;     // a pair was not offered since the last prepare: the engaged word starts cleared
     uint64_t refusedTotal_ = 0;
+    bool refuseNext_ = false;
     static constexpr unsigned kReadbackSlots = 8;
     static constexpr UINT kHeaderBytes = kPushTurnHeaderUsed * 4;
     std::array<uint64_t, kReadbackSlots> slotFence_{};

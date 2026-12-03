@@ -618,8 +618,9 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
                        ? std::filesystem::path(logOverride)
                        : veyra::runtime::logsDirectory() / L"veyra-qml.log";
     // Bounded: earlier sessions move to veyra-qml.old.log once this file passes
-    // 16 MB at start, and a session that alone reaches 64 MB (about five hours of
-    // capture) continues in a fresh file (audit 2026-10-15 B3).
+    // 16 MB at start, and a session that alone reaches 64 MB (about 2.3 hours of
+    // capture with frame generation at 28 MB/h, Package 18) continues in a fresh file
+    // (audit 2026-10-15 B3); the older files move down to .old2 .. .old4 (Package 19).
     uint64_t rotateAtStart = 16ull << 20, rotateWhileRunning = 64ull << 20;
     // VEYRA_TEST_LOG_ROTATE_BYTES=N sets both limits to N bytes (rotation tests only).
     wchar_t rotateTest[32]{};
@@ -628,6 +629,9 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     if(!veyra::Logger::instance().startAsync())
         veyra::log::warn("log", "asynchronous output unavailable; using synchronous logging");
     veyra::Logger::instance().setRotation(rotateAtStart, rotateWhileRunning);
+    // PushFPS Package 19 (veyra/LogGenerations.h): four older files (veyra-qml.old.log, .old2 .. .old4), so at his 28.3 MB per
+    // hour about 11 hours survive (Package 18 kept one: 2.3-4.5 h). Disk: at most 5 x 64 MB = 320 MB.
+    veyra::Logger::instance().setGenerations(4);
     if (!veyra::Logger::instance().openFile(logPath.wstring(), true)) {
         logPath = logPath.parent_path() / (L"veyra-qml-" + std::to_wstring(GetCurrentProcessId()) + L".log");
         (void)veyra::Logger::instance().openFile(logPath.wstring(), true);

@@ -18,6 +18,10 @@ on:
         description: 'p15 or fixed'
         required: false
         default: 'p15'
+      attribution:
+        description: 'true: also run the Lower delay suite and hgHdrPan with VEYRA_TEST_RP_LEGACY_PACKAGE18=1 (same runner)'
+        required: false
+        default: 'false'
 
 permissions:
   contents: read
@@ -239,7 +243,10 @@ jobs:
           Write-Host "hudguard e2e exit $code"
           if ($code -ne 0) { exit 1 }
 
-      # Stream "s13-turn": the graph hooks of Turn assist with the fake VFG (off by default; five short runs).
+      # Stream "s13-turn": the graph hooks of Turn assist with the fake VFG (off by default), and Package 19 stream "motion":
+      # those of Detail restore alone, with Live HUD Lock, with Turn assist, at quality High, with Live HUD Lock in Package
+      # 17's order (not used there), switched while playing, and the owner's test procedure (Detail restore, Turn assist and
+      # the quality switched one at a time; fourteen short runs).
       - name: Turn assist end-to-end engine test
         if: always()
         timeout-minutes: 25
@@ -256,7 +263,8 @@ jobs:
           if ($code -ne 0) { exit 1 }
 
       - name: Lower delay end-to-end engine test
-        if: ${{ !startsWith(github.ref_name, 'ck/e2e-turn') }}
+        # Stream "s14-present": also after a failed HUD Guard or Turn assist step (a failure there hid this whole suite).
+        if: ${{ !cancelled() && !startsWith(github.ref_name, 'ck/e2e-turn') }}
         timeout-minutes: 55
         env:
           E2E_RUNS: ${{ inputs.runs }}
@@ -286,6 +294,49 @@ jobs:
           if (Test-Path "$out\summary.json") { Get-Content "$out\summary.json" | Out-Host }
           Write-Host "lowdelay e2e exit $code"
           if ($code -ne 0) { exit 1 }
+
+      # Stream "s14-present" (review S14_PRESENT_REVIEW1 S7, 3 Dec): attribution on the SAME runner, only when dispatched with
+      # attribution=true or on branches named ck/e2e-attr* (a gate branch keeps both runs asserted as the gate; a dispatch on
+      # an existing branch also keeps its vcpkg cache, which a new branch does not have): the Lower delay suite and
+      # hgHdrPan again with every part after Package 18 restored (VEYRA_TEST_RP_LEGACY_PACKAGE18 = 1, read by the host from
+      # the environment). WARP: the counts are evidence of attribution only, never of timing. Never fails the job.
+      - name: Attribution - Lower delay end-to-end with Package 18's parts restored
+        if: ${{ !cancelled() && (inputs.attribution == 'true' || startsWith(github.ref_name, 'ck/e2e-attr')) }}
+        continue-on-error: true
+        timeout-minutes: 55
+        env:
+          E2E_EXPECT: ${{ inputs.expect || 'p15' }}
+          E2E_EXPECT_INPUT: ${{ inputs.expect }}
+          E2E_D3D12_DEBUG: '1'
+          VEYRA_TEST_RP_LEGACY_PACKAGE18: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+          $out = Join-Path $env:RUNNER_TEMP 'lowdelay-e2e-p18'
+          # The same expectation as the default step above (an input wins; else a gate branch is asserted as fixed).
+          $expect = $env:E2E_EXPECT
+          if (-not $env:E2E_EXPECT_INPUT -and $env:GITHUB_REF_NAME -like '*gate*') { $expect = 'fixed' }
+          if ($expect -eq 'fixed') { $env:VEYRA_TEST_PREDICT_FLOW = 'zero' }
+          Write-Host "attribution: VEYRA_TEST_RP_LEGACY_PACKAGE18=1, --expect $expect"
+          python "$env:GITHUB_WORKSPACE\tests\integration\lowdelay_e2e.py" --exe $exe.FullName --out $out --expect $expect --seconds 20
+          $code = $LASTEXITCODE
+          Get-ChildItem $out -Include *.y4m, *.mp4, *.mkv -Recurse | Remove-Item -ErrorAction SilentlyContinue
+          Write-Host "lowdelay e2e (Package 18's parts restored) exit $code"
+          Write-Host "::notice::attribution: Lower delay with VEYRA_TEST_RP_LEGACY_PACKAGE18=1 exit $code (see the step's counts)"
+
+      - name: Attribution - hgHdrPan with Package 18's parts restored
+        if: ${{ !cancelled() && (inputs.attribution == 'true' || startsWith(github.ref_name, 'ck/e2e-attr')) }}
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          E2E_D3D12_DEBUG: '1'
+          VEYRA_TEST_RP_LEGACY_PACKAGE18: '1'
+        run: |
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_lowdelay_e2e_tests.exe' | Select-Object -First 1
+          $env:PATH = "$($exe.DirectoryName);$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH;C:\ProgramData\chocolatey\bin"
+          $out = Join-Path $env:RUNNER_TEMP 'hudguard-e2e-p18'
+          python "$env:GITHUB_WORKSPACE\tests\integration\hudguard_e2e.py" --exe $exe.FullName --out $out --seconds 14 --runs hgHdrPan
+          Write-Host "::notice::attribution: hgHdrPan with VEYRA_TEST_RP_LEGACY_PACKAGE18=1 exit $LASTEXITCODE"
 
       # Stream "s13-lat" (review S13_LAT_REVIEW1 MUST 1): the work picture without its 1:1 copy, executed.
       # 1. `work-alias`: the real graph with a source-size pass and no upscaler (SMAA ultra, SMAA T2x, MLAA; SDR and HDR), four

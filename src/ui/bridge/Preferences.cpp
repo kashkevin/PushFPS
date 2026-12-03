@@ -2,6 +2,7 @@
 #include "../QmlPlayerBridge_p.h"
 #include "veyra/engine/PushNrRuntime.h"
 #include "veyra/pipeline/PushHudSwitches.h"
+#include "veyra/engine/PushLegacyEnv.h"
 #include "veyra/engine/PushStreamOverlay.h"
 #include "veyra/engine/PushAudioMix.h"
 #include "veyra/Brand.h"
@@ -656,7 +657,10 @@ void QmlPlayerBridge::applyPreference(const QString& key) {
     else if (key == QLatin1String("pushSteadyDetail")) engine::setPushSteadyDetail(impl_->prefBool("pushSteadyDetail", false));   // stream s12-pace, live
     // Stream s13-hud, live (the graph reads them for every real frame; no rebuild).
     else if (key == QLatin1String("pushHudGuard")) pipeline::pushHudSwitches().guard.store(impl_->prefBool("pushHudGuard", true));
-    else if (key == QLatin1String("pushHudGuardMark")) pipeline::pushHudSwitches().mark.store(impl_->prefBool("pushHudGuardMark", false));
+    // Stream s14-xhair: the soft-edge rule is on while the preference is unset (the owner's choice after Package 18;
+    // VEYRA_TEST_RP_LEGACY_HUD_MARK_DEFAULT or _PACKAGE18 = 1: off, as Package 18).
+    else if (key == QLatin1String("pushHudGuardMark"))
+        pipeline::pushHudSwitches().mark.store(impl_->prefBool("pushHudGuardMark", !engine::pushLegacyRestored(engine::PushLegacyPart::HudMarkDefault19, engine::pushEnvironment())));
     else if (key == QLatin1String("pushEvidence")) pipeline::pushHudSwitches().evidence.store(impl_->prefBool("pushEvidence", true));
     else if (key == QLatin1String("nisSharpness"))
         pipeline::setNisSharpness(float(impl_->prefInt("nisSharpness", int(pipeline::kNisDefaultSharpness * 100))) / 100.0f);

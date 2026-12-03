@@ -193,6 +193,10 @@ QVariantMap QmlPlayerBridge::pushLiveStats() const {
     // applied, whether the generator's input was pre-cleaned in the newest pair, the pre-clean restricted to the centre).
     m["hudFastPath"] = s.hudFastPath;
     m["hudMark"] = s.hudMark;
+    // Review 1 S7 (stream "s14-xhair"): what the soft-edge rule does while its preference is unset (on; off under
+    // VEYRA_TEST_RP_LEGACY_HUD_MARK_DEFAULT or _PACKAGE18, as Preferences.cpp applies it), so its row shows what runs.
+    static const bool hudMarkDefault = !engine::pushLegacyRestored(engine::PushLegacyPart::HudMarkDefault19, engine::pushEnvironment());
+    m["hudMarkDefault"] = hudMarkDefault;
     m["hudPreCleaned"] = s.hudPreCleaned;
     m["hudCentreOnly"] = s.hudCentreOnly;
     m["pushFlowPrecision"] = QString::fromStdString(s.pushFlowPrecision);

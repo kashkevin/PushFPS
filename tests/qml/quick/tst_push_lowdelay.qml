@@ -66,6 +66,29 @@ Item {
             veyra.fgMultiplierChoices = choices
             verify(row.visible)
         }
+        // Package 19 (stream "s14-present"; the owner's test procedure, 3 Dec): the row tried on its own changes its own
+        // preference and nothing else (every preference key and what the row reads from the bridge, before and after);
+        // the bridge marks each switch in the log ([ui-switch] lowDelay=on|off, PushSlipstream.cpp applyPushLowDelay).
+        function test_switch_changes_only_its_own_preference() {
+            veyra.preferences = ({exportStopsPlayback: false})
+            const snap = () => {
+                const s = {}
+                for (const k of ["fgEnabled", "fgMultiplier", "fgBackendName", "fgAdaptive", "pacingRepair", "hudLock", "turnAssist",
+                                 "contentRate", "outputRateMode", "displaySync", "variableRefresh", "nrAnyEnabled", "sourceKind"])
+                    s[k] = JSON.stringify(veyra[k])
+                const prefs = veyra.preferences || ({})
+                for (const k of Object.keys(prefs)) s["pref:" + k] = JSON.stringify(prefs[k])
+                return s
+            }
+            const diff = (a, b) => Object.keys(a).concat(Object.keys(b).filter(k => !(k in a))).filter(k => a[k] !== b[k]).sort()
+            const before = snap()
+            sw().toggled(true)
+            compare(diff(before, snap()), ["pref:pushLowDelay"], "on: only pushLowDelay")
+            const on = snap()
+            sw().toggled(false)
+            compare(diff(on, snap()), ["pref:pushLowDelay"], "off: only pushLowDelay")
+            compare(veyra.preferences.pushLowDelay, false)
+        }
         function test_switch_writes_the_preference() {
             sw().toggled(true)
             compare(veyra.preferences.pushLowDelay, true)

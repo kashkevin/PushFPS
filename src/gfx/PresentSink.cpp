@@ -380,7 +380,8 @@ bool PresentSink::present(Status& status)
     presentTiming_={};
     capacityAcquired_=false;
     xessFailed_=false;
-    const UINT syncInterval = desc_.vsync ? 1 : 0;
+    // Package 19 B1: a composed fixed refresh may ask for k vblanks per frame (setSyncHold; 1 = as before).
+    const UINT syncInterval = desc_.vsync ? UINT(syncHold_) : 0;
     const UINT flags = (desc_.tearing && !desc_.vsync && tearingSupported_) ? DXGI_PRESENT_ALLOW_TEARING : 0;
     ++attemptedPresentCount_;
     const bool beforeOk=!xess_||xess_->beforePresent();
@@ -552,6 +553,10 @@ PresentSink::StatisticsReading PresentSink::readStatistics()const{
     if(FAILED(swapChain_->GetFrameStatistics(&stats))||!stats.SyncQPCTime.QuadPart)return r;
     r={true,stats.PresentCount,stats.PresentRefreshCount,stats.SyncRefreshCount,int64_t(double(stats.SyncQPCTime.QuadPart)*1e7/frequency)};
     return r;
+}
+double PresentSink::measuredRefreshPeriod100ns()const{
+    static const double frequency=[]{LARGE_INTEGER f{};QueryPerformanceFrequency(&f);return double(f.QuadPart);}();
+    return refreshQpc_>0&&frequency>0?refreshQpc_*1e7/frequency:0.0;
 }
 PresentSink::RefreshGrid PresentSink::refreshGrid()const{
     static const double frequency=[]{LARGE_INTEGER f{};QueryPerformanceFrequency(&f);return double(f.QuadPart);}();

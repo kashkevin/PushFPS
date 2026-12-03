@@ -33,11 +33,13 @@ public:
         if (!(intervalMs > 0) || !(arrivalDeltaMs > 0)) { remember(copyMs); return line; }
         if (arrivalDeltaMs > kGapIntervals * intervalMs) {
             ++gaps_;
-            char buf[512];
+            char buf[768];
             std::snprintf(buf, sizeof buf,
                           "kind=gap gapMs=%.1f ptsStepMs=%.3f intervals=%.1f copyMs=%.2f previousCopyMaxMs=%.2f received=%llu gaps=%llu "
-                          "(a capture callback came late; the device timestamps say whether frames were missing: ptsStepMs near one interval = "
-                          "late, not lost; the wall-clock time of this line is the fact to compare with other programs' schedules)",
+                          "(a capture callback came late and the picture froze for gapMs; ptsStepMs near one interval does NOT mean nothing "
+                          "was lost: some cards number the frames they deliver consecutively (Package 18: every gap, ~200 ms of device time "
+                          "gone per event); the engine's [capture-gap] line after the event says how far the card's time line moved; the "
+                          "wall-clock time of this line is the fact to compare with other programs' schedules)",
                           arrivalDeltaMs, ptsDeltaMs, arrivalDeltaMs / intervalMs, copyMs, recentCopyMax(), static_cast<unsigned long long>(received),
                           static_cast<unsigned long long>(gaps_));
             line = std::string(buf);

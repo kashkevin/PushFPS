@@ -9,7 +9,8 @@
 //   veyra_lowdelay_e2e_tests --make-clip <file.y4m> <width> <height> <seconds>
 //   veyra_lowdelay_e2e_tests --run <clip> <outdir> <seconds> [--low-delay] [--multiplier N] [--hud-lock] [--exclusion]
 //                            [--smoothness] [--adaptive] [--sync tearing|vsync|auto] [--toggle-at S]
-//                            [--hud-guard-toggle-at S ...] [--hud-mark]
+//                            [--hud-guard-toggle-at S ...] [--hud-mark] [--detail-restore] [--detail-toggle-at S ...]
+//                            [--turn-toggle-at S ...] [--quality-at S Q]
 //                            [--smaa]   (stream "s13-lat": SMAA ultra as the source-size pass, as the owner plays)
 //
 // --run writes <outdir>/engine.log (the app's own log, verbose frame lines on) and <outdir>/states.csv (every 50 ms: the
@@ -76,17 +77,23 @@ int wmain(int argc,wchar_t** argv){
         return makeClip(argv[2],unsigned(_wtoi(argv[3])),unsigned(_wtoi(argv[4])),unsigned(_wtoi(argv[5])),argc==6||std::wstring(argv[6])!=L"30");
     if(argc<5||std::wstring(argv[1])!=L"--run"){std::cout<<"usage: see the file header"<<std::endl;return 2;}
     const std::wstring clip=argv[2];const std::filesystem::path dir=argv[3];const int seconds=std::clamp(_wtoi(argv[4]),3,120);
-    bool lowDelay=false,hudLock=false,exclusion=false,adaptive=false,nvLowLatency=false,smoothPacing=false,turnAssist=false,smaa=false;
+    bool lowDelay=false,hudLock=false,exclusion=false,adaptive=false,nvLowLatency=false,smoothPacing=false,turnAssist=false,smaa=false,detailRestore=false;
     unsigned multiplier=3,quality=0;int smoothTarget=0;bool contentAuto=false;
     DisplaySync sync=DisplaySync::Tearing;double syncAutoAt=-1;std::vector<double> toggles;
     // Stream "s13-hud" review 1 MUST 1: HUD Guard's own switch flipped while playing (preference pushHudGuard), and the
     // soft-edge rule (preference pushHudGuardMark) on from the start, as ui/bridge/Preferences.cpp sets them.
     std::vector<double> guardToggles;bool hudMark=false;
+    // Package 19 stream "motion": Detail restore switched while playing, as the row does (a settings request; the graph
+    // reads it once per pair, no rebuild).
+    std::vector<double> detailToggles;
+    // Package 19 (the owner's test procedure): Turn assist and the VFG quality switched while playing, one at a time.
+    std::vector<double> turnToggles;double qualityAt=-1;unsigned qualityTo=2;
     for(int i=5;i<argc;++i){
         const std::wstring a=argv[i];
         if(a==L"--low-delay")lowDelay=true;
         else if(a==L"--hud-lock")hudLock=true;
         else if(a==L"--turn-assist")turnAssist=true;   // stream "s13-turn"
+        else if(a==L"--detail-restore")detailRestore=true;   // Package 19 stream "motion"
         else if(a==L"--exclusion")exclusion=true;
         else if(a==L"--smaa")smaa=true;
         else if(a==L"--smoothness")smoothTarget=90;
@@ -99,12 +106,15 @@ int wmain(int argc,wchar_t** argv){
         else if(a==L"--quality"&&i+1<argc)quality=unsigned(std::clamp(_wtoi(argv[++i]),0,5));
         else if(a==L"--toggle-at"&&i+1<argc)toggles.push_back(_wtof(argv[++i]));
         else if(a==L"--hud-guard-toggle-at"&&i+1<argc)guardToggles.push_back(_wtof(argv[++i]));
+        else if(a==L"--detail-toggle-at"&&i+1<argc)detailToggles.push_back(_wtof(argv[++i]));
+        else if(a==L"--turn-toggle-at"&&i+1<argc)turnToggles.push_back(_wtof(argv[++i]));
+        else if(a==L"--quality-at"&&i+2<argc){qualityAt=_wtof(argv[++i]);qualityTo=unsigned(std::clamp(_wtoi(argv[++i]),0,5));}
         else if(a==L"--hud-mark")hudMark=true;
         else if(a==L"--sync-auto-at"&&i+1<argc)syncAutoAt=_wtof(argv[++i]);
         else if(a==L"--sync"&&i+1<argc){const std::wstring v=argv[++i];sync=v==L"vsync"?DisplaySync::Vsync:v==L"auto"?DisplaySync::Automatic:DisplaySync::Tearing;}
         else{std::cout<<"unknown argument"<<std::endl;return 2;}
     }
-    std::sort(toggles.begin(),toggles.end());std::sort(guardToggles.begin(),guardToggles.end());
+    std::sort(toggles.begin(),toggles.end());std::sort(guardToggles.begin(),guardToggles.end());std::sort(detailToggles.begin(),detailToggles.end());std::sort(turnToggles.begin(),turnToggles.end());
     // The capture-card replay and the fake VFG are the caller's (environment); refuse to run without them, so a run can
     // never silently test something else (a file's own pacing, or no frame generation at all).
     if(GetEnvironmentVariableW(L"VEYRA_TEST_REPLAY_AS_CARD",nullptr,0)==0||GetEnvironmentVariableW(L"VEYRA_TEST_FAKE_VFG",nullptr,0)==0){
@@ -139,7 +149,7 @@ int wmain(int argc,wchar_t** argv){
         if(smoothPacing){p.display=DisplaySync::Vsync;p.variableRefresh=true;p.outputRate=OutputRateMode::FollowDisplay;}
         engine.requestPresentation(p);
         EnhancementSettings effects;effects.multiplier=multiplier;effects.frameGenerationBackend=FrameGenerationBackend::Vfg;effects.vfgQuality=quality;
-        effects.lowDelay=lowDelay;effects.hudLock=hudLock;effects.fgAdaptive=adaptive;effects.turnAssist=turnAssist;
+        effects.lowDelay=lowDelay;effects.hudLock=hudLock;effects.fgAdaptive=adaptive;effects.turnAssist=turnAssist;effects.detailRestore=detailRestore;
         if(contentAuto)effects.content=ContentRate::Auto;   // content-rate detection: repeated pictures removed (59.94 Hz with repeats)
         if(exclusion){effects.exclusion.enabled=true;effects.exclusion.regions[0]={0.8f,0.05f,0.95f,0.15f,false};}
         // Stream "s13-lat" (review 1 MUST 1): the owner's anti-aliasing (SMAA ultra, list mode: a source-size pass without
@@ -153,7 +163,7 @@ int wmain(int argc,wchar_t** argv){
         check(wait([](auto& s){return s.frames>10;},60000),"first frames");
         std::ofstream states(dir/L"states.csv");
         states<<"wall,frames,generated,fgActive,previewFgMultiplier,softwareLatencyMs,softwareLatencyP95Ms,realPresentFps,generatedPresentFps,captureAgeMs,schedulingWaitP95Ms,previewSkipped,rowWanted,rowState,rowRefusal,rowSuspend,vfgRefused,failed,presentationEnabled,display,smoothTarget,smoothChosen,sourceHdr\n";
-        const auto start=Clock::now();size_t nextToggle=0,nextGuardToggle=0;bool rowOn=lowDelay,syncSwitched=false,guardOn=true;auto last=engine.snapshot();const auto first=last;
+        const auto start=Clock::now();size_t nextToggle=0,nextGuardToggle=0,nextDetailToggle=0,nextTurnToggle=0;bool rowOn=lowDelay,syncSwitched=false,guardOn=true,qualitySwitched=false;auto last=engine.snapshot();const auto first=last;
         while(Clock::now()-start<std::chrono::seconds(seconds)&&!last.failed){
             pump();last=engine.snapshot();
             const double wall=std::chrono::duration<double>(Clock::now()-start).count();
@@ -173,6 +183,24 @@ int wmain(int argc,wchar_t** argv){
                 veyra::pipeline::pushHudSwitches().guard.store(guardOn,std::memory_order_relaxed);
                 std::cout<<"hudGuardToggleAt="<<wall<<" guard="<<guardOn<<std::endl;
                 veyra::log::info("e2e-host",std::format("hud guard switch wall={:.3f} guard={}",wall,guardOn?1:0));
+            }
+            if(nextDetailToggle<detailToggles.size()&&wall>=detailToggles[nextDetailToggle]){
+                ++nextDetailToggle;effects.detailRestore=!effects.detailRestore;
+                check(engine.requestSettings(effects),"Detail restore switch accepted by the engine");
+                std::cout<<"detailToggleAt="<<wall<<" detailRestore="<<effects.detailRestore<<std::endl;
+                veyra::log::info("e2e-host",std::format("detail restore switch wall={:.3f} detailRestore={}",wall,effects.detailRestore?1:0));
+            }
+            if(nextTurnToggle<turnToggles.size()&&wall>=turnToggles[nextTurnToggle]){
+                ++nextTurnToggle;effects.turnAssist=!effects.turnAssist;
+                check(engine.requestSettings(effects),"Turn assist switch accepted by the engine");
+                std::cout<<"turnToggleAt="<<wall<<" turnAssist="<<effects.turnAssist<<std::endl;
+                veyra::log::info("e2e-host",std::format("turn assist switch wall={:.3f} turnAssist={}",wall,effects.turnAssist?1:0));
+            }
+            if(qualityAt>=0&&!qualitySwitched&&wall>=qualityAt){
+                qualitySwitched=true;effects.vfgQuality=qualityTo;
+                check(engine.requestSettings(effects),"VFG quality switch accepted by the engine");
+                std::cout<<"qualityAt="<<wall<<" vfgQuality="<<qualityTo<<std::endl;
+                veyra::log::info("e2e-host",std::format("quality switch wall={:.3f} vfgQuality={}",wall,qualityTo));
             }
             if(syncAutoAt>=0&&!syncSwitched&&wall>=syncAutoAt){
                 // The owner switched smooth frame pacing off while playing: display sync Automatic, no VRR request, no cap.

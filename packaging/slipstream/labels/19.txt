@@ -1,0 +1,161 @@
+# START-HERE.txt of a package with this label (slipstream_package.py label_text): the text before
+# the separator line replaces @SHORTEST_AND_NEW@, the text after it @NEURAL_INSTALL@.
+# Lines starting with # are left out. ASCII only.
+THE SHORTEST WAY
+  1. Double-click  Install-Slipstream.cmd          10 to 20 minutes. Your settings are kept.
+  2. Start PushFPS, go full screen and CLICK THE PICTURE ONCE, so PushFPS is the active window.
+     In your last session it was not the active window for 1 h 43 min: Windows then shows it
+     at a fixed 180 Hz, frames are held unevenly (judder) and the delay reading was about
+     2.2 ms higher. Package 19 does not change that case; clicking the picture does.
+  3. Play "THE TEST SESSION" below (about 45 minutes). It changes ONE switch at a time.
+     Everything is recorded by itself: each switch with its time, the measurements, crops.
+  4. Leave the PushFPS folder connected and tell me in one line per part what you SAW.
+  NOTHING NEW IN THIS PACKAGE HAS RUN ON YOUR PC OR ON ANY REAL GRAPHICS CARD. Nothing is called
+  fixed or faster. "Simulated" and "estimate" below mean: not measured on your card yet.
+
+RECOMMENDED SETTINGS   (part 1 of the test: your Package 18 settings, Soft-edged crosshair on)
+  - Capture: your Elgato 4K S at 3840x2160, 30 FPS, as now; RTX Video HDR makes the HDR10
+    picture. Do not pick a 1080p HDR format: your card captures HDR only up to 1080p60, and
+    Package 19 keeps full 4K (the capture dialog no longer suggests P010 for your card at 4K).
+  - Frame generation: NVIDIA VFG, 3X, quality Medium, Smoothness mode as you use it.
+  - ON: Live HUD Lock, HUD Guard, Soft-edged crosshair (now ON by default), Steadier fine
+    detail, Evidence crops.
+  - OFF: Detail restore, Turn assist, AI picture enhancement, Lower delay.
+
+AT A GLANCE: WHAT IS NEW
+  Runs by itself (each has an undo line, see TO UNDO):
+    - Crosshair: Soft-edged crosshair ON by default (A)
+    - The end of a brightness flash is no longer a scene cut (B)
+    - Capture freezes: calmer recovery, and a line per freeze with what was seen (C)
+    - About 11 hours of log kept; crops spread over the whole session (D)
+  Needs a switch (each one alone in the test):
+    - "Detail restore (experimental)"  quick setup and Professional mode, starts OFF (E)
+    - "Turn assist (experimental)"     Professional mode, starts OFF; failures now safe (F)
+    - quality High, "AI picture enhancement", "Lower delay" (G)
+  Proven on real hardware: NOTHING NEW. See "WHAT HAS BEEN CHECKED".
+
+WHAT PACKAGE 19 CHANGES   (capture card, 4K in, 30 FPS source; picture size untouched)
+  A. CROSSHAIR   (with Live HUD Lock and HUD Guard on)
+     - Soft-edged crosshair is ON by default: in your Package 18 session it removed the bright
+       copies. If you ever switched it off yourself, it stays off.
+     - What was left with it on (your newest crops): a faint grey disc or dark smudges in the
+       picture NVIDIA gets, which NVIDIA moved with the scenery: the faint discs beside the
+       crosshair in fast turns.
+     - An "aim refill" for those leftovers is in this package but OFF: it fills the spot with
+       scenery from the other real frame, moved by the camera's motion. The independent
+       review found that a quick brightness change (a flash, an exposure step) while aiming
+       can make it leave MORE wrong pixels around the crosshair than without it (simulated),
+       so it is only an optional test (TEST SESSION, part 7). Its other limits: the first
+       frames of a turn from standing still are not fixed, and on noisy pictures it mostly
+       stands down. Cost when on: estimate 0.05 to 0.1 ms. Not measured.
+  B. SCENE CUTS
+     - Your 4-hour log had 93 resets, in bursts on flashing content; a pair across a reset is
+       shown as plain copies. Now the END of a flash (the picture comes back as it was) is not
+       a cut; real cuts still are.
+     - Limits: fast repeated flashing (your 02:20 burst) can still count; the rule does not
+       act while AI picture enhancement is on.
+  C. CAPTURE FREEZES AT THE QUARTER HOURS
+     - Not fixed. 55 of your 70 freezes were at :00, :15, :30 or :45, and Packages 16 and 17
+       had them too. Nothing in PushFPS runs on the clock's quarter hours.
+     - Each freeze now gets a [capture-gap-cause] line: did the card's sound stop too (card or
+       USB) or only the picture (video driver or capture software), were pictures lost or only
+       late, did Windows report a device change in that second, did PushFPS's capture stall.
+       A [capture-gap-summary] line at the end counts them.
+     - After a freeze the timing settles once (Package 18 jumped 3 to 24 times per freeze).
+  D. LOGS AND CROPS
+     - Four older log files are kept (about 11 hours at your rate, at most 320 MB).
+     - Crops: at most 2 per quarter hour of the session, the most useful moving ones, at most
+       200 MB; only PushFPS's own crop files are ever deleted; larger side crop (384 px).
+  E. DETAIL RESTORE   (experimental; starts OFF; quick setup and Professional mode)
+     - Measured on your crops: NVIDIA's generated frames keep about 13 % of the finest detail
+       while the camera moves, so fine texture is sharp in 1 frame of 3.
+     - Detail restore adds detail from the two real frames back, moved by the measured
+       motion, only where both real frames agree; the same places in both generated frames;
+       HUD pixels are neither changed nor used.
+     - SIMULATED on 37 moving pairs of your crops: visible fine detail 45 % to 86 % of the
+       real frames'; no doubled edges. A simulation, NOT a gameplay result.
+     - Switches instantly, without a restart of frame generation. The first switch-on makes
+       about 210 MB of buffers and may hitch once. It stays off and says so when Live HUD Lock
+       has no plan or graphics memory is short.
+     - Cost, estimate: first generated frame 0.6 to 1.0 ms later, second 1.2 to 1.7 ms; above
+       the 0.4 ms aim. Your log: detailFirstGpuP95Ms. Off: nothing runs.
+     - Limits: foliage moving 1 to 2 px unevenly can "swim"; a faint HUD part the lock has not
+       learned can get a faint copy (mostly in the 10 s after a rebuild, or with Live HUD Lock
+       off); turns over about 200 px per real frame get nothing back.
+  F. TURN ASSIST   (Package 18; starts OFF)
+     - A failed correction no longer stops frame generation: the pair is generated normally
+       (or, when found after NVIDIA ran, shown as plain copies for that one pair); after three
+       failures Turn assist switches itself off for the session with a notice.
+     - Switching it on or off restarts frame generation: Live HUD Lock and HUD Guard start
+       over, so for about 10 s the crosshair is less protected (the log says so).
+  G. QUALITY HIGH, AI PICTURE ENHANCEMENT, LOWER DELAY
+     - Quality High: switching restarts frame generation as in F. Whether 3X fits at High on
+       your card, your log shows.
+     - AI picture enhancement: one click of the quick-setup switch now turns it on (the first
+       click could leave it off). Saved console and game profiles apply it as in Package 18.
+     - Lower delay (experimental): meant to show each real frame one display frame earlier by
+       predicting one frame in three (not measured). The first switch-on in a run can pause
+       the picture about 3 s. While it is on, HUD Guard's cleaning before NVIDIA is off, so
+       crosshair copies can come back; 3X only. The log now counts every pair: predicted,
+       refused, and why.
+     - The 22.2 ms wait at 3X is how interpolation works: a frame between two real frames
+       needs the second one. Only Lower delay shortens it.
+
+THE TEST SESSION, ABOUT 45 MINUTES   (same game and place if you can; full screen; PushFPS the
+                                      active window; stand still 5 s between parts; change
+                                      ONLY the switch named; in each part turn slowly, medium
+                                      and fast for 20 s each, then play normally)
+  1. Recommended settings, 5 minutes (the baseline).
+  2. Detail restore ON, 5 minutes, then OFF. While turning: ground, walls, distant buildings
+     sharper? Any shimmer, swimming plants, halos, double edges, faint HUD copies?
+  3. Turn assist ON, wait 10 s, 5 minutes; then OFF and wait 10 s. Fast turns smoother? New
+     copies around the crosshair or your character?
+  4. Quality Medium to High, wait 10 s, 5 minutes; then back to Medium and wait 10 s. Does a
+     turn look more like real 90? Does it stay at 3X?
+  5. AI picture enhancement ON (one layer), 5 minutes; then OFF.
+  6. Lower delay ON, 5 minutes; then OFF. Does it feel quicker? Crosshair copies?
+  7. Optional, only if you want to try the aim refill (A): close PushFPS, add the line
+         VEYRA_TEST_RP_HUD_REFILL = 1
+     to slipstream.ini (next to the experimental copy's PushFPS.exe), start again, 5 minutes
+     with the recommended settings; then remove the line. Faint discs gone in fast turns?
+     Anything worse around the crosshair when the picture flashes?
+  8. Keep playing with the recommended settings as long as you like: the freeze evidence
+     builds up over hours.
+  Optional: if Elgato Studio runs in the background, quit it for the whole session.
+  Then one line per part: what you saw and felt. The numbers are in the log.
+
+KNOWN LIMITATIONS, PLAINLY
+  - Nothing new has run on a real graphics card; every cost above is an estimate.
+  - Crosshair: faint discs beside it in fast turns can remain; the first frames of a turn
+    from standing still can still show a copy. The aim refill for them is off (A).
+  - Detail restore: above its cost aim; swimming plants and faint HUD copies possible (E).
+  - PushFPS not the active window: as in Package 18 (judder at 180 Hz, about 2 ms more
+    delay). A fix is in the code but off: it cannot yet tell whether it adds delay.
+  - Capture freezes at the quarter hours: not fixed, now logged to find the cause.
+  - Fast flashing can still count as scene cuts; the flash rule is off with enhancement on.
+  - Lower delay: HUD Guard's cleaning is off while it runs; on the build machine its timing
+    tests still fail some checks (Package 18's code fails more of them).
+  - Native 4K HDR capture: not possible on your Elgato 4K S (HDR only up to 1080p60).
+
+TO UNDO  (one line in slipstream.ini next to the experimental copy's PushFPS.exe,
+          %LOCALAPPDATA%\Programs\PushFPS-slipstream-exp)
+       VEYRA_TEST_RP_LEGACY_PACKAGE18 = 1
+  puts back Package 18's behaviour for A (VEYRA_TEST_RP_LEGACY_HUD_MARK_DEFAULT), B
+  (_SCENE_FLASH) and C (_STALL_CLOCK), and keeps three test-only changes off even with their
+  test lines (_HUD_REFILL, _COMPOSED_HOLD, _DEADLINE_MARGIN). Each line also works alone.
+  Detail restore, Turn assist, Lower delay and the enhancement have their own switches. The
+  older undo lines still work and include this one. Package 18 stays downloadable (GitHub
+  run 46582739440, until 1 March 2027); Package 7's copy stays installed in its own folder.
+----- the install question (section 1) -----
+   THE ONE QUESTION: the neural layer needs NVIDIA's own runtime file. The installer keeps it only
+   when you say yes, and only when the file is an NVIDIA-signed original; it never installs a
+   modified file. Without it everything else works, and the neural arms of the kit say
+   "not installed: skipped". To answer in advance:
+       Install-Slipstream.cmd -NeuralRuntime Yes       (or No; Ask is the default)
+   UPDATING an earlier experimental copy (Package 7, 8A or 8B): an NVIDIA runtime copy that came with
+   an earlier package without your yes is removed at this update, and a layer saved on it becomes
+   unavailable. Answering no removes every copy, also one you added in Settings. Answer yes, or add
+   it later in that copy's Settings, Components and licenses.
+   THE OTHER THREE COPIES (original, stable, Package 7) use their older installers: on an NVIDIA PC
+   they keep the NVIDIA-signed runtime file from Veyra's package without asking, as PushFPS 3.2.1
+   does. Their neural layer still stays off until you turn it on.

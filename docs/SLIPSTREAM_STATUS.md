@@ -12,6 +12,35 @@ has no graphics card (software renderer), no PS5 and no screen to measure (see "
 in the other documents that come from Linux models and simulators are models. Software timestamps are
 not proof of input-to-photon latency: only a camera or a light sensor on the screen is.
 
+## Package 19 (3 December 2026): one accurate crosshair, detail restore (opt-in), calmer capture freezes, evidence to find their cause
+
+From the owner's Package 18 sessions (MEASURED by software timers, 4 h log and 48 full-resolution crop groups):
+"Soft-edged crosshair" with Live HUD Lock and HUD Guard removed the bright crosshair copies (cost about 0.01 ms); faint
+discs remained in fast turns from leftovers in VFG's input (6 of 10 crosshair groups); Live HUD Lock + HUD Guard cost
+about 0.1 ms (target about 1 ms met); NVIDIA VFG's generated frames keep about 13 % of the finest detail while moving;
+PushFPS was not the foreground window for 1 h 43 min (DWM-composed 180 Hz: uneven holds, +2.2 ms delay); 70 capture
+freezes, 55 at minutes 00/15/30/45 (also in Packages 16 and 17); 93 scene-cut resets, in bursts on flashing content; his
+Elgato 4K S captures HDR10 only up to 1080p60, so 4K stays NV12 + RTX Video HDR. **Nothing new in Package 19 has run on
+a gaming PC or a real graphics card.** TESTED = unit tests, WARP and engine runs with a stand-in generator; SIMULATED =
+CPU references on his own crops (private) or synthetic scenes.
+
+| Part | Default | Evidence | Undo | Hardware-verified |
+|---|---|---|---|---|
+| "Soft-edged crosshair" on by default (a saved preference wins) | on | unit, QML row tests | `VEYRA_TEST_RP_LEGACY_HUD_MARK_DEFAULT` | no |
+| Aim refill: the aim window of VFG's input filled from the other real frame moved by a checked motion, one mark restored; unique-minimum and core tests; level term | OFF (test line `VEYRA_TEST_RP_HUD_REFILL=1`) | unit, WARP equal to the CPU reference (incl. turn-from-rest transition and level changes); review: worse than HUD Guard alone with brightness changes while aiming slowly, hence off | `VEYRA_TEST_RP_LEGACY_HUD_REFILL` (wins over the line) | no |
+| "Detail restore (experimental)": fine detail of both real frames moved into each generated frame where both agree; one gate per pair; HUD pixels neither used nor changed; live switch; video-memory check | off | unit (named cases), WARP equal to the reference, end to end incl. live toggles; SIMULATED on his crops: visible detail 0.45 -> 0.86; review accepted (foliage, unplanned HUD and seam gaps named in the hint); ESTIMATE 0.6-1.0 ms on the first generated frame | its rows | no |
+| Turn assist: a refused put-back never stops frame generation; off for the session after three | off (row) | unit, WARP, end to end (forced refusals) | - | no |
+| The end of a brightness flash is not a scene cut (CPU analyser and VFG's GPU pair test, one rule); `ShotChange` GPU stage | on (not with enhancement on) | unit, WARP | `VEYRA_TEST_RP_LEGACY_SCENE_FLASH` | no |
+| Capture-gap events: one event per freeze, deadlines from each frame's ready time, one re-seat; `[capture-gap]`, `[capture-gap-cause]` (card audio, lost vs late, device-node changes, our capture thread), `[capture-gap-summary]` | on | unit, end to end (his gap shape) | `VEYRA_TEST_RP_LEGACY_STALL_CLOCK` | no |
+| Composed-refresh hold (PushFPS not in front) | OFF (test line `VEYRA_TEST_RP_COMPOSED_HOLD=1`): its window-level delay test cannot separate a free hold from a +1 ms one | unit | `VEYRA_TEST_RP_LEGACY_COMPOSED_HOLD` | no |
+| Deadline margin cap 1.5 ms | OFF (Package 18's 1 ms; test line `VEYRA_TEST_RP_DEADLINE_MARGIN_15=1`) | unit | `VEYRA_TEST_RP_LEGACY_DEADLINE_MARGIN` | no |
+| Logs: four older files (about 11 h, at most 320 MB), all-or-nothing rotation; evidence crops by quarter hour of the session (at most 200 MB, own files only, 384 px side crop, shift from the refill's checked motion when on) | on | unit, end to end | - | no |
+| `[ui-switch]` and `[settings]` lines name each switch with its time; Lower delay's `[fg-sched]` counts every pair; the quick-setup enhancement switch turns a new layer on (profiles as Package 18) | on | unit, QML (stub level) | - | no |
+
+All parts with an undo line, at once: `VEYRA_TEST_RP_LEGACY_PACKAGE18 = 1` (implied by the earlier masters). Analysis and
+hand-backs: streams "xhair", "motion", "present", "bench" (private notes). Custom generator (PushWarp): research only; with
+better motion it keeps more fine detail than NVIDIA but not better motion; NVIDIA stays the generator.
+
 ## Package 18 (1 December 2026): Live HUD Lock off the critical path, HUD Guard's own switch, Turn assist (opt-in), delay accounting
 
 From the owner's Package 17 session (30 November, MEASURED by software timers): Live HUD Lock added about 3.4 ms of delay
