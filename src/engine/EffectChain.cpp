@@ -766,6 +766,14 @@ bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const Enhanc
     if(previous.exclusion.enabled!=next.exclusion.enabled)return true;
     // PushFPS Live HUD Lock owns its mask and compose passes (pipeline/PushHudLock.h).
     if(previous.multiplier>1&&next.multiplier>1&&previous.hudLock!=next.hudLock)return true;
+    // Stream "s13-turn": Turn assist owns a third generator input and its passes (pipeline/PushTurnAssistPass.h), VFG only.
+    if(previous.multiplier>1&&next.multiplier>1&&previous.turnAssist!=next.turnAssist&&
+       (previous.frameGenerationBackend==FrameGenerationBackend::Vfg||next.frameGenerationBackend==FrameGenerationBackend::Vfg))return true;
+    // Package 19 stream "motion": Detail restore is NOT here: it is switched live (EnhanceGraph::setDetailRestore makes its
+    // passes the first time it is on and keeps them; off records nothing).
+    // Package 15 "Lower delay" owns the predicted-frame pass and its flow (pipeline/PushPredictPass.h), VFG at 3X only.
+    if(previous.lowDelayShapesGraph()!=next.lowDelayShapesGraph())return true;
+    if((previous.clean>0)!=(next.clean>0))return true;   // PushFPS restoration: its pass exists only when it is on
     // The output stabiliser's pass exists only when it is on (EnhanceGraph::createNrHoldPass).
     if ((previous.nrHoldStrength > 0.0f) != (next.nrHoldStrength > 0.0f)) return true;
     // NR inference reuse allocates its pass only when on (EnhanceGraph::createNrReusePass);
