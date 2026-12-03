@@ -100,6 +100,7 @@ bool QmlPlayerBridge::setNrLayerParameter(int index,const QString& key,double va
                 impl_->chain.nodes[i].nr.runtime=static_cast<engine::NrRuntime>(int(value));
         const bool accepted=impl_->revalidate(true);
         if(!accepted){const auto error=impl_->validation.message;impl_->chain=before;impl_->revalidate();emit notice(uiText(error),true);}
+        else pushNeuralRuntimePicked();   // PushFPS: a runtime the user picked is never moved by the default (PushNeural.cpp)
         emit settingsChanged();emitChainChanged();return accepted;
     }
     auto& node=impl_->chain.nodes[index];const auto before=node;auto& n=node.nr;const bool wasValid=chainValid();
@@ -460,7 +461,11 @@ int QmlPlayerBridge::addEffect(const QString& type) {
             impl_->draftGlobals = oldGlobals;
             impl_->facade.setPending(previous); impl_->revalidate(); emit notice(uiText(error), true); return -1;
         }
-        if (info->type == engine::EffectType::NrEnhance) impl_->selectedNr = index;
+        if (info->type == engine::EffectType::NrEnhance) {
+            impl_->selectedNr = index;
+            // Stream "s14-present" (the owner's test procedure): the first enhancement layer is the switch turned on.
+            veyra::log::info("ui-switch",std::format("enhancement=on layers={} (AI picture enhancement: a new layer with the current runtime)",c.countOf(engine::EffectType::NrEnhance)));
+        }
         if (info->type == engine::EffectType::Color) impl_->selectedColour = index;
         emitChainChanged(); emit settingsChanged(); return index;
     }
@@ -791,6 +796,8 @@ bool QmlPlayerBridge::setAllNrEnabled(bool enabled) {
         emit notice(uiText(error),true);emitChainChanged();return false;
     }
     veyra::log::info("ui-nr",std::format("master switch {} layers={}",enabled?"on":"off",layers.size()));
+    // Stream "s14-present" (the owner's test procedure): the AI picture enhancement switch, with its time.
+    veyra::log::info("ui-switch",std::format("enhancement={} layers={} (AI picture enhancement: only the enhancement layers' on/off)",enabled?"on":"off",layers.size()));
     emitChainChanged();emit settingsChanged();
     return true;
 }
