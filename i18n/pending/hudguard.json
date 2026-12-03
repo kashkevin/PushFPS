@@ -1,0 +1,17 @@
+{
+ "正在运行：静止的 HUD 像素在补出来的帧里用主机原来的像素": {
+  "en": "Running: still HUD pixels use the console's own pixels in generated frames",
+  "zh-TW": "正在執行：靜止的 HUD 像素在補出來的幀裡用主機原來的像素",
+  "ja": "実行中：静止した HUD ピクセルは生成フレームでゲーム機本来のピクセルを使います"
+ },
+ "补帧时把静止的准星和文字留在原位（需要画面先转动起来）": {
+  "en": "Keeps a still crosshair and text in place in generated frames (after the picture has started to move)",
+  "zh-TW": "補幀時把靜止的準星和文字留在原位（需要畫面先轉動起來）",
+  "ja": "生成フレームで静止した照準や文字を元の位置に保ちます（画面が動き始めてから）"
+ },
+ "准星残影保护没能启动，实时 HUD 锁定照常运行（原因见日志）": {
+  "en": "The crosshair ghost protection could not start; Live HUD Lock runs as before (see the log)",
+  "zh-TW": "準星殘影保護沒能啟動，即時 HUD 鎖定照常執行（原因見日誌）",
+  "ja": "照準の残像対策を開始できませんでした。ライブ HUD ロックはこれまでどおり動作します（理由はログを参照）"
+ }
+}
