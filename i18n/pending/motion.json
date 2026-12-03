@@ -1,0 +1,27 @@
+{
+ "转向辅助多次无法放回补帧，本次运行已停用；补帧照常运行": {
+  "en": "Turn assist could not put generated frames back several times and is off for this session; frame generation continues",
+  "zh-TW": "轉向輔助多次無法放回補幀，本次執行已停用；補幀照常執行",
+  "ja": "旋回アシストが生成フレームを元の位置に戻せないことが何度かあったため、今回のセッションでは停止しました。フレーム生成は通常どおり続きます"
+ },
+ "细节恢复（试验）": {
+  "en": "Detail restore (experimental)",
+  "zh-TW": "細節恢復（試驗）",
+  "ja": "ディテール復元（試験）"
+ },
+ "引擎未接受细节恢复，原设置保留": {
+  "en": "The engine did not accept Detail restore; the previous setting is kept",
+  "zh-TW": "引擎未接受細節恢復，原設定保留",
+  "ja": "エンジンがディテール復元を受け付けませんでした。元の設定のままです"
+ },
+ "只用于 NVIDIA VFG。画面运动时，补帧会丢掉大部分最细的细节。开启后，每一帧补帧从时间上更近的那张原帧里，按测得的运动取回最细的一层细节；补帧的位置和较粗的画面不变。只在两张原帧彼此一致、又与补帧一致的地方取回，同一对原帧之间的补帧在同样的地方取回，从不比原帧更锐；“实时 HUD 锁定”保护的像素和画面正中的准星区域既不改动、也不取用。离线模拟中大部分最细的细节得到恢复，在真实显卡上的效果还没有验证。每一帧补帧都多一次处理，第一帧补帧会因此稍晚显示（估计约 0.6–0.9 毫秒，未实测）。开启“更低延迟”时，被预测的那一对帧不处理": {
+  "en": "NVIDIA VFG only. When the picture moves, generated frames lose most of the finest detail. When on, each generated frame takes the finest layer of detail back from the real frame nearer in time, moved by the measured motion; the generated frame's position and its coarser picture stay as they are. Detail is taken back only where both real frames agree with each other and with the generated frame, in the same places for every generated frame between the same two real frames, and never sharper than the real frames; pixels protected by “Live HUD Lock” and the crosshair area at the centre are neither changed nor used. In offline simulations most of the finest detail came back; on a real graphics card this has not been verified yet. Every generated frame gets one more pass, so the first generated frame is shown a little later (estimated 0.6–0.9 ms, not measured). With “Lower delay” on, the predicted pair is not processed",
+  "zh-TW": "只用於 NVIDIA VFG。畫面運動時，補幀會丟掉大部分最細的細節。開啟後，每一幀補幀從時間上較近的那張原幀裡，按測得的運動取回最細的一層細節；補幀的位置和較粗的畫面不變。只在兩張原幀彼此一致、又與補幀一致的地方取回，同一對原幀之間的補幀在同樣的地方取回，從不比原幀更銳利；「即時 HUD 鎖定」保護的像素和畫面正中的準星區域既不改動、也不取用。離線模擬中大部分最細的細節得到恢復，在真實顯示卡上的效果還沒有驗證。每一幀補幀都多一次處理，第一幀補幀會因此稍晚顯示（估計約 0.6–0.9 毫秒，未實測）。開啟「更低延遲」時，被預測的那一對幀不處理",
+  "ja": "NVIDIA VFG 専用。画面が動くと、生成フレームは最も細かいディテールの大部分を失います。オンにすると、各生成フレームは時間的に近いほうの実フレームから、測定した動きに合わせて最も細かいディテールの層を取り戻します。生成フレームの位置と粗い画像はそのままです。2 枚の実フレームどうしが一致し、さらに生成フレームとも一致する場所でだけ取り戻し、同じ 2 枚の実フレームの間の生成フレームはすべて同じ場所で取り戻します。実フレームより鮮鋭になることはありません。「ライブ HUD ロック」が保護するピクセルと画面中央の照準の領域は、変更も利用もしません。オフラインのシミュレーションでは最も細かいディテールの大部分が戻りましたが、実際のグラフィックカードではまだ確認していません。生成フレームごとに処理が 1 回増えるため、最初の生成フレームの表示が少し遅くなります（推定 0.6～0.9 ms、未計測）。「より低い遅延」がオンのとき、予測される組は処理しません"
+ },
+ "运动时在补帧里找回最细的细节（试验；只在离线模拟中验证过）": {
+  "en": "Takes back the finest detail of generated frames while the picture moves (experimental; checked only in offline simulation)",
+  "zh-TW": "運動時在補幀裡找回最細的細節（試驗；只在離線模擬中驗證過）",
+  "ja": "画面が動くとき、生成フレームの最も細かいディテールを取り戻します（試験。オフラインのシミュレーションでのみ確認）"
+ }
+}

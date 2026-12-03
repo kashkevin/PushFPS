@@ -28,6 +28,11 @@ Item {
         name: "PushQuickSetup"
         when: windowShown
         function init() {
+            // The fixture bridge refuses push* keys it does not list, as the real validator does (Preferences.cpp
+            // lists these three: stream "s13-hud"). Added here, as tst_push_lowdelay.qml does, so the shared list
+            // in QuickSmokeTests.cpp is not edited by every stream.
+            for (const k of ["pushHudGuard", "pushHudGuardMark", "pushEvidence"])
+                if (veyra.pushKeys.indexOf(k) < 0) veyra.pushKeys = veyra.pushKeys.concat([k])
             veyra.preferences = ({exportStopsPlayback: false})
             veyra.fgMultiplier = 1
             veyra.fgEnabled = false
@@ -40,6 +45,8 @@ Item {
             veyra.fgAdaptive = false
             veyra.pacingRepair = false
             veyra.hudLock = false
+            veyra.detailRestore = false
+            veyra.fgBackendName = "dlss"
             veyra.presentationOwned = false
             veyra.contentRate = 0
             veyra.fgMultiplierChoices = [{id:"1"},{id:"2"},{id:"3"},{id:"4"}]
@@ -50,6 +57,44 @@ Item {
         }
         function cleanup() { init() }
         function control(name) { const c = findChild(quick, name); verify(c !== null, name); return c }
+
+        // Package 19 (stream "s14-present"; the owner's test procedure, 3 Dec: AI picture enhancement and Lower delay each
+        // tried on its own, nothing else changed). What the quick setup can change on the fixture bridge, and every
+        // preference key by key; the bridge marks each switch in the log ([ui-switch], Chain.cpp / PushSlipstream.cpp).
+        function settingsSnapshot() {
+            const s = {}
+            for (const k of ["fgEnabled", "fgMultiplier", "fgAdaptive", "pacingRepair", "hudLock", "turnAssist", "contentRate",
+                             "outputRateMode", "outputCustomFps", "displaySync", "variableRefresh", "nvidiaLowLatency", "fgLowQueue",
+                             "nrAnyEnabled", "compareMode", "currentPresetName", "lastAppliedPreset"])
+                s[k] = JSON.stringify(veyra[k])
+            const prefs = veyra.preferences || ({})
+            for (const k of Object.keys(prefs)) s["pref:" + k] = JSON.stringify(prefs[k])
+            return s
+        }
+        function changedKeys(a, b) {
+            const keys = Object.keys(a).concat(Object.keys(b).filter(k => !(k in a)))
+            return keys.filter(k => a[k] !== b[k]).sort()
+        }
+        function test_enhancement_switch_changes_nothing_else() {
+            veyra.fgMultiplier = 3; veyra.hudLock = true; veyra.contentRate = 1; veyra.outputRateMode = 1
+            const before = settingsSnapshot()
+            control("pushfps-enhance").toggled(true)
+            compare(changedKeys(before, settingsSnapshot()), ["nrAnyEnabled"], "on: only the enhancement")
+            const on = settingsSnapshot()
+            control("pushfps-enhance").toggled(false)
+            compare(changedKeys(on, settingsSnapshot()), ["nrAnyEnabled"], "off: only the enhancement")
+            compare(changedKeys(before, settingsSnapshot()), [], "off again: everything as before")
+        }
+        function test_enhancement_first_layer_in_list_mode_is_switched_on_by_one_click() {
+            // List mode (the default) adds a new layer switched off (Chain.cpp addEffect); the switch turns it on.
+            veyra.nrLayers = []
+            veyra.nrAddsOff = true
+            const before = settingsSnapshot()
+            control("pushfps-enhance").toggled(true)
+            veyra.nrAddsOff = false
+            verify(veyra.nrAnyEnabled, "one click turns the enhancement on")
+            compare(changedKeys(before, settingsSnapshot()), ["nrAnyEnabled"], "and nothing else")
+        }
 
         function test_target_sets_multiplier_and_cap() {
             compare(quick.baseFps, 30)
@@ -246,8 +291,85 @@ Item {
             quick.liveStats = ({ hudLockState: 2 })
             compare(control("pushfps-hudlock-row").hint, qsTr("实时 HUD 锁定没能在这台电脑上启动，补帧照常运行（原因见日志）"))
             quick.liveStats = ({ hudLockState: 1 })
-            compare(control("pushfps-hudlock-row").hint, qsTr("正在运行：文字和准星在补出来的帧里保持清晰"))
+            compare(control("pushfps-hudlock-row").hint, qsTr("正在运行：静止的 HUD 像素在补出来的帧里用主机原来的像素"))
+            // Stream "s13-hud": the guard has its own row; the lock's row speaks for the lock alone, whatever the guard does.
+            for (const g of [2, 3, 4]) {
+                quick.liveStats = ({ hudLockState: 1, hudGuardState: g })
+                compare(control("pushfps-hudlock-row").hint, qsTr("正在运行：静止的 HUD 像素在补出来的帧里用主机原来的像素"))
+            }
             veyra.hudLock = false
+            quick.liveStats = ({})
+        }
+        // Stream "s13-hud": HUD Guard's own switch under Live HUD Lock (preference pushHudGuard, unset = on), the soft-edge
+        // rule (pushHudGuardMark, unset = on since stream "s14-xhair") and the evidence crops (pushEvidence, unset = on).
+        function test_hud_guard_has_its_own_switch_under_the_lock() {
+            quick.applyTarget("120")
+            veyra.preferences = ({})
+            veyra.hudLock = false
+            quick.liveStats = ({})
+            // The lock off: the guard cannot run; its row is disabled and says why.
+            verify(!control("pushfps-hudguard").enabled)
+            compare(control("pushfps-hudguard-row").hint, qsTr("需要先开启实时 HUD 锁定"))
+            verify(!control("pushfps-hudmark").enabled)
+            compare(control("pushfps-hudmark-row").hint, qsTr("需要先开启准星残影保护"))
+            veyra.hudLock = true
+            verify(control("pushfps-hudguard").enabled)
+            verify(control("pushfps-hudguard").checked, "unset = on")
+            // Review 1 MUST 4: nothing plays: what it does and where it stops, no result.
+            compare(control("pushfps-hudguard-row").hint, qsTr("补帧之前拿掉静止、不透明的准星线条，补完放回原位（带柔边的准星见下一项）"))
+            // Running, and the hint follows what the engine reports: the generator's input pre-cleaned or not
+            // (Lower delay, another generator, the first pairs), the pre-clean restricted to the centre.
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 1, hudFastPath: true, hudPreCleaned: true })
+            compare(control("pushfps-hudguard-row").hint, qsTr("正在运行：补帧之前拿掉它认出的静止细线条，补完放回原位"))
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 1, hudFastPath: true, hudPreCleaned: false })
+            compare(control("pushfps-hudguard-row").hint, qsTr("正在运行：只把静止的像素放回原位（现在没有做补帧前的处理）"))
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 1, hudFastPath: true, hudPreCleaned: true, hudCentreOnly: true })
+            compare(control("pushfps-hudguard-row").hint, qsTr("受保护的像素太多：现在只在画面正中间做补帧前的处理，其余位置只放回像素"))
+            // A VEYRA_TEST_RP_LEGACY_* switch keeps the guard off: said, not "running" and not "off".
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 3 })
+            compare(control("pushfps-hudguard-row").hint, qsTr("已被测试开关关闭（恢复旧版行为）"))
+            // The limits are in the help of both rows (translucent marks, soft rims, similar backgrounds, the start delay).
+            verify(control("pushfps-hudguard-row").help.indexOf("半透明") >= 0 && control("pushfps-hudguard-row").help.indexOf("准星柔边处理") >= 0)
+            verify(control("pushfps-hudguard-row").help.indexOf("0.2 秒") >= 0 && control("pushfps-hudguard-row").help.indexOf("更低延迟") >= 0)
+            verify(control("pushfps-hudlock-row").help.indexOf("半透明") >= 0 && control("pushfps-hudlock-row").help.indexOf("0.2 秒") >= 0
+                   && control("pushfps-hudlock-row").help.indexOf("天空") >= 0)
+            // Review 2 SHOULD 4 (s12): the lock runs but HUD Guard could not start: said, not "running".
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 2 })
+            compare(control("pushfps-hudguard-row").hint, qsTr("准星残影保护没能启动，实时 HUD 锁定照常运行（原因见日志）"))
+            // Off: the lock stays on and the row says that it runs alone.
+            control("pushfps-hudguard").toggled(false)
+            compare(veyra.preferences.pushHudGuard, false)
+            verify(veyra.hudLock, "the lock stays on")
+            verify(!control("pushfps-hudguard").checked)
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 4 })
+            compare(control("pushfps-hudguard-row").hint, qsTr("已关闭：只运行实时 HUD 锁定"))
+            verify(!control("pushfps-hudmark").enabled)
+            control("pushfps-hudguard").toggled(true)
+            compare(veyra.preferences.pushHudGuard, true)
+            // The soft-edge rule: on unless switched off (stream "s14-xhair"), only with the guard.
+            verify(control("pushfps-hudmark").enabled)
+            verify(control("pushfps-hudmark").checked, "unset = on")
+            compare(control("pushfps-hudmark-row").hint, qsTr("已开启：柔边、描边和光晕也算作准星"))
+            control("pushfps-hudmark").toggled(false)
+            compare(veyra.preferences.pushHudGuardMark, false)
+            verify(!control("pushfps-hudmark").checked)
+            compare(control("pushfps-hudmark-row").hint, qsTr("准星有柔边、描边或光晕，副本去不掉时开启"))
+            control("pushfps-hudmark").toggled(true)
+            compare(veyra.preferences.pushHudGuardMark, true)
+            compare(control("pushfps-hudmark-row").hint, qsTr("已开启：柔边、描边和光晕也算作准星"))
+            compare(control("pushfps-hudmark-row").label, qsTr("准星柔边处理"))
+            // Review 1 SHOULD 4 (c): asked, but Package 17's order runs (the rule cannot apply): said.
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 1, hudFastPath: false, hudMark: false })
+            compare(control("pushfps-hudmark-row").hint, qsTr("已开启，但没有生效：现在按旧的处理顺序运行"))
+            quick.liveStats = ({ hudLockState: 1, hudGuardState: 1, hudFastPath: true, hudMark: true })
+            compare(control("pushfps-hudmark-row").hint, qsTr("已开启：柔边、描边和光晕也算作准星"))
+            // Evidence crops: unset = on, and it can be turned off.
+            verify(control("pushfps-evidence").checked, "unset = on")
+            control("pushfps-evidence").toggled(false)
+            compare(veyra.preferences.pushEvidence, false)
+            verify(!control("pushfps-evidence").checked)
+            veyra.hudLock = false
+            veyra.preferences = ({})
             quick.liveStats = ({})
         }
         function test_own_tech_is_off_with_xess() {
@@ -268,9 +390,27 @@ Item {
             quick.applyGame("Bloodborne")
             verify(veyra.pacingRepair && veyra.hudLock)
         }
+        // Package 19 stream "motion": Detail restore has its own row with the frame generation rows, only for NVIDIA VFG,
+        // and it is the same switch as Professional mode's (veyra.detailRestore), off by default.
+        function test_detail_restore_row_is_its_own_switch() {
+            const row = control("pushfps-detail-restore-row")
+            verify(!row.visible, "hidden with another frame generation method")
+            veyra.fgBackendName = "vfg"
+            veyra.fgEnabled = true
+            verify(row.visible, "shown with NVIDIA VFG")
+            const sw = control("pushfps-detail-restore")
+            verify(sw.enabled && !sw.checked, "off by default")
+            sw.toggled(true)
+            verify(veyra.detailRestore === true, "the switch turns it on")
+            verify(sw.checked)
+            sw.toggled(false)
+            verify(veyra.detailRestore === false, "and off again")
+            veyra.fgEnabled = false
+            verify(!sw.enabled, "frame generation off: nothing to restore")
+        }
         function test_rows_are_shown() {
             for (const n of ["pushfps-console-row", "pushfps-game-row", "pushfps-game-fps-row",
-                             "pushfps-target-row", "pushfps-adaptive-row", "pushfps-pacing-row", "pushfps-hudlock-row", "pushfps-enhance-row", "pushfps-smooth-row", "pushfps-low-latency-row", "pushfps-lowest-latency-row"])
+                             "pushfps-target-row", "pushfps-adaptive-row", "pushfps-pacing-row", "pushfps-hudlock-row", "pushfps-hudguard-row", "pushfps-enhance-row", "pushfps-smooth-row", "pushfps-low-latency-row", "pushfps-lowest-latency-row"])
                 verify(control(n).visible, n)
             verify(quick.height > 0)
         }
@@ -354,9 +494,84 @@ Item {
             tools.canRepair = false; tools.changed()
             tryVerify(() => !row.visible, 2000, "nothing left to set: the row goes")
             compare(veyra.preferences.pushGsyncChecked, true, "and that is remembered")
+            // Stream "s10-display": the repair is applied by the driver only after a restart of PushFPS: said until then.
+            compare(veyra.preferences.pushGsyncRestartPending, true, "a repair waits for a restart")
+            compare(quick.gsyncRun, 1)
+            verify(control("pushfps-gsync-restart-row").visible, "the row says: restart PushFPS to finish")
+            quick.gsyncRun = 0
             veyra.vrrState = 0; veyra.displaySync = 2; veyra.variableRefresh = false
             veyra.nvidiaVrrProfile = null
             tools.destroy()
+        }
+
+        // Stream "s10-display" (review MUST 1): after the restart only the driver's answer is stated, and only where PushFPS
+        // asked for variable refresh; never a troubleshooting instruction.
+        function test_gsync_after_restart_states_only_what_the_driver_answered() {
+            compare(quick.gsyncVerdict(false, 3), 0, "variable refresh not requested: nothing to say")
+            compare(quick.gsyncVerdict(false, 4), 0)
+            compare(quick.gsyncVerdict(true, 4), 2, "requested and reported active")
+            compare(quick.gsyncVerdict(true, 3), 3, "requested, not reported active: said as such")
+            quick.gsyncRun = 3
+            const row = control("pushfps-gsync-restart-row")
+            verify(row.visible)
+            verify(row.hint.indexOf("控制面板") < 0, "no control-panel instruction")
+            quick.gsyncRun = 2
+            verify(row.visible)
+            quick.gsyncRun = 0
+            verify(!row.visible)
+        }
+        // Stream "s10-display": the auto-fullscreen row shows this PC's measured display path in the current window mode.
+        function test_auto_fullscreen_hint_shows_the_measured_to_screen_figure() {
+            veyra.liveStats = ({running: true, toScreenKnown: true, toScreenP50Ms: 9.43, toScreenP95Ms: 14.5})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.toScreenText.indexOf("9.4") >= 0, quick.toScreenText)
+            veyra.liveStats = ({running: true, toScreenKnown: false})
+            control("pushfps-display-path-timer").triggered()
+            compare(quick.toScreenText, "", "nothing measured: nothing said")
+        }
+
+        // Stream "s12-pace" (review 1 MUST 3): the composed path says "at least" (the lower bound); a direct or frozen path says
+        // Present spacing and "not measured on screen"; the direct hint needs the driver's report; nothing when unmeasured.
+        function test_auto_fullscreen_hint_shows_the_measured_on_screen_evenness() {
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 0, onScreenRefreshes: 2, onScreenEvenPctMin: 71.6, onScreenEvenPctMax: 76.2, onScreenNarrow: true, onScreenDirectSeen: false})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.onScreenText.indexOf("71") >= 0 && quick.onScreenText.indexOf("77") >= 0, quick.onScreenText)   // a range, rounded outwards
+            compare(quick.directHint, "", "direct display never reported on this PC: no claim")
+            verify(control("pushfps-auto-fullscreen-row").hint.indexOf(quick.onScreenText) >= 0)
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 0, onScreenRefreshes: 2, onScreenEvenPctMin: 71.6, onScreenEvenPctMax: 76.2, onScreenNarrow: true, onScreenDirectSeen: true})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.directHint.length > 0)
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 0, onScreenRefreshes: 2, onScreenEvenPctMin: 47, onScreenEvenPctMax: 90, onScreenNarrow: false})
+            control("pushfps-display-path-timer").triggered()
+            compare(quick.onScreenText, "", "a wide range: no number shown")
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 1, onScreenSpacingEvenPct: 95.2, onScreenDirectSeen: true})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.onScreenText.indexOf("95") >= 0 && quick.onScreenText.indexOf("没有测量") >= 0, quick.onScreenText)
+            verify(quick.onScreenText.indexOf("驱动报告") >= 0)
+            compare(quick.directHint, "", "already direct: no hint")
+            veyra.liveStats = ({running: true, onScreenKnown: true, onScreenPath: 2, onScreenSpacingEvenPct: 95.2, onScreenDirectSeen: false})
+            control("pushfps-display-path-timer").triggered()
+            verify(quick.onScreenText.indexOf("驱动报告") < 0, "a still refresh count is not a driver report")
+            verify(quick.onScreenText.indexOf("没有测量") >= 0)
+            veyra.liveStats = ({running: true, onScreenKnown: false})
+            control("pushfps-display-path-timer").triggered()
+            compare(quick.onScreenText, "", "nothing measured: nothing said")
+        }
+        function test_unfocused_notice_switch_is_a_preference() {
+            const sw = control("pushfps-unfocused-notice")
+            verify(sw.checked, "on unless switched off")
+            sw.toggled(false)
+            compare(veyra.preferences.pushUnfocusedNotice, false)
+            sw.toggled(true)
+        }
+        // Stream s12-pace: "Steadier fine detail" is a visible choice, off unless chosen (Package 16's blit by default).
+        function test_steady_detail_is_off_by_default_and_a_preference() {
+            const sw = control("pushfps-steady-detail")
+            verify(!sw.checked, "off unless chosen")
+            sw.toggled(true)
+            compare(veyra.preferences.pushSteadyDetail, true)
+            sw.toggled(false)
+            compare(veyra.preferences.pushSteadyDetail, false)
         }
 
         // The look of AI picture enhancement: presets, two sliders, reset, every layer.
@@ -490,6 +705,14 @@ Item {
             verify(!sw.enabled)
             quick.setLookCompare(true)
             compare(veyra.compareMode, 0)
+        }
+
+        function test_vrr_note_goes_with_its_row_when_compact() {
+            // Review 4 MUST 1: on Home (compact) the smooth-pacing row is hidden, so its status note must be too.
+            const note = control("pushfps-note-vrr")
+            quick.compact = true
+            verify(!note.visible, "the note is hidden with its row")
+            quick.compact = false
         }
 
         function test_lowest_latency_one_tap_keeps_quality_and_restores() {
