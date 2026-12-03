@@ -88,6 +88,17 @@ int wmain(int argc,wchar_t** argv){
         logger.write(veyra::LogLevel::Info,"rotation","FINAL_ROTATION_MARKER");logger.closeFile();
         check(std::filesystem::exists(out/L"rotation.old.log")&&read(out/L"rotation.log").find("FINAL_ROTATION_MARKER")!=std::string::npos,"asynchronous rotation preserves final marker and old log");
     }
+    {   // PushFPS Package 19 (veyra/LogGenerations.h): three older files kept, the oldest replaced, the newest under .old.
+        auto owned=std::make_unique<veyra::Logger>();auto& logger=*owned;logger.setConsoleEnabled(false);logger.setRotation(0,512);logger.setGenerations(3);
+        logger.openFile((out/L"generations.log").wstring());logger.startAsync();
+        for(int i=0;i<80;++i)logger.write(veyra::LogLevel::Info,"generations","item="+std::to_string(i)+" "+std::string(80,'g'));
+        logger.write(veyra::LogLevel::Info,"generations","FINAL_GENERATION_MARKER");logger.closeFile();
+        check(std::filesystem::exists(out/L"generations.old.log")&&std::filesystem::exists(out/L"generations.old2.log")&&std::filesystem::exists(out/L"generations.old3.log")&&
+              !std::filesystem::exists(out/L"generations.old4.log")&&read(out/L"generations.log").find("FINAL_GENERATION_MARKER")!=std::string::npos,
+              "three older log files kept under .old, .old2, .old3 and no fourth");
+        check(read(out/L"generations.old3.log").find("item=")!=std::string::npos&&read(out/L"generations.old.log").find("older file(s) kept")!=std::string::npos,
+              "the oldest kept file holds earlier lines; the rotation line names how many are kept");
+    }
     {
         {auto owned=std::make_unique<veyra::Logger>();auto& logger=*owned;logger.setConsoleEnabled(false);logger.openFile((out/L"destructor.log").wstring());logger.startAsync();logger.write(veyra::LogLevel::Info,"shutdown","DESTRUCTOR_MARKER");}
         check(read(out/L"destructor.log").find("DESTRUCTOR_MARKER")!=std::string::npos,"destructor drains and flushes queued output");

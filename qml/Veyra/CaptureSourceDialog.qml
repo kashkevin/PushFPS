@@ -33,6 +33,9 @@ DialogLayer {
     }
     function labelOf(list, id, fallback) { const f = list.find(x => String(x.id) === String(id)); return f ? f.label : fallback }
     readonly property bool live: veyra.captureSignalLevel !== "idle"
+    // Package 19 (review 1 S10, 3 Dec): the HDR hint below names P010; it is shown only when the card offers P010 (or P016)
+    // at the chosen size and rate, so it never leads to a lower capture size (some cards offer 10-bit only below 4K).
+    readonly property bool p010Here: (veyra.capturePixelOptions || []).some(o => /^P01[06]/.test(String(o.label || "")))
     readonly property var pc: veyra.ps5Control
     readonly property bool pcOn: pc.available === true && pc.enabled === true
     readonly property string pcTag: {
@@ -526,7 +529,7 @@ DialogLayer {
     DialogGroup {
         VRow {
             label: qsTr("输入色彩（SDR / HDR）")
-            hint: qsTr("不确定就选「自动」。采集 HDR：采集格式选 P010，这里选「HDR · PQ」（游戏机、显卡的 HDR10 都是 PQ）。「HDR · HLG」用于广播信号。「SDR · 709」是普通画面。变更需重连")
+            hint: captureDialog.p010Here ? qsTr("不确定就选「自动」。采集 HDR：采集格式选 P010，这里选「HDR · PQ」（游戏机、显卡的 HDR10 都是 PQ）。「HDR · HLG」用于广播信号。「SDR · 709」是普通画面。变更需重连") : ""
             VSeg {
                 objectName: "capture-color-space"
                 options: [{ id: "0", label: qsTr("自动") }, { id: "1", label: "HDR · PQ" }, { id: "2", label: "HDR · HLG" }, { id: "3", label: "SDR · 709" }]
