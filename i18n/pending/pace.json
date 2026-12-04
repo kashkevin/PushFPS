@@ -1,0 +1,57 @@
+{
+ "全屏并让 PushFPS 处于前台时，这台电脑的驱动报告了直接显示和可变刷新：每帧按自己的时间显示": {
+  "en": "In fullscreen with PushFPS in front, this PC's driver reported direct display with variable refresh: every frame is shown at its own time",
+  "zh-TW": "全螢幕並讓 PushFPS 位於前景時，這台電腦的驅動回報了直接顯示和可變更新率：每格按自己的時間顯示",
+  "ja": "PushFPS を前面にした全画面では、この PC のドライバーが直接表示と可変リフレッシュを報告しました：各フレームが自分のタイミングで表示されます"
+ },
+ "全屏时提醒我点一下画面": {
+  "en": "Remind me to click the picture in fullscreen",
+  "zh-TW": "全螢幕時提醒我點一下畫面",
+  "ja": "全画面時に画面のクリックを促す"
+ },
+ "PushFPS 全屏但别的窗口在前台、画面显示不均匀时，提醒一次（最多每 10 分钟一次）": {
+  "en": "When PushFPS is fullscreen but another window is in front and frames are shown unevenly, a short reminder (at most once every 10 minutes)",
+  "zh-TW": "PushFPS 全螢幕但別的視窗在前景、畫面顯示不均勻時，提醒一次（最多每 10 分鐘一次）",
+  "ja": "PushFPS が全画面で別のウィンドウが前面にあり、表示が不均一なとき、一度だけ知らせます（最大 10 分に 1 回）"
+ },
+ "点一下游戏画面，让 PushFPS 回到前台。别的窗口在前台时，Windows 合成画面，每帧显示的时间不均匀。": {
+  "en": "Click the game picture once to bring PushFPS to the front. While another window is in front, Windows composes the picture and frames are shown for uneven times.",
+  "zh-TW": "點一下遊戲畫面，讓 PushFPS 回到前景。別的視窗在前景時，Windows 合成畫面，每格顯示的時間不均勻。",
+  "ja": "ゲーム画面を一度クリックして PushFPS を前面に戻してください。別のウィンドウが前面にある間は Windows が画面を合成し、フレームの表示時間が不均一になります。"
+ },
+ "直接显示（驱动报告）：%1 % 的帧按均匀的时间交给 Windows（误差 1 ms 以内）；屏幕自己的时间这里没有测量": {
+  "en": "Shown directly (driver report): %1 % of frames were handed to Windows at even times (within 1 ms); the screen's own timing is not measured here",
+  "zh-TW": "直接顯示（驅動回報）：%1 % 的影格按均勻的時間交給 Windows（誤差 1 ms 以內）；螢幕自己的時間這裡沒有量測",
+  "ja": "直接表示（ドライバー報告）：フレームの %1 % が均一なタイミングで Windows に渡されました（誤差 1 ms 以内）。画面自体のタイミングはここでは測定していません"
+ },
+ "%1 % 的帧按均匀的时间交给 Windows（误差 1 ms 以内）；屏幕自己的时间这里没有测量": {
+  "en": "%1 % of frames were handed to Windows at even times (within 1 ms); the screen's own timing is not measured here",
+  "zh-TW": "%1 % 的影格按均勻的時間交給 Windows（誤差 1 ms 以內）；螢幕自己的時間這裡沒有量測",
+  "ja": "フレームの %1 % が均一なタイミングで Windows に渡されました（誤差 1 ms 以内）。画面自体のタイミングはここでは測定していません"
+ },
+ "屏幕上：%1–%2 % 的帧显示时间均匀（每帧 %3 次刷新，%4 ms）": {
+  "en": "On screen: %1–%2 % of frames shown for an even time (%3 refreshes, %4 ms each)",
+  "zh-TW": "螢幕上：%1–%2 % 的影格顯示時間均勻（每格 %3 次更新，%4 ms）",
+  "ja": "画面上：%1–%2 % のフレームが均一な時間表示（各 %3 リフレッシュ、%4 ms）"
+ },
+ "屏幕上：%1–%2 % 的帧显示时间均匀（每帧 %3 次刷新）": {
+  "en": "On screen: %1–%2 % of frames shown for an even time (%3 refreshes each)",
+  "zh-TW": "螢幕上：%1–%2 % 的影格顯示時間均勻（每格 %3 次更新）",
+  "ja": "画面上：%1–%2 % のフレームが均一な時間表示（各 %3 リフレッシュ）"
+ },
+ "细节更稳定": {
+  "en": "Steadier fine detail",
+  "zh-TW": "細節更穩定",
+  "ja": "細部を安定させる"
+ },
+ "4K 画面缩小显示在 1440p 屏幕或窗口里时，原来每个屏幕像素只取一个点：每三列 4K 像素中有一列只剩很少的亮度，移动的细线、准星和小字会忽明忽暗。开启后每个 4K 像素都按实际覆盖的面积计算：静止的细线不再变暗，移动的细节亮度不再跳动。全屏 1440p 时清晰度和之前大致相同（在测试图上测得），小窗口里略柔和。每一帧显示前都要多用显卡时间（估计每帧 0.5–1 毫秒，尚未在你的电脑上测量），所以每帧可能晚这么多出现。除非开启「实时 HUD 锁定」的保护，准星的淡淡残影会稍微更明显": {
+  "en": "When the 4K picture is shown smaller, on a 1440p screen or in a window, each screen pixel used to take one point: one 4K column in three keeps very little of its brightness, and moving thin lines, crosshairs and small text grow brighter and dimmer. With this on, every 4K pixel counts by the area it really covers: still thin lines are no longer dimmed, and moving thin detail stops pulsing. Full screen at 1440p: about as sharp as before (measured on test patterns); in a small window slightly softer. Costs graphics-card time before every frame is shown (estimated 0.5-1 ms per frame, not yet measured on your PC), so each frame may appear that much later. Faint ghost copies of the crosshair become slightly more visible unless Live HUD Lock's protection is on",
+  "zh-TW": "4K 畫面縮小顯示在 1440p 螢幕或視窗裡時，原本每個螢幕像素只取一個點：每三欄 4K 像素中有一欄只剩很少的亮度，移動的細線、準星和小字會忽明忽暗。開啟後每個 4K 像素都按實際覆蓋的面積計算：靜止的細線不再變暗，移動的細節亮度不再跳動。全螢幕 1440p 時清晰度和之前大致相同（在測試圖上測得），小視窗裡略柔和。每一格顯示前都要多用顯示卡時間（估計每格 0.5–1 毫秒，尚未在你的電腦上量測），所以每格可能晚這麼多出現。除非開啟「即時 HUD 鎖定」的保護，準星的淡淡殘影會稍微更明顯",
+  "ja": "4K の画面を 1440p の画面やウィンドウに縮小表示すると、これまでは画面の 1 ピクセルごとに 1 点しか取らず、4K の 3 列に 1 列はほとんど明るさが残らないため、動く細い線・照準・小さな文字が明るくなったり暗くなったりしました。オンにすると 4K の各ピクセルを実際に覆う面積で計算します：止まっている細い線が暗くならず、動く細部の明るさが脈打たなくなります。1440p の全画面ではシャープさは従来とほぼ同じ（テスト画像で測定）、小さなウィンドウではやや柔らかくなります。各フレームの表示前に GPU 時間を使います（推定 1 フレームあたり 0.5～1 ms、お使いの PC では未測定）ので、各フレームがその分遅れて表示されることがあります。「ライブ HUD ロック」の保護がオフのときは、照準のうっすらとした残像が少し目立つようになります"
+ },
+ "细线移动时亮度保持不变；画面不缩小时没有变化": {
+  "en": "Thin lines keep their brightness as they move; nothing changes when the picture is not shrunk",
+  "zh-TW": "細線移動時亮度保持不變；畫面不縮小時沒有變化",
+  "ja": "細い線が動いても明るさが変わりません。縮小しないときは変化しません"
+ }
+}
