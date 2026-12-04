@@ -19,13 +19,15 @@ SceneAnalysisResult SceneCadenceAnalyzer::analyze(uint64_t frameId,
                                                     const std::vector<double>& histogram,
                                                     double sad,
                                                     uint64_t ptsUs,
-                                                    uint64_t sourceStep) {
+                                                    uint64_t sourceStep,
+                                                    const std::vector<uint8_t>* luma) {
     SceneAnalysisResult result;
     result.frameId = frameId;
     result.sadScore = sad;
 
     if (!hasBaseline_) {
         // First frame: establish baseline, no cut possible.
+        if (luma) (void)flash_.observe(*luma, false, false, flashRule_);
         prevHistogram_ = histogram;
         prevPtsUs_ = ptsUs;
         hasBaseline_ = true;
@@ -60,8 +62,7 @@ SceneAnalysisResult SceneCadenceAnalyzer::analyze(uint64_t frameId,
               result.histogramDistance > config_.sceneCutHistogramThreshold) ||
              (sad > config_.replacementSadThreshold &&
               result.histogramDistance > config_.replacementHistogramThreshold)) {
-        result.isSceneCut = true;
-        ++sceneCutCount_;
+        result.isSceneCut = true;   // counted below, unless it is the end of a flash
     }
 
     // Cadence break: PTS irregularity (beyond expected jitter), measured per
@@ -81,6 +82,25 @@ SceneAnalysisResult SceneCadenceAnalyzer::analyze(uint64_t frameId,
             result.isCadenceBreak = cadenceDeltaUs > *middle * 3.0 + config_.cadenceBreakPtsJitterUs;
         }
     }
+
+    // Stream "s14-present" (T8): the pictures the flash rule needs, every non-duplicate picture (core/SceneFlash.h). A
+    // skipped source picture or a cadence break ends the run of consecutive pictures.
+    if (luma && !result.isDuplicate) {
+        const auto verdict = flash_.observe(*luma, result.isSceneCut, sourceStep == 1 && !result.isCadenceBreak, flashRule_);
+        result.rankSad = verdict.rankSad;
+        result.spreadBefore = verdict.spreadBefore;
+        result.spreadAfter = verdict.spreadAfter;
+        if (verdict.flashEnd) {
+            result.isSceneCut = false;
+            result.isFlashEnd = true;
+            result.flashLength = verdict.length;
+            result.returnSad = verdict.returnSad;
+            result.returnHistogram = verdict.returnHistogram;
+            result.flashRankSad = verdict.flashRankSad;
+            ++flashEndCount_;
+        }
+    }
+    if (result.isSceneCut) ++sceneCutCount_;
 
     // Update baseline (but not on duplicates  they carry no new info).
     if (!result.isDuplicate) {
