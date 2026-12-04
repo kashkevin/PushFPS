@@ -891,6 +891,64 @@ int temporalSrHdrCase(const char* name,unsigned quality){
     return failures?1:0;
 }
 
+// ---- stream "s13-lat", review 1 MUST 1: the work picture without its 1:1 copy ------------------------------------------
+// With a source-size pass and no upscaler the graph reads that pass's result as its work picture
+// (EnhanceGraph::createResources); VEYRA_TEST_RP_LEGACY_BASE_COPY = 1 keeps Package 17's separate work texture and copy.
+// The switch is read at every graph build, so one process renders the same four frames both ways (reset on the first and
+// the third) and compares every output and every base reference (the retained copy of the work picture) byte for byte.
+struct AliasRun { bool ok = false, removed = false; unsigned errors = 0; std::vector<sink::RgbaImage> outputs, references; };
+AliasRun aliasRun(const AntiAliasSettings& setting, bool hdr, bool legacy) {
+    SetEnvironmentVariableW(L"VEYRA_TEST_RP_LEGACY_BASE_COPY", legacy ? L"1" : nullptr);
+    AliasRun r;
+    const Scene plainScene, denseScene(640, 360, true);
+    auto gpu = std::make_unique<Gpu>();
+    r.ok = gpu->start(hdr ? withAaHdr(setting) : withAa(setting), plainScene.width, plainScene.height, hdr);
+    r.removed = r.ok && gpu->graph->workCopyRemoved();
+    for (int i = 0; r.ok && i < 4; ++i) {
+        AVFrame* frame = hdr ? hdrFrame(i % 2 ? denseScene : plainScene) : shiftedFrame(i == 3 ? denseScene : plainScene, double(i) * 2.5);
+        pipeline::EnhanceGraph::FrameOutputs outputs;
+        sink::RgbaImage out, reference;
+        const double pts = double(gpu->frameId) * 1000.0 / 60.0;
+        const uint64_t id = ++gpu->frameId;
+        r.ok = frame && gpu->graph->process(frame, pts, i == 0 || i == 2, outputs, id);
+        auto* texture = r.ok ? gpu->graph->videoFrameResource(outputs.videoSlot) : nullptr;
+        r.ok = r.ok && texture && (texture->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM ? sink::readRgba8(gpu->ctx, gpu->ring, texture, out) : gpu->readHalf(texture, out));
+        auto* base = r.ok ? gpu->graph->baseReference(outputs.videoSlot) : nullptr;
+        r.ok = r.ok && base && gpu->readHalf(base, reference) && !out.pixels.empty() && !reference.pixels.empty();
+        r.outputs.push_back(std::move(out)); r.references.push_back(std::move(reference));
+        av_frame_free(&frame);
+    }
+    r.errors = gpu->debugErrors();
+    SetEnvironmentVariableW(L"VEYRA_TEST_RP_LEGACY_BASE_COPY", nullptr);
+    return r;
+}
+int workAliasCase() {
+    const struct { const char* name; AntiAliasSettings a; } settings[] = {
+        {"smaa-ultra", aa(AntiAliasMethod::Smaa, 3)}, {"smaa-t2x", aa(AntiAliasMethod::Smaa, 2, AntiAliasTemporal::T2x)}, {"mlaa", aa(AntiAliasMethod::Mlaa, 0)}};
+    for (const auto& setting : settings)
+        for (const bool hdr : {false, true}) {
+            const std::string label = std::string("work-alias ") + setting.name + (hdr ? " hdr" : " sdr");
+            const AliasRun now = aliasRun(setting.a, hdr, false), was = aliasRun(setting.a, hdr, true);
+            check(now.ok && was.ok && now.outputs.size() == 4 && was.outputs.size() == 4, label + ": four frames rendered both ways");
+            // The same facts as the [base-path] line: workCopy=removed by default, workCopy=kept with the legacy part.
+            check(now.removed, label + ": default graph reads the source-size result as its work picture (workCopy=removed)");
+            check(!was.removed, label + ": VEYRA_TEST_RP_LEGACY_BASE_COPY=1 keeps the separate work texture and the copy (workCopy=kept)");
+            size_t outputDiffers = 0, referenceDiffers = 0, changedBetweenFrames = 0;
+            for (size_t i = 0; now.ok && was.ok && i < 4; ++i) {
+                outputDiffers += now.outputs[i].pixels != was.outputs[i].pixels;
+                referenceDiffers += now.references[i].pixels != was.references[i].pixels;
+                if (i) changedBetweenFrames += now.outputs[i].pixels != now.outputs[i - 1].pixels;
+            }
+            std::printf("METRIC case=%s workCopyNow=%s workCopyLegacy=%s outputFramesDiffering=%zu referenceFramesDiffering=%zu framesChanging=%zu debugErrors=%u/%u\n",
+                        label.c_str(), now.removed ? "removed" : "kept", was.removed ? "removed" : "kept", outputDiffers, referenceDiffers, changedBetweenFrames, now.errors, was.errors);
+            check(now.ok && was.ok && outputDiffers == 0, label + ": every output frame byte-equal with and without the copy");
+            check(now.ok && was.ok && referenceDiffers == 0, label + ": every base reference (the retained work picture) byte-equal");
+            check(changedBetweenFrames >= 2, label + ": the four frames are different pictures (the comparison is not of one repeated frame)");
+            check(now.errors == 0 && was.errors == 0, label + ": no D3D12 debug-layer errors either way");
+        }
+    return failures ? 1 : 0;
+}
+
 struct Case { std::string name; std::function<int()> run; };
 std::vector<Case> cases() {
     std::vector<Case> c;
@@ -923,6 +981,7 @@ std::vector<Case> cases() {
     }});
     c.push_back({"dlaa-hdr", [] { return dlaaHdrCase(); }});
     c.push_back({"dlaa-still", [] { return dlaaStillCase(); }});
+    c.push_back({"work-alias", [] { return workAliasCase(); }});   // stream "s13-lat", review 1 MUST 1
     c.push_back({"tiled-image", [] { return tiledCase(); }});
     c.push_back({"real-frame", [] { return realFrameCase(); }});
     c.push_back({"timing-1080p", [] { return timingCase(1920, 1080); }});

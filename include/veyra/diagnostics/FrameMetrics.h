@@ -11,13 +11,39 @@ enum class GpuStage { Color, Sr, Flow, Nr, Residual, Fg1, Fg2, Fg3, Fg4, Fg5, Fg
     NrLayer0, NrLayer1, NrLayer2, NrLayer3,
     ColorNode0, ColorNode1, ColorNode2, ColorNode3, ColorNode4, ColorNode5,
     AaNode0, AaNode1,
-    BeautyNode0, BeautyNode1, BeautyNode2, BeautyNode3, BeautyNode4, BeautyNode5, BeautyDetect, Count };
+    BeautyNode0, BeautyNode1, BeautyNode2, BeautyNode3, BeautyNode4, BeautyNode5, BeautyDetect,
+    Clean, // PushFPS restoration (pipeline/PushCleanPass.h)
+    // PushFPS Package 16 (the "picture" part of the delay readout itemised; envelopes that overlap the stages above):
+    BaseTail,    // from the end of Color to the real frame's hand-over to frame generation: SR / NR / tail passes, final write
+    VfgCapture,  // the real frame's copy into VFG's input and the shot-change test (inside Fg1, which is unchanged)
+    RealCompose, // the real frame's exclusion-box compose and Live HUD Lock's update
+    HudGuard,    // stream "s12-hud": HUD Guard's update and the pre-clean of frame generation's input (pipeline/PushHudGuardPass.h)
+    // PushFPS Package 18 (stream "s13-lat"): the named parts of BaseTail and of a generated frame, for [base-cost] and
+    // [enhance-cost] (engine/PushStageCost.h). Appended: the numbers of every earlier stage are unchanged.
+    EnhMotion,   // optical flow for the enhancement / SR: input reduction, the estimate, its adaptations
+    NrReduce0, NrReduce1, NrReduce2, NrReduce3,   // per enhancement layer: reduction to the processing size + 8-bit encode
+    BaseCopy,    // the 1:1 copy (or plain resize) of the source-size result into the work texture
+    FinalWrite,  // the working picture written into the real frame (output encode)
+    FgRun1, FgRun2,   // VFG: the end of our list -> the start of the list that copies the generated frame back
+    // PushFPS Package 19 (stream "motion"), appended: Detail restore (pipeline/PushDetailPass.h) after NVIDIA VFG, in the
+    // list that copies a generated frame back: the pair's motion (with frame 1), frames 1 and 2 (inside Fg1 / Fg2), and
+    // DetailFirst: everything it adds in front of the first generated frame, one span from DetailPair's start to Detail1's
+    // end (its P95 is the first frame's cost; a P95 plus a P95 is not the P95 of the sum).
+    DetailPair, Detail1, Detail2, DetailFirst,
+    // PushFPS Package 19 (stream "s14-present", review 1 S5): the VFG shot-change pass alone (with the flash rule's ring), inside
+    // VfgCapture, in front of the first generated frame. Appended after stream "motion"'s stages (52): every earlier number is unchanged.
+    ShotChange,
+    Count };
 static_assert(unsigned(GpuStage::Fg5)-unsigned(GpuStage::Fg1)==4);
 static_assert(unsigned(GpuStage::FgBatch)>unsigned(GpuStage::Fg7));
 static_assert(unsigned(GpuStage::Count)<=64,"GpuTimer keeps one mask bit per stage");
+static_assert(unsigned(GpuStage::NrReduce3)-unsigned(GpuStage::NrReduce0)==3&&unsigned(GpuStage::FgRun2)-unsigned(GpuStage::FgRun1)==1);
+static_assert(unsigned(GpuStage::DetailPair)==48&&unsigned(GpuStage::Detail2)==50&&unsigned(GpuStage::DetailFirst)==51,"engine/PushFgHealth.h kPushHealthStages names these numbers");
+static_assert(unsigned(GpuStage::ShotChange)==52,"stream s14-present's stage follows stream motion's (merge of Package 19)");
 inline constexpr unsigned kTimedNrLayers=4,kTimedColorNodes=6,kTimedAaNodes=2,kTimedBeautyNodes=6;
 // NR layers are indexed among EXECUTING layers; Color by parameter ordinal.
 constexpr GpuStage nrLayerStage(unsigned layer){return GpuStage(unsigned(GpuStage::NrLayer0)+layer);}
+constexpr GpuStage nrReduceStage(unsigned layer){return GpuStage(unsigned(GpuStage::NrReduce0)+layer);}
 constexpr GpuStage colorNodeStage(unsigned parameter){return GpuStage(unsigned(GpuStage::ColorNode0)+parameter);}
 // Anti-aliasing and beauty spans are indexed by parameter ordinal, like Color.
 constexpr GpuStage aaNodeStage(unsigned parameter){return GpuStage(unsigned(GpuStage::AaNode0)+parameter);}
@@ -78,6 +104,10 @@ struct FrameFlowMetrics {
     // 1% low of the present rate (FramePaceWindow); unknown until enough presents.
     std::optional<double> presentLow1Fps;
     std::optional<double> softwareLatencyMs,softwareLatencyP95Ms,slotWaitPerFrameMs;
+    // PushFPS Package 15: the readout's mean split into picture + first generated frame + schedule wait + margin over the
+    // same frames (engine/PushDelaySplit.h); the four add up to softwareLatencyMs. Share: frames whose readiness was seen.
+    std::optional<double> latencyPictureMs,latencyFirstGeneratedMs,latencyWaitMs,latencyMarginMs;
+    double latencySplitShare=0;
     uint64_t latencySamples=0;
     uint32_t pendingOutputFrames=0; // valid frame opportunities retained by presenter jobs
     std::array<TimingAggregate,size_t(GpuStage::Count)> gpuTiming;
