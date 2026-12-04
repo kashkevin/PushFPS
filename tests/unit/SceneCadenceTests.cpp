@@ -1,4 +1,6 @@
 // Scene/Cadence analyzer tests
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cmath>
 #include <vector>
@@ -208,6 +210,42 @@ int main() {
         a.reset();
         auto r = a.analyze(2, makeHistogram(0.8), 0.6, 33333);
         check("scene:reset-no-cut", !r.isSceneCut, "after reset, first frame is new baseline");
+    }
+
+    // Stream "s14-present" (T8, core/SceneFlash.h): with the luma sample given and the rule on, the end of a one-frame
+    // flash is not a cut (the change into it still is); rule off, Package 18: two cuts. The analyser's own histogram and
+    // SAD come from the same samples, as EnhanceGraph's analyzeLuma passes them.
+    {
+        const auto sample = [](double pan, double gain, double offset) {
+            std::vector<uint8_t> v(64 * 36);
+            for (unsigned y = 0; y < 36; ++y) for (unsigned x = 0; x < 64; ++x) {
+                const double t = (120 + 50 * std::sin((x + pan) * 0.21 + 0.7 * std::sin(y * 0.13)) + 35 * std::sin(y * 0.29 + (x + pan) * 0.05)) * gain + offset;
+                v[y * 64 + x] = static_cast<uint8_t>(std::clamp(std::floor(t + 0.5), 0.0, 255.0));
+            }
+            return v;
+        };
+        for (const bool rule : {true, false}) {
+            SceneCadenceAnalyzer a;
+            a.setFlashRule(rule);
+            std::vector<uint8_t> previous;
+            unsigned cuts = 0, ends = 0;
+            for (unsigned frame = 0; frame < 7; ++frame) {
+                auto luma = sample(frame * 0.25, frame == 3 ? 1.6 : 1.0, frame == 3 ? 60.0 : 0.0);
+                std::vector<double> histogram(256, 0.0);
+                for (const auto v : luma) histogram[v] += 1.0 / double(luma.size());
+                double sad = 0;
+                if (previous.size() == luma.size())
+                    for (size_t i = 0; i < luma.size(); ++i) sad += std::abs(int(luma[i]) - int(previous[i])) / (255.0 * double(luma.size()));
+                const auto r = a.analyze(frame, histogram, sad, uint64_t(frame) * 33333, 1, &luma);
+                cuts += r.isSceneCut ? 1u : 0u;
+                ends += r.isFlashEnd ? 1u : 0u;
+                if (r.isSceneCut && frame == 3) check("scene:flash-evidence", r.rankSad >= 0 && r.rankSad <= 0.1, "same structure, other brightness");
+                previous = luma;
+            }
+            check(rule ? "scene:flash-end-not-a-cut" : "scene:flash-rule-off-two-cuts",
+                  rule ? cuts == 1 && ends == 1 && a.flashEndCount() == 1 && a.sceneCutCount() == 1 : cuts == 2 && ends == 0 && a.sceneCutCount() == 2,
+                  rule ? "one cut into the flash, its end not" : "Package 18: into and out of the flash");
+        }
     }
 
     std::printf("SCENE-TESTS: %d checks, %d failures\n", g_checks, g_failures);
