@@ -81,6 +81,14 @@ public:
     // Stream "s13-turn": a third shared input buffer (the layout of the two others, UAV-capable, in COMMON) for a pair's
     // aligned second input; null unless initialize() was asked for it and could make it.
     ID3D12Resource* alignedBuffer() const;
+    // Package 20 stream "gpu", round 2 (Turn assist switched live): makes the aligned second input now when initialize was
+    // not asked for it (true when it exists). Engine thread; before the first pair that asks for an aligned input.
+    bool ensureAlignedInput();
+    // Package 20 round 3 (review 1 D3): the same in two steps, so that nothing is created on the engine thread:
+    // prepareAlignedInput on another thread (Turn assist's build; at most one at a time, while no pair asks for an aligned
+    // input), adoptAlignedInput on the engine thread (true when the aligned input exists after it).
+    bool prepareAlignedInput();
+    bool adoptAlignedInput();
     // True when the GPU pair test decides cuts (false: the SDK's own detection, VEYRA_TEST_VFG_AUTO_SHOT_CHANGE=1).
     bool gpuShotChange() const;
     // Evidence (30 Nov 2026): pairs the GPU shot-change test has called a cut since initialize() (their generated

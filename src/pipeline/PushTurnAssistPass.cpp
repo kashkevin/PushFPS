@@ -147,8 +147,9 @@ bool PushTurnAssistPass::prepare(ID3D12GraphicsCommandList* list, unsigned parit
     list->SetComputeRootUnorderedAccessView(3, state_->GetGPUVirtualAddress());
     std::array<uint32_t, kEstimateConstants> c = {
         width_, height_, rowPitch_, format_ == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u : 0u,
-        // compare: bit 0 = A is valid; bit 1 = a pair was not offered since the last one: start with engaged cleared.
-        parity, 0u, 1u, (comparePrevious ? 1u : 0u) | (forgetEngaged_ ? 2u : 0u),
+        // compare: bit 0 = A is valid; bit 1 = a pair was not offered since the last one: start with engaged cleared;
+        // bit 2 = the decision on one thread (Package 19; Package 20 stream "gpu" decides with the group's 64 threads).
+        parity, 0u, 1u, (comparePrevious ? 1u : 0u) | (forgetEngaged_ ? 2u : 0u) | (serialDecide_ ? 4u : 0u),
         g.cell, g.taps, g.step, g.bins[0],
         g.bins[1], g.range[0], g.range[1], g.minBins[0],
         g.minBins[1], params_.stillTolerance, params_.minEnergy, params_.agree,

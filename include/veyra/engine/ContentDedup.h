@@ -41,11 +41,15 @@ public:
         int64_t contentPts = 0;   // 100 ns, kept frames
         int64_t interval = 0;     // 100 ns from the previous kept frame (0 = unknown)
         int64_t holdInterval = 0; // static refresh cadence, not the preceding hitch span
+        // Package 20 (stream "s15-time", round 3, PushWidePair.h): for a picture after a frame the game skipped, the content period
+        // a pair without the skip spans (the card's sample period on a 30 Hz card, else the fitted period); 0 otherwise.
+        int64_t regularInterval = 0;
         const char* reason = "first";
     };
     struct Stats {
         uint64_t observed = 0, kept = 0, repeats = 0, held = 0, blind = 0;
         uint64_t regular = 0, irregular = 0;
+        uint64_t skippedByGame = 0;   // Package 20: kept pictures after a game hitch (frames the game skipped counted)
         double maxShiftMs = 0;    // largest sample-to-content correction
     };
 
@@ -67,6 +71,19 @@ public:
     //    transport period and the slope came out short (31.9 instead of 33.4 ms): content times drifted earlier by
     //    0.3 ms a picture until two misses. The fit now restarts from the first new picture.
     void setLegacyCadence(bool legacy) { legacyCadence_ = legacy; }
+    // PushFPS Package 20 (stream "s15-time", the owner's sessions of 3-4 Dec 2026): a game that repeats a picture behind a
+    // card running at the game's own rate (his 30 FPS game on a 30 Hz card). The repeat is the GAME's late frame: the next
+    // picture's window (the repeat's sample, its own sample] is one whole content period, and the prediction (one period
+    // after the last content time) lands at its start, so the picture was dated a whole sample early and every later one with
+    // it (the clamp keeps the clock one period behind): +-33 ms on the presentation line, pairs admitted with deadlines already
+    // past, 30 FPS stretches (his 02:00:23-29: phase 18 -> 85 ms, callback->present P95 102 ms). A repeat dropped since the
+    // last kept picture with a span over 1.4 fitted periods is the game skipping frames: the fit and the prediction now count
+    // the skipped frames (their places one period apart), so the picture lands near its own sample and the clock keeps its
+    // phase; on a card at 30 Hz or less such a picture keeps its own sample time (no phase can lie inside a sample there).
+    // Content at a lower rate than a faster card (30, 40 or 45 in 60 Hz, paced games) is unchanged; a lasting lower rate still
+    // relearns after three long spans (Package 18). Off with the Package 17 cadence (setLegacyCadence) too. true = Package 19
+    // (VEYRA_TEST_RP_LEGACY_DEDUP_REPEAT). Kept across reset(). Tests: tests/remoteplay/DedupCadenceTests.inc.
+    void setLegacyRepeat(bool legacy) { legacyRepeat_ = legacy; }
     void reset() {
         haveKept_ = haveContent_ = skipSpan_ = holding_ = false; prevSample_ = 0; lastKeptSample_ = 0; lastContent_ = 0;
         timeCount_ = 0; timeHead_ = 0; period_ = 0; misses_ = 0; longSpans_ = 0;
@@ -126,6 +143,7 @@ public:
 
 private:
     enum class Timing { Sample, Cadence };
+    static constexpr int64_t kSlowCard100ns = 299400;   // a card at 33.4 Hz or less (a 30 / 29.97 / 25 Hz signal)
     static constexpr unsigned kTimes = 48;
     int64_t measuredPeriod() const {
         // A stable fit removes transport-grid quantization from the rate
@@ -148,6 +166,27 @@ private:
                 longSpans_ = (pts - lastKeptSample_) * 10 > period_ * 14 ? longSpans_ + 1 : 0;
                 if (longSpans_ >= 3) { timeCount_ = 0; timeHead_ = 0; period_ = 0; misses_ = 0; longSpans_ = 0; push(lastKeptSample_); }
             }
+            // Package 20 (setLegacyRepeat): after dropped repeats, a long span is the game skipping frames when no phase can
+            // lie inside a sample: (1) a card at 30 Hz or less (his 30.00 Hz card: content cannot run faster than the samples,
+            // so a picture after a repeat is a late game frame and keeps its own sample time), or (2) content at the card's own
+            // rate (fitted period within 15 % of the sample period) with a span over 1.4 periods: the skipped frames get their
+            // places on the grid (one period apart after the last kept picture) and the prediction counts them, so the picture
+            // lands near its own sample. Lower content rates than a faster card (30, 40 or 45 in 60 Hz, paced games): a long
+            // span is the cadence itself and the window holds the phase: unchanged.
+            int64_t skippedFrames = 0;
+            bool lateGameFrame = false;
+            if (!legacyRepeat_ && !legacyCadence_ && !skipSpan_ && previous > lastKeptSample_) {
+                if (transport >= kSlowCard100ns && pts - lastKeptSample_ >= transport * 3 / 2) {
+                    lateGameFrame = true;
+                    ++stats_.skippedByGame;
+                    d.regularInterval = transport;
+                } else if (period_ > 0 && period_ * 100 <= transport * 115 && (pts - lastKeptSample_) * 10 > period_ * 14) {
+                    skippedFrames = std::clamp<int64_t>(std::llround(double(pts - lastKeptSample_) / double(period_)) - 1, 1, 8);
+                    for (int64_t j = 1; j <= skippedFrames; ++j) push(lastKeptSample_ + j * period_);
+                    ++stats_.skippedByGame;
+                    d.regularInterval = period_;
+                }
+            }
             push(pts);
             if (timeCount_ >= 8) {
                 // Least-squares slope of sample time over kept-frame index: the
@@ -166,8 +205,8 @@ private:
             }
             // The picture changed after the previous sample and by this one.
             const int64_t lo = std::max(lastKeptSample_, previous), hi = pts;
-            if (period_ > 0) {
-                const int64_t predicted = lastContent_ + period_, tolerance = transport / 2;
+            if (period_ > 0 && !lateGameFrame) {
+                const int64_t predicted = lastContent_ + period_ * (1 + skippedFrames), tolerance = transport / 2;
                 if (predicted >= lo - tolerance && predicted <= hi + tolerance) {
                     content = std::clamp(predicted, lo + 1, hi); misses_ = 0; ++stats_.regular;
                 } else {
@@ -221,7 +260,7 @@ private:
     std::array<uint64_t, kTimes> rateCounts_{};
     uint64_t ratePictures_=0,rateLastPicture_=0,rateLastSequence_=0;
     unsigned timeCount_ = 0, timeHead_ = 0, misses_ = 0, longSpans_ = 0;
-    bool legacyCadence_ = false;
+    bool legacyCadence_ = false, legacyRepeat_ = false;
     unsigned rateCount_ = 0, rateHead_ = 0;
     bool haveKept_ = false, haveContent_ = false, skipSpan_ = false, holding_ = false;
     int64_t prevSample_ = 0, lastKeptSample_ = 0, lastContent_ = 0, period_ = 0, holdDue_ = 0;

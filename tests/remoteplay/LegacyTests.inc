@@ -49,8 +49,8 @@ TEST(legacy_each_switch_alone_the_master_and_the_aliases) {
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_FG_SCHED_LEGACY", "gridEarly"}})) == (std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::GridEarly)));
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_FG_SCHED_LEGACY", "all"}})) == 3u);
     CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE13", "1"}})) ==
-          "package13=1 package14=0 package15=0 package16=0 package17=0 package18=0 restored=[robustAdmit gridEarly dedupCadence gpuRealWaits uploadRelease nrHold videoOverlay reflexSleep displayUi gsyncRestart stallWitness lowDelaySchedule lowDelayMigrate hudGuard hudGuardClean hudPrivateCopies frameProbe presentDownscale dedupAdmission statsReadings hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash]");
-    CHECK(veyra::engine::pushLegacyDescribe(env({})) == "package13=0 package14=0 package15=0 package16=0 package17=0 package18=0 restored=[]");
+          "package13=1 package14=0 package15=0 package16=0 package17=0 package18=0 package19=0 restored=[robustAdmit gridEarly dedupCadence gpuRealWaits uploadRelease nrHold videoOverlay reflexSleep displayUi gsyncRestart stallWitness lowDelaySchedule lowDelayMigrate hudGuard hudGuardClean hudPrivateCopies frameProbe presentDownscale dedupAdmission statsReadings hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash detailWords detailCreate turnDecide featureBudget turnLive detailFuse detailAhead lateSpread dedupRepeat smoothTrouble rideThrough widePair]");
+    CHECK(veyra::engine::pushLegacyDescribe(env({})) == "package13=0 package14=0 package15=0 package16=0 package17=0 package18=0 package19=0 restored=[]");
 }
 
 TEST(legacy_package14_master_restores_only_what_came_after_package14) {
@@ -65,7 +65,7 @@ TEST(legacy_package14_master_restores_only_what_came_after_package14) {
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE14", "0"}})) == 0);
     CHECK(restoredMask(fromFile("VEYRA_TEST_RP_LEGACY_PACKAGE14 = 1\n")) == after14);
     CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE14", "1"}})) ==
-          "package13=0 package14=1 package15=0 package16=0 package17=0 package18=0 restored=[videoOverlay reflexSleep displayUi gsyncRestart stallWitness lowDelaySchedule lowDelayMigrate hudGuard hudGuardClean hudPrivateCopies frameProbe presentDownscale dedupAdmission statsReadings hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash]");
+          "package13=0 package14=1 package15=0 package16=0 package17=0 package18=0 package19=0 restored=[videoOverlay reflexSleep displayUi gsyncRestart stallWitness lowDelaySchedule lowDelayMigrate hudGuard hudGuardClean hudPrivateCopies frameProbe presentDownscale dedupAdmission statsReadings hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash detailWords detailCreate turnDecide featureBudget turnLive detailFuse detailAhead lateSpread dedupRepeat smoothTrouble rideThrough widePair]");
     // Package 13's master still restores everything, the parts after Package 14 included.
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE13", "1"}})) == (std::uint64_t(1) << count) - 1);
 }
@@ -90,7 +90,7 @@ TEST(legacy_package15_master_restores_only_what_came_after_package15) {
     // The earlier masters imply it.
     CHECK((restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE14", "1"}})) & after15) == after15);
     CHECK((restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE13", "1"}})) & after15) == after15);
-    CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE15", "1"}})).rfind("package13=0 package14=0 package15=1 package16=0 package17=0 package18=0 restored=[displayUi gsyncRestart stallWitness lowDelaySchedule lowDelayMigrate hudGuard hudGuardClean hudPrivateCopies frameProbe presentDownscale dedupAdmission statsReadings hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash]", 0) == 0);
+    CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE15", "1"}})).rfind("package13=0 package14=0 package15=1 package16=0 package17=0 package18=0 package19=0 restored=[displayUi gsyncRestart stallWitness lowDelaySchedule lowDelayMigrate hudGuard hudGuardClean hudPrivateCopies frameProbe presentDownscale dedupAdmission statsReadings hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash detailWords detailCreate turnDecide featureBudget turnLive detailFuse detailAhead lateSpread dedupRepeat smoothTrouble rideThrough widePair]", 0) == 0);
 }
 
 TEST(legacy_package16_master_restores_only_what_came_after_package16) {
@@ -118,7 +118,7 @@ TEST(legacy_package16_master_restores_only_what_came_after_package16) {
     CHECK((restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE15", "1"}})) & after16) == after16);
     CHECK((restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE13", "1"}})) & after16) == after16);
     CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE16", "1"}})) ==
-          "package13=0 package14=0 package15=0 package16=1 package17=0 package18=0 restored=[hudGuard hudGuardClean hudPrivateCopies frameProbe presentDownscale dedupAdmission statsReadings hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash]");
+          "package13=0 package14=0 package15=0 package16=1 package17=0 package18=0 package19=0 restored=[hudGuard hudGuardClean hudPrivateCopies frameProbe presentDownscale dedupAdmission statsReadings hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash detailWords detailCreate turnDecide featureBudget turnLive detailFuse detailAhead lateSpread dedupRepeat smoothTrouble rideThrough widePair]");
 }
 
 TEST(legacy_package17_master_restores_the_s13_lat_parts) {
@@ -142,7 +142,7 @@ TEST(legacy_package17_master_restores_the_s13_lat_parts) {
     CHECK((restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE16", "1"}})) & after17) == after17);
     CHECK((restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE13", "1"}})) & after17) == after17);
     CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE17", "1"}})) ==
-          "package13=0 package14=0 package15=0 package16=0 package17=1 package18=0 restored=[hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash]");
+          "package13=0 package14=0 package15=0 package16=0 package17=1 package18=0 package19=0 restored=[hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash detailWords detailCreate turnDecide featureBudget turnLive detailFuse detailAhead lateSpread dedupRepeat smoothTrouble rideThrough widePair]");
 }
 
 TEST(legacy_switches_work_from_slipstream_ini) {
@@ -193,7 +193,7 @@ TEST(legacy_package17_master_restores_only_what_came_after_package17) {
         CHECK((restoredMask(env({{master, "1"}})) & after17) == after17);
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_HUD_FAST", "1"}})) == (std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::HudFast18)));
     CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE17", "1"}})) ==
-          "package13=0 package14=0 package15=0 package16=0 package17=1 package18=0 restored=[hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash]");
+          "package13=0 package14=0 package15=0 package16=0 package17=1 package18=0 package19=0 restored=[hudFast baseCopy workFlow smoothModel stageCost hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash detailWords detailCreate turnDecide featureBudget turnLive detailFuse detailAhead lateSpread dedupRepeat smoothTrouble rideThrough widePair]");
 }
 
 // Streams "s14-xhair" and "s14-present": Package 18's master restores only what came after Package 18 (the soft-edge rule's
@@ -213,7 +213,10 @@ TEST(legacy_package18_master_restores_only_what_came_after_package18) {
                                    PushLegacyPart::ComposedHold19, PushLegacyPart::DeadlineMargin19, PushLegacyPart::StallClock19,
                                    PushLegacyPart::SceneFlash19})   // stream "s14-present"
         six |= std::uint64_t(1) << static_cast<unsigned>(p);
-    CHECK(after18 == six);
+    // Package 20's parts come after them (PACKAGE18 restores those too, below).
+    std::uint64_t after19 = 0;
+    for (unsigned i = static_cast<unsigned>(veyra::engine::kPushLegacyFirstAfter19); i < count; ++i) after19 |= std::uint64_t(1) << i;
+    CHECK((after18 & ~after19) == six);
     CHECK(!(after18 & (std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::StageCost18))));
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE18", "1"}})) == after18);
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE18", "0"}})) == 0);
@@ -229,5 +232,60 @@ TEST(legacy_package18_master_restores_only_what_came_after_package18) {
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_STALL_CLOCK", "1"}})) == (std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::StallClock19)));
     CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_SCENE_FLASH", "1"}})) == (std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::SceneFlash19)));
     CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE18", "1"}})) ==
-          "package13=0 package14=0 package15=0 package16=0 package17=0 package18=1 restored=[hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash]");
+          "package13=0 package14=0 package15=0 package16=0 package17=0 package18=1 package19=0 restored=[hudMarkDefault hudRefill composedHold deadlineMargin stallClock sceneFlash detailWords detailCreate turnDecide featureBudget turnLive detailFuse detailAhead lateSpread dedupRepeat smoothTrouble rideThrough widePair]");
+}
+
+// Package 20 stream "gpu": Package 19's master restores only what came after Package 19 (Detail restore's layer from one
+// blur, its passes made beside the engine); every earlier master restores those too; each part's own line restores it alone.
+TEST(legacy_package19_master_restores_only_what_came_after_package19) {
+    using namespace legacy_tests;
+    using veyra::engine::PushLegacyPart;
+    const unsigned first = static_cast<unsigned>(veyra::engine::kPushLegacyFirstAfter19);
+    const unsigned count = static_cast<unsigned>(PushLegacyPart::Count);
+    // The first part after Package 19's last one, whichever Package 20 stream merged first.
+    CHECK(first == static_cast<unsigned>(PushLegacyPart::SceneFlash19) + 1u && first < count);
+    std::uint64_t after19 = 0;
+    for (unsigned i = first; i < count; ++i) after19 |= std::uint64_t(1) << i;
+    const std::uint64_t words = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::DetailWords20);
+    const std::uint64_t create = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::DetailCreate20);
+    const std::uint64_t decide = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::TurnDecide20);
+    const std::uint64_t budget = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::FeatureBudget20);
+    const std::uint64_t live = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::TurnLive20);
+    const std::uint64_t fuse = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::DetailFuse20);
+    const std::uint64_t ahead = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::DetailAhead20);
+    const std::uint64_t gpu = words | create | decide | budget | live | fuse | ahead;
+    CHECK((after19 & gpu) == gpu);   // stream "gpu"'s parts are Package 20's
+    CHECK(!(after19 & (std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::SceneFlash19))));
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE19", "1"}})) == after19);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE19", "0"}})) == 0);
+    CHECK(restoredMask(fromFile("VEYRA_TEST_RP_LEGACY_PACKAGE19 = 1\n")) == after19);
+    for (const char* master : {"VEYRA_TEST_RP_LEGACY_PACKAGE13", "VEYRA_TEST_RP_LEGACY_PACKAGE14", "VEYRA_TEST_RP_LEGACY_PACKAGE15",
+                               "VEYRA_TEST_RP_LEGACY_PACKAGE16", "VEYRA_TEST_RP_LEGACY_PACKAGE17", "VEYRA_TEST_RP_LEGACY_PACKAGE18"})
+        CHECK((restoredMask(env({{master, "1"}})) & after19) == after19);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_DETAIL_WORDS", "1"}})) == words);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_DETAIL_CREATE", "1"}})) == create);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_TURN_DECIDE", "1"}})) == decide);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET", "1"}})) == budget);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_TURN_LIVE", "1"}})) == live);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_DETAIL_FUSE", "1"}})) == fuse);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_DETAIL_AHEAD", "1"}})) == ahead);
+    // Stream "s15-time"'s parts are Package 20's too, each with its own line.
+    const std::uint64_t spread = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::LateSpread20);
+    CHECK((after19 & spread) == spread);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_LATE_SPREAD", "1"}})) == spread);
+    const std::uint64_t repeat = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::DedupRepeat20);
+    CHECK((after19 & repeat) == repeat);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_DEDUP_REPEAT", "1"}})) == repeat);
+    const std::uint64_t trouble = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::SmoothTrouble20);
+    CHECK((after19 & trouble) == trouble);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_SMOOTH_TROUBLE", "1"}})) == trouble);
+    const std::uint64_t ride = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::RideThrough20);
+    CHECK((after19 & ride) == ride);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_RIDE_THROUGH", "1"}})) == ride);
+    const std::uint64_t wide = std::uint64_t(1) << static_cast<unsigned>(PushLegacyPart::WidePair20);
+    CHECK((after19 & wide) == wide);
+    CHECK(restoredMask(env({{"VEYRA_TEST_RP_LEGACY_WIDE_PAIR", "1"}})) == wide);
+    CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE19", "1"}})).rfind(
+              "package13=0 package14=0 package15=0 package16=0 package17=0 package18=0 package19=1 restored=[", 0) == 0);
+    CHECK(veyra::engine::pushLegacyDescribe(env({{"VEYRA_TEST_RP_LEGACY_PACKAGE19", "1"}})).find("detailWords detailCreate turnDecide featureBudget turnLive detailFuse detailAhead lateSpread dedupRepeat smoothTrouble rideThrough widePair]") != std::string::npos);
 }

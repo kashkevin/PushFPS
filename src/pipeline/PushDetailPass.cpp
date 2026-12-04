@@ -5,12 +5,13 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <utility>
 #include <vector>
 
 namespace veyra::pipeline {
 namespace {
 // The shaders' cbuffers.
-constexpr UINT kPyramidConstants = 10, kLayerConstants = 10, kCoarseConstants = 13, kRefineConstants = 7, kGateConstants = 8, kFineConstants = 11,
+constexpr UINT kPyramidConstants = 10, kLayerConstants = 10, kCoarseConstants = 13, kRefineConstants = 8, kGateConstants = 8, kFineConstants = 11,
                kTransferConstants = 14;
 constexpr uint32_t kHeaderBytes = 512;   // the field's header (PushDetailCoarse.hlsl)
 void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -83,7 +84,7 @@ bool PushDetailPass::makePipeline(ID3D12Device* device, const char* shader, UINT
 
 // A real frame's pyramid and layer buffers in `slot` (0 / 1: the generator's input buffers, 2: the aligned copy, made the
 // first time Turn assist aligns a pair).
-bool PushDetailPass::ensureSlot(unsigned slot) {
+bool PushDetailPass::ensureSlot(unsigned slot, bool ahead) {
     if (slot > 2 || !device_ || slotFailed_[slot]) return false;
     if (pyramids_[slot] && layers_[slot]) return true;
     pyramids_[slot] = makeBuffer(device_, pyramidBytes_);
@@ -97,7 +98,30 @@ bool PushDetailPass::ensureSlot(unsigned slot) {
     pyramids_[slot]->SetName(L"PushFPS detail restore pyramid");
     layers_[slot]->SetName(L"PushFPS detail restore layer");
     memoryBytes_ += pyramidBytes_ + layerBytes_;
-    if (slot == 2) log::info("detail-restore", std::format("the aligned frame's pyramid and layer created (first pair Turn assist aligned) memory={} bytes", memoryBytes_));
+    if (slot == 2) log::info("detail-restore", std::format("the aligned frame's pyramid and layer created ({}) memory={} bytes",
+                                                           ahead ? "with the pass, before play reaches it" : "first pair Turn assist aligned", memoryBytes_));
+    return true;
+}
+
+PushDetailPass::AlignedSlot PushDetailPass::makeAlignedSlot() const {
+    AlignedSlot slot;
+    if (!device_ || !pyramidBytes_ || !layerBytes_) return slot;
+    slot.pyramid = makeBuffer(device_, pyramidBytes_);
+    slot.layer = makeBuffer(device_, layerBytes_);
+    if (!slot.pyramid || !slot.layer) slot = {};
+    return slot;
+}
+
+bool PushDetailPass::adoptAlignedSlot(AlignedSlot&& slot) {
+    if (hasAlignedSlot()) return true;
+    if (!slot.pyramid || !slot.layer || slotFailed_[2]) return false;
+    pyramids_[2] = std::move(slot.pyramid);
+    layers_[2] = std::move(slot.layer);
+    pyramids_[2]->SetName(L"PushFPS detail restore pyramid");
+    layers_[2]->SetName(L"PushFPS detail restore layer");
+    memoryBytes_ += pyramidBytes_ + layerBytes_;
+    log::info("detail-restore", std::format("the aligned frame's pyramid and layer created (made beside the engine with Turn assist's passes, switched on "
+                                            "while running) memory={} bytes", memoryBytes_));
     return true;
 }
 
@@ -161,7 +185,9 @@ void PushDetailPass::captured(unsigned parity) {
 }
 void PushDetailPass::forget() {
     madeSerial_[0] = madeSerial_[1] = hpSerial_[0] = hpSerial_[1] = 0;
+    aheadSerial_[0] = aheadSerial_[1] = 0;
     pairReady_ = false;
+    headerClean_ = false;   // Package 20: the next pair clears the field's header itself (one dispatch of one group)
 }
 
 // The plan's view (slot 0), made once per plan texture (it lives as long as the graph, as this pass does); slot 1 is the
@@ -234,19 +260,27 @@ bool PushDetailPass::preparePair(ID3D12GraphicsCommandList* list, ID3D12Resource
     // A: made when it was the previous pair's B, unless its buffer took a new frame since (or nothing was made for it).
     // Its two words were made by the previous pair's first frame that took detail from B; if that frame never ran, both
     // parts are made again here from one blur with this plan, so that A's plane and words agree.
-    const bool aPlane = madeSerial_[ia] != 0 && madeSerial_[ia] == bufferSerial_[ia];
-    const bool aWords = hpSerial_[ia] != 0 && hpSerial_[ia] == bufferSerial_[ia];
+    bool aPlane = madeSerial_[ia] != 0 && madeSerial_[ia] == bufferSerial_[ia];
+    bool aWords = hpSerial_[ia] != 0 && hpSerial_[ia] == bufferSerial_[ia];
+    // Package 20 (prepareAhead): A's layer made after the previous pair is used only with the plan it was made with.
+    if (aheadSerial_[ia] != 0 && aheadSerial_[ia] == bufferSerial_[ia] && aheadPlan_[ia] != plan) {
+        aPlane = aWords = false;
+        ++aheadDropped_;
+    }
+    aheadSerial_[ia] = 0;
     if (!aPlane) makePyramid(list, a, ia);
     if (!aPlane || !aWords) {
         makeLayer(list, a, ia, plan, 3u);
         madeSerial_[ia] = hpSerial_[ia] = bufferSerial_[ia];
     }
-    // B: its pyramid and plane now (the field and the gate need them); its words with the first generated frame that takes
-    // detail from B (apply), off the first frame's path at 3X.
+    // B: its pyramid and plane now (the field and the gate need them). Package 20 stream "gpu": its two words from the same
+    // blur (one layer pass per real frame); Package 19's order (wordsWithPair false) made them with a second blur with the
+    // first generated frame that takes detail from B (apply), off the first frame's path at 3X.
     makePyramid(list, b, ib);
-    makeLayer(list, b, ib, plan, 1u);
+    makeLayer(list, b, ib, plan, wordsWithPair_ ? 3u : 1u);
     if (!bAligned) madeSerial_[parity] = bufferSerial_[parity];
-    bWordsReady_ = false;
+    bWordsReady_ = wordsWithPair_;
+    if (wordsWithPair_ && !bAligned) hpSerial_[parity] = bufferSerial_[parity];
     pairPlan_ = plan;
     pairA_ = ia; pairB_ = ib;
     if (testStopAfter < 0) return false;   // TEST ONLY
@@ -267,12 +301,26 @@ bool PushDetailPass::preparePair(ID3D12GraphicsCommandList* list, ID3D12Resource
     const uint32_t tiles = g.gx * g.gy;
     std::array<uint32_t, kCoarseConstants> cc = {g.w4, g.h4, g.w16, g.h16, g.gx, g.gy, 0u, base16_, uint32_t(params_.coarseRange),
                                                  uint32_t(params_.refineRange), params_.minValidPermille, params_.coarsePenalty, 0u};
-    const std::array<uint32_t, 5> groups = {1u, tiles, 1u, tiles, (tiles + 63) / 64};
-    for (uint32_t stage = 0; stage < 5; ++stage) {
-        if (int(stage) > testStopAfter) break;   // TEST ONLY
-        cc[12] = stage;
+    // The dispatches: {stage constant, groups, the TEST-ONLY stop it belongs to}. Package 20 stream "gpu" (fuseField): stage
+    // 0 only when the header is not known to be clear, stages 2 and 3 as one (stage 5 in the shader), stage 4 with the
+    // refinement below. Package 19 (restoring part DetailFuse20): five dispatches.
+    struct Step { uint32_t stage, groups; int stop; };
+    std::array<Step, 5> steps{};
+    uint32_t count = 0;
+    if (fuseField_) {
+        if (!headerClean_) steps[count++] = {0u, 1u, 0};
+        steps[count++] = {1u, tiles, 1};
+        steps[count++] = {5u, tiles, 3};
+    } else {
+        steps = {{{0u, 1u, 0}, {1u, tiles, 1}, {2u, 1u, 2}, {3u, tiles, 3}, {4u, (tiles + 63) / 64, 4}}};
+        count = 5;
+    }
+    headerClean_ = false;   // stage 1 counts into it from here on
+    for (uint32_t i = 0; i < count; ++i) {
+        if (steps[i].stop > testStopAfter) break;   // TEST ONLY
+        cc[12] = steps[i].stage;
         list->SetComputeRoot32BitConstants(0, kCoarseConstants, cc.data(), 0);
-        list->Dispatch(groups[stage], 1, 1);
+        list->Dispatch(steps[i].groups, 1, 1);
         uavBarrierOf(list, field);
     }
     barrier(list, pyramidA, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -283,13 +331,15 @@ bool PushDetailPass::preparePair(ID3D12GraphicsCommandList* list, ID3D12Resource
     if (testStopAfter >= 5) {
         list->SetComputeRootSignature(refineRoot_.Get());
         list->SetPipelineState(refinePso_.Get());
-        const std::array<uint32_t, kRefineConstants> rc = {width_, height_, g.gx, tiles, params_.minValidPermille, params_.finePenalty, lumaStride_};
+        const std::array<uint32_t, kRefineConstants> rc = {width_, height_, g.gx, tiles, params_.minValidPermille, params_.finePenalty, lumaStride_,
+                                                           fuseField_ ? 1u : 0u};
         list->SetComputeRoot32BitConstants(0, kRefineConstants, rc.data(), 0);
         list->SetComputeRootShaderResourceView(1, layerA->GetGPUVirtualAddress() + lumaBase_);
         list->SetComputeRootShaderResourceView(2, layerB->GetGPUVirtualAddress() + lumaBase_);
         list->SetComputeRootUnorderedAccessView(3, field->GetGPUVirtualAddress());
         list->Dispatch(tiles, 1, 1);
         uavBarrierOf(list, field);
+        headerClean_ = fuseField_;   // its group 0 cleared the header for the next pair (it runs in this list, before any later pair's)
     }
     // 3. the pair's gate in A's space
     if (testStopAfter >= 6) {
@@ -319,6 +369,21 @@ bool PushDetailPass::preparePair(ID3D12GraphicsCommandList* list, ID3D12Resource
     return true;
 }
 
+bool PushDetailPass::needsAhead(unsigned parity) const {
+    if (parity > 1) return false;
+    return !(madeSerial_[parity] != 0 && madeSerial_[parity] == bufferSerial_[parity] && hpSerial_[parity] == bufferSerial_[parity]);
+}
+
+bool PushDetailPass::prepareAhead(ID3D12GraphicsCommandList* list, ID3D12Resource* b, unsigned parity, ID3D12Resource* plan) {
+    if (!list || !b || parity > 1 || !pyramidPso_ || !layerPso_ || !needsAhead(parity)) return false;
+    makePyramid(list, b, parity);
+    makeLayer(list, b, parity, plan, 3u);
+    madeSerial_[parity] = hpSerial_[parity] = aheadSerial_[parity] = bufferSerial_[parity];
+    aheadPlan_[parity] = plan;
+    ++aheadMade_;
+    return true;
+}
+
 bool PushDetailPass::apply(ID3D12GraphicsCommandList* list, ID3D12Resource* a, ID3D12Resource* b, ID3D12Resource* generated, unsigned index,
                            unsigned multiplier, ID3D12Resource* plan) {
     if (!pairReady_ || !list || !a || !b || !generated || !finePso_ || !transferPso_ || multiplier < 2 || index == 0 || index >= multiplier) return false;
@@ -328,7 +393,8 @@ bool PushDetailPass::apply(ID3D12GraphicsCommandList* list, ID3D12Resource* a, I
     auto* field = field_.Get();
     auto* layerA = layers_[pairA_].Get();
     auto* layerB = layers_[pairB_].Get();
-    // 0. B's words, made by the pair's first frame that takes detail from B (with the plan B's plane was made with)
+    // 0. Package 19's order only (wordsWithPair false): B's words, made by the pair's first frame that takes detail from B
+    // (with the plan B's plane was made with). By default preparePair made them with the plane (bWordsReady_ is set).
     if (pushDetailWeightB(index, multiplier) > 0 && !bWordsReady_) {
         makeLayer(list, b, pairB_, pairPlan_, 2u);
         bWordsReady_ = true;

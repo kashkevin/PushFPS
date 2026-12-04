@@ -6,7 +6,13 @@
 //   0 project  one picture's projections (B every pair; A only when its slot is not from the previous pair)
 //   1 derive   per bin: the gradient of A's and B's projection and whether the bin is still
 //   2 match    per band and shift: the mean gradient difference and the mean gradient size over the compared bins
-//   3 decide   the vote, the thresholds, the header of this pair (dx, dy, assisted, why not)
+//   3 decide   the vote, the thresholds, the header of this pair (dx, dy, assisted, why not). Package 20 stream "gpu":
+//              one group of 64 threads: the still-structure count and each band's vote in parallel (each band by one
+//              thread, in Package 19's order of operations), the bands' votes gathered and the decision made by thread 0
+//              in band order, so every header word is the one-thread decision's; compare bit 2 = Package 19's one thread
+//              (restoring part VEYRA_TEST_RP_LEGACY_TURN_DECIDE). Package 19's one thread walked about 6 000 bins and up
+//              to 3 000 costs alone, one load after another: most of the estimate's time on his card (gpu_vfgCapture
+//              0.54-0.65 ms with Turn assist, 0.08 without).
 // HLSL evaluates both sides of && and ?: (no short circuit): every index below is valid on both sides.
 // Inputs: A and B as VFG's pitch-linear input buffers (R8G8B8A8_UNORM or R10G10B10A2_UNORM words). No read-back: the
 // later passes (PushTurnAlign, PushTurnResolve) read the header from the buffer.
@@ -19,7 +25,7 @@ cbuffer Constants : register(b0)
     uint parity;         // B's input slot: its projections and this pair's header
     uint stage;
     uint source;         // stage 0: 0 = A into slot 1 - parity, 1 = B into slot parity
-    uint compare;        // 0: the pair has no valid A (reset): never assisted
+    uint compare;        // bit 0 = 0: the pair has no valid A (reset): never assisted; bit 1: engaged starts cleared; bit 2: decide on one thread (Package 19)
     uint cell;
     uint taps;
     uint step;
@@ -337,13 +343,185 @@ Axis vote(uint axis)
     return result;
 }
 
+// Package 20 stream "gpu": the parallel decision. Per axis the count of still structured bins (an integer: the order of the
+// additions does not matter); per band (slot = axis * 8 + band) what vote() works out for that band, by one thread in
+// vote()'s order of operations.
+groupshared uint gsStill[2];
+groupshared int gsBandShift[2 * kBands];
+groupshared float gsBandPosition[2 * kBands];
+groupshared float gsBandQuality[2 * kBands];
+groupshared uint gsBandFlags[2 * kBands];   // 1 valid, 2 two-peaked, 4 no cost below 1e29 (a still band)
+
+void stillCount(uint local)
+{
+    [loop] for (uint axis = 0; axis < 2; ++axis) {
+        const uint bins = axis == 0 ? binsX : binsY;
+        const uint n = bins > 2 ? bins - 2 : 0;   // vote(): bin = 1 .. bins - 2
+        uint count = 0;
+        [loop] for (uint k = local; k < kBands * n; k += 64) {
+            const uint word = loadWord(derivedWord(0, axis, k / n, 1 + k % n));
+            const int gradient = int(word & 0xFFFFu) - 32768;
+            if ((word & 0x10000u) != 0 && uint(abs(gradient)) >= 2 * minEnergy)
+                ++count;
+        }
+        if (count != 0)
+            InterlockedAdd(gsStill[axis], count);
+    }
+}
+
+void bandVote(uint axis, uint band, uint slot)
+{
+    const int range = int(axis == 0 ? rangeX : rangeY);
+    const uint base = axis * (kBands * kMaxShifts) + band * kMaxShifts;
+    int best = 0;
+    float bestCost = asfloat(loadWord(kCostBase + base + uint(range)));
+    [loop] for (int s = -range; s <= range; ++s) {
+        const float c = asfloat(loadWord(kCostBase + base + uint(s + range)));
+        if (c < bestCost || (c == bestCost && abs(s) < abs(best))) {
+            bestCost = c;
+            best = s;
+        }
+    }
+    float position = float(best), quality = 0.0;
+    uint flags = 0;
+    if (bestCost >= 1e29f) {
+        flags = 4;
+    } else {
+        const float energy = asfloat(loadWord(kEnergyBase + base + uint(best + range)));
+        quality = energy > 0.0 ? 1.0 - bestCost / energy : 0.0;
+        if (energy >= float(minEnergy) && abs(best) < range && quality >= minQuality) {
+            flags = 1;
+            float costSum = 0.0, second = 1e30f;
+            uint counted = 0;
+            [loop] for (int t = -range; t <= range; ++t) {
+                const float c = asfloat(loadWord(kCostBase + base + uint(t + range)));
+                if (c >= 1e29f)
+                    continue;
+                costSum += c;
+                ++counted;
+                if (abs(t - best) <= int(tolerance) || t < -range + 2 || t > range - 2 || c >= second)
+                    continue;
+                const float c1 = asfloat(loadWord(kCostBase + base + uint(t + range - 1)));
+                const float c2 = asfloat(loadWord(kCostBase + base + uint(t + range - 2)));
+                const float c3 = asfloat(loadWord(kCostBase + base + uint(t + range + 1)));
+                const float c4 = asfloat(loadWord(kCostBase + base + uint(t + range + 2)));
+                if (c < c1 && c < c2 && c <= c3 && c <= c4)
+                    second = c;
+            }
+            float typical = 0.0;
+            if (counted != 0)
+                typical = costSum / float(counted);
+            if (second < 1e29f && second <= typical * (1.0 - peakShare))
+                flags |= 2;
+            const float before = asfloat(loadWord(kCostBase + base + uint(best + range - 1)));
+            const float after = asfloat(loadWord(kCostBase + base + uint(best + range + 1)));
+            if (before < 1e29f && after < 1e29f) {
+                const float bend = before - 2.0 * bestCost + after;
+                if (bend > 0.0)
+                    position = float(best) + clamp(0.5 * (before - after) / bend, -0.5, 0.5);
+            }
+        }
+    }
+    gsBandShift[slot] = best;
+    gsBandPosition[slot] = position;
+    gsBandQuality[slot] = quality;
+    gsBandFlags[slot] = flags;
+}
+
+// vote() from the bands' votes (thread 0, bands in order: the same sums in the same order).
+Axis gather(uint axis)
+{
+    Axis result;
+    result.found = false;
+    result.rival = false;
+    result.twoPeaked = false;
+    result.agreeing = 0;
+    result.stillBands = 0;
+    result.stillPermille = 0;
+    result.shiftPx = 0.0;
+    result.quality = 0.0;
+    const uint bins = axis == 0 ? binsX : binsY;
+    int shifts[kBands];
+    float positions[kBands];
+    float qualities[kBands];
+    bool valid[kBands];
+    bool twoPeaked[kBands];
+    int sorted[kBands];
+    uint validCount = 0;
+    uint band = 0;
+    [loop] for (band = 0; band < kBands; ++band) {
+        const uint slot = axis * kBands + band;
+        const uint flags = gsBandFlags[slot];
+        shifts[band] = gsBandShift[slot];
+        positions[band] = gsBandPosition[slot];
+        qualities[band] = gsBandQuality[slot];
+        valid[band] = (flags & 1u) != 0;
+        twoPeaked[band] = (flags & 2u) != 0;
+        sorted[band] = 0;
+    }
+    [loop] for (band = 0; band < kBands; ++band) {
+        if ((gsBandFlags[axis * kBands + band] & 4u) != 0) {
+            ++result.stillBands;
+            continue;
+        }
+        if (!valid[band])
+            continue;
+        const int best = shifts[band];
+        uint at = validCount;
+        ++validCount;
+        bool placed = false;
+        [loop] while (at > 0 && !placed) {
+            if (sorted[at - 1] > best) {
+                sorted[at] = sorted[at - 1];
+                --at;
+            } else {
+                placed = true;
+            }
+        }
+        sorted[at] = best;
+    }
+    result.stillPermille = bins != 0 ? gsStill[axis] * 1000u / (kBands * bins) : 0u;
+    if (validCount < agree)
+        return result;
+    const int median = sorted[validCount / 2];
+    float position = 0.0, quality = 0.0;
+    uint twoPeakedBands = 0;
+    [loop] for (band = 0; band < kBands; ++band) {
+        if (!valid[band] || abs(shifts[band] - median) > int(tolerance))
+            continue;
+        position += positions[band];
+        quality += qualities[band];
+        ++result.agreeing;
+        if (twoPeaked[band])
+            ++twoPeakedBands;
+    }
+    if (result.agreeing < agree)
+        return result;
+    result.twoPeaked = twoPeakedBands >= rival;
+    [loop] for (uint i = 0; i < kBands; ++i) {
+        if (!valid[i] || abs(shifts[i] - median) <= int(tolerance))
+            continue;
+        uint group = 0;
+        [loop] for (uint j = 0; j < kBands; ++j) {
+            if (valid[j] && abs(shifts[j] - median) > int(tolerance) && abs(shifts[j] - shifts[i]) <= int(tolerance))
+                ++group;
+        }
+        if (group >= rival)
+            result.rival = true;
+    }
+    result.found = true;
+    result.shiftPx = position / float(result.agreeing) * float(cell);
+    result.quality = quality / float(result.agreeing);
+    return result;
+}
+
 int quantise(float px)
 {
     const int v = int(floor(abs(px) / float(kQuantum) + 0.5)) * kQuantum;
     return px < 0.0 ? -v : v;
 }
 
-void decide()
+void decide(bool gathered)
 {
     const uint header = parity * kHeaderWords;
     const uint pairs = loadWord(header + 10) + 1;
@@ -358,8 +536,14 @@ void decide()
     if ((compare & 1u) == 0) {
         engaged = false;
     } else {
-        const Axis x = vote(0);
-        const Axis y = vote(1);
+        Axis x = (Axis)0, y = (Axis)0;
+        if (gathered) {
+            x = gather(0);
+            y = gather(1);
+        } else {
+            x = vote(0);
+            y = vote(1);
+        }
         agreeX = x.agreeing;
         agreeY = y.agreeing;
         qualityX = x.quality;
@@ -410,6 +594,22 @@ void decide()
     storeWord(kEngagedWord, engaged ? 1u : 0u);
 }
 
+// Stage 3 is one group of 64 threads (PushTurnAssistPass dispatches it so): every branch below the stage test is uniform.
+void decideParallel(uint local)
+{
+    if (local < 2)
+        gsStill[local] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if ((compare & 1u) != 0) {
+        stillCount(local);
+        if (local < 2 * kBands)
+            bandVote(local / kBands, local % kBands, local);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (local == 0)
+        decide(true);
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -419,6 +619,9 @@ void main(uint3 id : SV_DispatchThreadID)
         derive(id.x);
     else if (stage == 2)
         match(id.x);
-    else if (id.x == 0)
-        decide();
+    else if ((compare & 4u) != 0) {
+        if (id.x == 0)
+            decide(false);   // Package 19: one thread
+    } else
+        decideParallel(id.x);
 }

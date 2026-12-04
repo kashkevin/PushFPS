@@ -767,7 +767,9 @@ bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const Enhanc
     // PushFPS Live HUD Lock owns its mask and compose passes (pipeline/PushHudLock.h).
     if(previous.multiplier>1&&next.multiplier>1&&previous.hudLock!=next.hudLock)return true;
     // Stream "s13-turn": Turn assist owns a third generator input and its passes (pipeline/PushTurnAssistPass.h), VFG only.
-    if(previous.multiplier>1&&next.multiplier>1&&previous.turnAssist!=next.turnAssist&&
+    // Package 20 stream "gpu": switched live unless VEYRA_TEST_RP_LEGACY_TURN_LIVE restores Package 19's rebuild
+    // (turnAssistLiveSwitch, EnhanceGraph::setTurnAssist).
+    if(!turnAssistLiveSwitch().load(std::memory_order_relaxed)&&previous.multiplier>1&&next.multiplier>1&&previous.turnAssist!=next.turnAssist&&
        (previous.frameGenerationBackend==FrameGenerationBackend::Vfg||next.frameGenerationBackend==FrameGenerationBackend::Vfg))return true;
     // Package 19 stream "motion": Detail restore is NOT here: it is switched live (EnhanceGraph::setDetailRestore makes its
     // passes the first time it is on and keeps them; off records nothing).

@@ -15,6 +15,7 @@
 #include "veyra/pipeline/PushEvidence.h"
 #include "veyra/pipeline/PushTurnAssistPass.h"
 #include "veyra/pipeline/PushDetailPass.h"
+#include "veyra/pipeline/PushFeatureBudget.h"   // Package 20 stream "gpu", round 2
 #include "veyra/pipeline/BeautyPass.h"
 #include "veyra/beauty/FaceTracker.h"
 #include "veyra/pipeline/NrInstance.h"
@@ -44,6 +45,8 @@
 #include "veyra/pipeline/ResetCoordinator.h"
 #include "veyra/diagnostics/DiagnosticEvent.h"
 #include <functional>
+#include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -828,10 +831,12 @@ public:
     // estimate), 2 asked for but it could not be created on this PC (frame generation runs without it), 3 asked for but
     // this frame generation is not NVIDIA VFG in the graph (nothing to assist), 4 (Package 19 T7) off for the rest of this
     // session after repeated refused put-backs (frame generation runs without it).
+    // Package 20 stream "gpu", round 2: from the live switch (setTurnAssist); 1 also while its passes are being made beside
+    // the engine after it was switched on.
     int turnAssistState() const {
-        if(!desc_.turnAssist)return 0;
+        if(!turnLive_)return 0;
         if(desc_.frameGenerationBackend==engine::FrameGenerationBackend::Vfg&&pushTurnAssistSessionOff().load(std::memory_order_relaxed))return 4;
-        if(turnAssist_)return 1; return vfgBackend_?2:3;
+        if(turnAssist_)return 1; if(!vfgBackend_)return 3; return turnFailed_?2:1;
     }
     // Package 19 T7: refused put-backs in this process (before / after the pair's first generator run; review 1 S4).
     const PushTurnRefusals& turnAssistRefusals() const { return pushTurnRefusalsInProcess(); }
@@ -848,6 +853,19 @@ public:
     // the passes and buffers the first time it is on (with VFG) and keeps them; while it is off nothing is recorded and
     // the generator's frames are copied exactly as without it. Every switch is logged with its time.
     void setDetailRestore(bool on);
+    // Package 20 stream "gpu", round 2: Turn assist is switched live too (EnhancementSettings::turnAssist out of the
+    // configuration comparisons unless VEYRA_TEST_RP_LEGACY_TURN_LIVE=1). Set by the engine before every pair; read once per
+    // pair. Its passes are made beside the engine the first time it is on (with VFG), the generator's aligned input when
+    // they are taken, and both are kept; while it is off no pair is offered and the generator reads its plain input, as
+    // without it. Every switch is logged with its time ([turn-assist]).
+    void setTurnAssist(bool on);
+    // Package 20 stream "gpu", round 2 (pipeline/PushFeatureBudget.h): Detail restore and Turn assist run on a pair only while
+    // the pairs keep their deadlines with a margin. The engine tells the graph, for the pair being processed, the
+    // admission's slack (its model without the 10 ms grace; called from the admission callback inside process()), and,
+    // for each generated frame of a capture pair, how long before its presentation deadline it was seen ready (negative:
+    // late). Engine thread only (process and the presentation loop share it). Restoring part FeatureBudget20.
+    void notePairSlack(double slackMs){pairSlackMs_=slackMs;}
+    void noteGeneratedReady(uint64_t sourceFrameId,double marginMs);
     // As it actually runs: 0 off, 1 on (its passes exist, or are made with the next VFG pair), 2 on but they could not be
     // created on this PC (frame generation runs without it), 3 on but this frame generation is not NVIDIA VFG in the
     // graph. Pairs prepared and generated frames restored since the graph was built (CPU counters of recorded dispatches).
@@ -1308,6 +1326,34 @@ private:
     const char* hudGuardPreClean_="off-no-pair";  // why the last pair's generator input was or was not cleaned ([hud-guard])
     std::unique_ptr<PushTurnAssistPass> turnAssist_;   // stream "s13-turn": only with VFG and EnhanceGraphDesc::turnAssist
     bool turnPair_=false;                              // this pair's generator input is the aligned copy; its frames are written by the pass
+    // Package 20 stream "gpu", round 2: Turn assist switched live (setTurnAssist), as Detail restore. turnLive_: the switch as
+    // the engine set it (the description until then); turnFailed_: its creation failed or was refused with this graph (not
+    // tried again: state 2); turnBuild_: its passes being made beside the engine (the generator's aligned input is made on
+    // the engine thread when they are taken: CUDA's import of one more shared buffer). Restoring part TurnLive20.
+    bool turnLive_=false;
+    bool turnFailed_=false;
+    // Round 3 (review 1 D3): the build also makes the generator's aligned input (VfgBackend::prepareAlignedInput) and, when
+    // Detail restore's pass runs without its aligned frame's buffers, those (PushDetailPass::makeAlignedSlot).
+    struct TurnBuild { std::unique_ptr<PushTurnAssistPass> pass; bool alignedMade=false; PushDetailPass::AlignedSlot detailSlot; };
+    std::future<TurnBuild> turnBuild_;
+    std::chrono::steady_clock::time_point turnBuildStart_{};
+    uint64_t turnBuildPairs_=0;   // pairs generated without it while its passes were being made
+    void dropTurnBuild();         // as dropDetailBuild
+    bool ensureTurnAssist();      // engine thread, once per pair while it is on: true when its passes exist
+    void readTurnTestEnvironment();
+    // Package 20 stream "gpu", round 2: the budget of the two opt-in features (PushFeatureBudget.h). pairSlackMs_: this pair's
+    // admission slack (NaN: none was given); budgetPairs_: source frame id -> the budget's serial of that pair, for the
+    // margins and timings that arrive later; budgetTimingSource_: the newest pair whose GPU times were noted.
+    PushFeatureBudget featureBudget_;
+    bool featureBudgetOn_=true;
+    bool budgetChosePair_=false;
+    PushFeatureBudget::Choice budgetChoice_{true,true};
+    double pairSlackMs_=std::numeric_limits<double>::quiet_NaN();
+    std::array<std::pair<uint64_t,uint64_t>,16> budgetPairs_{};
+    uint64_t budgetTimingSource_=0;
+    std::int64_t budgetLogMs_=0;
+    uint64_t budgetSerialOf(uint64_t sourceFrameId)const{for(const auto& p:budgetPairs_)if(p.first==sourceFrameId&&sourceFrameId)return p.second;return 0;}
+    void noteBudgetTimings();
     // Package 19 T7: the pairs offered so far (the test-only forcing counts them), VEYRA_TEST_TURN_FORCE_REFUSE (TEST
     // ONLY, 0 = off) and "this pair's frames show B" after a refusal behind the generator run. Refused put-backs are
     // counted per process (PushTurnAssist.h pushTurnRefusalsInProcess).
@@ -1324,6 +1370,20 @@ private:
     bool detailFailed_=false;     // its creation failed with this graph: not tried again (state 2)
     std::chrono::steady_clock::time_point detailBorn_=std::chrono::steady_clock::now();   // the graph's start, for the switch log
     uint32_t detailEvidence_=0;   // evidence flags of this pair: 1024 Detail restore ran (rawN before it), 2048 ran after Turn assist's run (rawN after both)
+    // Package 20 stream "gpu": the pass is made beside the engine (its pipelines compiled, its ~200 MB of buffers created:
+    // 421.6 ms on his PC the first time in a process, about 10 ms later, all of it inside one pair on the engine thread in
+    // Package 19); the pairs until it is ready go through the plain copy, as with the switch off. detailWordsWithPair_:
+    // PushDetailPass::wordsWithPair. Restoring parts DetailCreate20 / DetailWords20 (PushLegacy.h).
+    std::future<std::unique_ptr<PushDetailPass>> detailBuild_;
+    std::chrono::steady_clock::time_point detailBuildStart_{};
+    uint64_t detailBuildPairs_=0;     // pairs that went through the plain copy while the pass was being made
+    bool detailBeside_=true,detailWordsWithPair_=true,detailFuse_=true;   // detailFuse_: PushDetailPass::fuseField (DetailFuse20)
+    // Package 20 stream "gpu", round 2 (DetailAhead20): the parity of a Turn assist pair whose plain B gets its Detail restore
+    // layer after the pair (2: none), and how often no command list was free for it.
+    bool detailAheadOn_=true;
+    unsigned detailAheadParity_=2;
+    uint64_t detailAheadNoSlot_=0;
+    void dropDetailBuild();       // waits for a pass being made and drops it (graph rebuild, shutdown: before the device goes)
     bool ensureDetail();
     bool restoreDetail(ID3D12GraphicsCommandList* list,unsigned parity,uint32_t sub,uint32_t multiplier,bool turnFrame);
     bool hudGuardLegacy_=false;                   // not created: the restoring switch (hudGuardState 3)

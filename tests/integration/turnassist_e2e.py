@@ -31,10 +31,23 @@ graph hooks run as the switch says:
                made) and frame generation runs on.
   isoSwitch    the owner's test procedure: Detail restore on at 4 s, Turn assist on at 10 s, VFG quality Medium -> High at
                16 s, one at a time: each switch's [settings] line (with its time) names that one field only, the
-               switches before it stay as they were (the rebuilt graphs make Detail restore's and Turn assist's passes
-               again), Detail restore's own line says when it switched.
+               switches before it stay as they were, Detail restore's and Turn assist's own lines say when they
+               switched. Package 20 stream "gpu" round 2: Turn assist is switched live too: its switch rebuilds nothing,
+               its passes are made beside the engine after it, Detail restore's passes are not made again; the quality
+               switch's rebuilt graph makes both again.
+  isoSwitchLegacy  the same with VEYRA_TEST_RP_LEGACY_TURN_LIVE=1 (Package 19): the Turn assist switch rebuilds the graph,
+               whose passes (Detail restore's and Turn assist's) are made again.
+  taToggle     Package 20 stream "gpu" round 2: Turn assist switched while playing (off, on at 4 s, off at 10 s, on at 14 s),
+               as drToggle: every switch logged with its time, a live settings change each time and no graph rebuild, its
+               passes made once (beside the engine, after the first switch-on) and reused, no pair offered while it is
+               off, pairs offered while it is on.
   taHdrPanHud  stream "s14-present" (T9): taPanHud on the pan clip as 10-bit PQ / BT.2020 replayed as an HDR10 card (the
                native HDR capture path, RTX Video HDR off): the same checks, and frame generation in R10G10B10A2.
+  budgetOn     Package 20 stream "gpu" round 2 (pipeline/PushFeatureBudget.h): Detail restore and Turn assist on the small
+               clip with their budget (the default): a [feature-budget] line with its counts (and detailAhead: real frames
+               whose Detail restore layer was made after a Turn assist pair), frame generation never switched off, no error. On WARP every pair is slow, so the features may sit pairs out: reported, not
+               asserted. The runs above test what the features do and set VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET=1 (every
+               pair runs them, as in Package 19): on WARP the budget would otherwise sit most pairs out.
 Every run: no device removal, no [d3d12-debug] error, no ERROR line of turn-assist; the turn-assist runs and taOff also
 that generated frames were presented. With Detail restore on, whether WARP presents generated frames is its speed (its
 passes run on the CPU there and admission skips most pairs): reported, not asserted, and no evidence either way; those
@@ -60,33 +73,42 @@ import hudguard_e2e as hud  # noqa: E402
 TURN = re.compile(r"\[(?:INFO |WARN |ERROR)\] \[turn-assist\] (.*)$")
 EFFECT = re.compile(r"\[settings-effect\] (.*)$")
 QUALITY = ["--quality", "5", "--sync", "tearing"]
+# Package 20 stream "gpu" round 2: the runs that test what Turn assist and Detail restore do run them on every pair (their
+# budget restored to Package 19): WARP is far slower than a card, so the budget would sit most pairs out there.
+EVERY = {"VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET": "1"}
 # name: (clip, host arguments, environment, expectation)
 RUNS = {
-    "taPan": ("pan", ["--turn-assist"] + QUALITY, {}, "assists"),
-    "taPanHud": ("pan", ["--turn-assist", "--hud-lock"] + QUALITY, {}, "assists"),
-    "taPan4": ("pan", ["--turn-assist", "--multiplier", "4"] + QUALITY, {}, "assists"),
-    "taLowDelay": ("pan", ["--turn-assist", "--low-delay"] + QUALITY, {"VEYRA_TEST_PREDICT_FLOW": "zero"}, "kept"),
-    "taOff": ("pan", QUALITY, {}, "off"),
+    "taPan": ("pan", ["--turn-assist"] + QUALITY, dict(EVERY), "assists"),
+    "taPanHud": ("pan", ["--turn-assist", "--hud-lock"] + QUALITY, dict(EVERY), "assists"),
+    "taPan4": ("pan", ["--turn-assist", "--multiplier", "4"] + QUALITY, dict(EVERY), "assists"),
+    "taLowDelay": ("pan", ["--turn-assist", "--low-delay"] + QUALITY, {"VEYRA_TEST_PREDICT_FLOW": "zero", **EVERY}, "kept"),
+    "taOff": ("pan", QUALITY, dict(EVERY), "off"),
     # Review 1 S5: a smaller picture (320 x 180) of a smooth non-repeating texture panned about 16 px a frame, so the
     # software renderer may keep up and present frames of assisted pairs. Reported (NOTE), not asserted.
-    "taSmall": ("small", ["--turn-assist"] + QUALITY, {}, "assists"),
+    "taSmall": ("small", ["--turn-assist"] + QUALITY, dict(EVERY), "assists"),
     # Package 19 T7: every 2nd offered pair refuses its put-back (TEST ONLY), alternately before and after its generator
     # run; frame generation must stay on, Turn assist must go off for the session at the third refusal.
-    "taRefuse": ("small", ["--turn-assist"] + QUALITY, {"VEYRA_TEST_TURN_FORCE_REFUSE": "2"}, "refuse"),
+    "taRefuse": ("small", ["--turn-assist"] + QUALITY, {"VEYRA_TEST_TURN_FORCE_REFUSE": "2", **EVERY}, "refuse"),
     # Package 19 stream "motion": Detail restore alone, with Live HUD Lock, and with Turn assist.
-    "drPan": ("pan", ["--detail-restore"] + QUALITY, {}, "detail"),
-    "drPanHud": ("pan", ["--detail-restore", "--hud-lock"] + QUALITY, {}, "detail"),
-    "drTurn": ("small", ["--detail-restore", "--turn-assist"] + QUALITY, {}, "detail"),
-    "drHigh": ("pan", ["--detail-restore", "--turn-assist", "--hud-lock", "--quality", "2", "--sync", "tearing"], {}, "detail"),
+    "drPan": ("pan", ["--detail-restore"] + QUALITY, dict(EVERY), "detail"),
+    "drPanHud": ("pan", ["--detail-restore", "--hud-lock"] + QUALITY, dict(EVERY), "detail"),
+    "drTurn": ("small", ["--detail-restore", "--turn-assist"] + QUALITY, dict(EVERY), "detail"),
+    "drHigh": ("pan", ["--detail-restore", "--turn-assist", "--hud-lock", "--quality", "2", "--sync", "tearing"], dict(EVERY), "detail"),
     # Review 1 S2 (b): with Live HUD Lock in Package 17's order there is no HUD plan: Detail restore stays off with the graph.
-    "drLegacyHud": ("pan", ["--detail-restore", "--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_HUD_FAST": "1"}, "legacyhud"),
+    "drLegacyHud": ("pan", ["--detail-restore", "--hud-lock"] + QUALITY, {"VEYRA_TEST_RP_LEGACY_HUD_FAST": "1", **EVERY}, "legacyhud"),
     # Detail restore switched while playing (off at the start): live, no rebuild, passes made once and kept.
-    "drToggle": ("pan", ["--detail-toggle-at", "4", "--detail-toggle-at", "14", "--detail-toggle-at", "18"] + QUALITY, {}, "toggle"),
+    "drToggle": ("pan", ["--detail-toggle-at", "4", "--detail-toggle-at", "14", "--detail-toggle-at", "18"] + QUALITY, dict(EVERY), "toggle"),
     # The owner's test procedure: each of the three switched on its own, the others untouched.
-    "isoSwitch": ("pan", ["--quality", "1", "--sync", "tearing", "--detail-toggle-at", "4", "--turn-toggle-at", "10", "--quality-at", "16", "2"], {}, "iso"),
+    "isoSwitch": ("pan", ["--quality", "1", "--sync", "tearing", "--detail-toggle-at", "4", "--turn-toggle-at", "10", "--quality-at", "16", "2"], dict(EVERY), "iso"),
+    "isoSwitchLegacy": ("pan", ["--quality", "1", "--sync", "tearing", "--detail-toggle-at", "4", "--turn-toggle-at", "10", "--quality-at", "16", "2"],
+                        {"VEYRA_TEST_RP_LEGACY_TURN_LIVE": "1", **EVERY}, "isolegacy"),
+    # Package 20 stream "gpu" round 2: Turn assist switched while playing (off at the start): live, no rebuild, passes made once.
+    "taToggle": ("pan", ["--turn-toggle-at", "4", "--turn-toggle-at", "10", "--turn-toggle-at", "14"] + QUALITY, dict(EVERY), "turntoggle"),
     # Stream "s14-present" (T9): with Live HUD Lock on the native HDR10 input path.
     "taHdrPanHud": ("hdrpan", ["--turn-assist", "--hud-lock"] + QUALITY,
-                    {"VEYRA_TEST_ASSUME_HDR_DISPLAY": "1", "VEYRA_TEST_REPLAY_HDR10_CONTRACT": "1"}, "assists"),
+                    {"VEYRA_TEST_ASSUME_HDR_DISPLAY": "1", "VEYRA_TEST_REPLAY_HDR10_CONTRACT": "1", **EVERY}, "assists"),
+    # Package 20 stream "gpu" round 2: both features with their budget (the default).
+    "budgetOn": ("small", ["--detail-restore", "--turn-assist"] + QUALITY, {}, "budget"),
 }
 
 
@@ -138,7 +160,7 @@ def analyse(name: str, folder: Path, expect: str, checks: base.Checks, summary: 
                      f"{name}: [settings-effect] says detailRestoreState=2 and restored nothing", effects[-1][-300:] if effects else "no line")
         checks.note(f"{name}: generated frames presented (WARP's speed decides)", str(generated))
         return
-    if expect == "iso":
+    if expect in ("iso", "isolegacy"):
         lines_all = text.splitlines()
         detail_errors = [l for l in lines_all if "[ERROR]" in l and "[detail-restore]" in l]
         checks.check(not detail_errors, f"{name}: no ERROR line of detail-restore", detail_errors[0][:300] if detail_errors else "")
@@ -161,16 +183,85 @@ def analyse(name: str, folder: Path, expect: str, checks: base.Checks, summary: 
         # Detail restore's own line, with the time of the switch.
         dr_on = [i for i, l in enumerate(lines_all) if "[detail-restore] switched on live at" in l]
         checks.check(bool(dr_on) and dr_on[0] > at[0], f"{name}: Detail restore's switch logged with its time", lines_all[dr_on[0]][-200:] if dr_on else "no line")
-        # The rebuilds for Turn assist and the quality kept Detail restore (and then Turn assist) on: their passes are made again.
         between = lambda a, b, key: any(key in l for l in lines_all[a:b])
-        checks.check(between(at[1], at[2], "[detail-restore] created") and between(at[1], at[2], "[turn-assist] created"),
-                     f"{name}: after the Turn assist switch the new graph has both Detail restore and Turn assist", "")
+        if expect == "isolegacy":
+            # Package 19 (VEYRA_TEST_RP_LEGACY_TURN_LIVE=1): the rebuild for Turn assist kept Detail restore on: both passes made again.
+            checks.check(between(at[1], at[2], "[detail-restore] created") and between(at[1], at[2], "[turn-assist] created"),
+                         f"{name}: after the Turn assist switch the new graph has both Detail restore and Turn assist", "")
+            rebuilt_by_ta = [l for l in lines_all[at[1]:at[2]] if "[settings] Applied revision=" in l]
+            checks.check(bool(rebuilt_by_ta), f"{name}: the Turn assist switch rebuilt the graph (Package 19)", "")
+        else:
+            # Package 20 stream "gpu" round 2: switched live: no rebuild, its passes made beside the engine, Detail restore's kept.
+            ta_on = [i for i, l in enumerate(lines_all) if "[turn-assist] switched on live at" in l]
+            checks.check(bool(ta_on) and at[1] < ta_on[0] < at[2], f"{name}: Turn assist's switch logged with its time",
+                         lines_all[ta_on[0]][-200:] if ta_on else "no line")
+            checks.check(between(at[1], at[2], "[turn-assist] created") and between(at[1], at[2], "[turn-assist] passes ready for this graph"),
+                         f"{name}: after the Turn assist switch its passes were made (beside the engine) and taken", "")
+            checks.check(not between(at[1], at[2], "[detail-restore] created"), f"{name}: Detail restore's passes were not made again", "")
+            # Round 3 (review 1 D3): Detail restore's aligned frame made with Turn assist's build, never inside a pair.
+            checks.check(between(at[1], at[2], "[detail-restore] the aligned frame's pyramid and layer created (made beside the engine"),
+                         f"{name}: Detail restore's aligned frame made beside the engine with Turn assist's passes", "")
+            checks.check(not between(at[1], at[2], "first pair Turn assist aligned"), f"{name}: no buffer made at the first aligned pair", "")
+            rebuilt_by_ta = [l for l in lines_all[at[1]:at[2]] if "[settings] Applied revision=" in l]
+            checks.check(not rebuilt_by_ta, f"{name}: Turn assist's switch rebuilt nothing", rebuilt_by_ta[0][:200] if rebuilt_by_ta else "")
+            live = [l for l in lines_all[at[1]:at[2]] if "[settings] live switch (read by the graph once per pair; no rebuild)" in l]
+            checks.check(bool(live), f"{name}: Turn assist's switch was a live settings change", "")
         checks.check(between(at[2], len(lines_all), "[detail-restore] created") and between(at[2], len(lines_all), "[turn-assist] created"),
                      f"{name}: after the quality switch the new graph still has both", "")
         quality = [l for l in lines_all[at[2]:] if "[settings-effect]" in l]
         checks.note(f"{name}: [settings-effect] after the quality switch", quality[-1][-300:] if quality else "no window after it (about 10 s each)")
         rebuilt_by_dr = [l for l in lines_all[at[0]:at[1]] if "[settings] Applied revision=" in l]
         checks.check(not rebuilt_by_dr, f"{name}: Detail restore's switch rebuilt nothing", rebuilt_by_dr[0][:200] if rebuilt_by_dr else "")
+        return
+    if expect == "turntoggle":
+        lines_all = text.splitlines()
+        hosts = [i for i, l in enumerate(lines_all) if "[e2e-host] turn assist switch" in l]
+        ons = [i for i, l in enumerate(lines_all) if "[turn-assist] switched on live at" in l]
+        offs = [i for i, l in enumerate(lines_all) if "[turn-assist] switched off live at" in l]
+        made = [i for i, l in enumerate(lines_all) if "[turn-assist] created" in l]
+        ready = [i for i, l in enumerate(lines_all) if "[turn-assist] passes ready for this graph" in l]
+        checks.check(not fg_off, f"{name}: frame generation was never switched off", fg_off[0][:200] if fg_off else "")
+        checks.check(len(hosts) == 3, f"{name}: the host switched it three times", str(len(hosts)))
+        checks.check(len(ons) == 2 and len(offs) == 1 and ons[0] < offs[0] < ons[1],
+                     f"{name}: every switch logged by the graph with its time (on, off, on)", "; ".join(lines_all[i][-160:] for i in ons + offs)[:600])
+        checks.check(len(made) == 1 and len(ready) == 1 and bool(ons) and ons[0] < made[0] and ons[0] < ready[0],
+                     f"{name}: its passes were made once (beside the engine), after the first switch-on", f"created={len(made)} ready={len(ready)}")
+        checks.check(len(ons) == 2 and "offered to the passes made before" in lines_all[ons[1]], f"{name}: switched on again, the passes made before are used",
+                     lines_all[ons[1]][-200:] if len(ons) == 2 else "")
+        offered_at = lambda i: int(re.search(r" offered=(\d+)", lines_all[i]).group(1)) if re.search(r" offered=(\d+)", lines_all[i]) else -1
+        if len(ons) == 2 and offs:
+            checks.check(offered_at(offs[0]) == offered_at(ons[1]), f"{name}: no pair offered while it was off (offered at the off and the next on switch)",
+                         f"{offered_at(offs[0])} / {offered_at(ons[1])}")
+            checks.check(offered_at(offs[0]) > 0, f"{name}: pairs were offered while it was on (offered at the off switch)", str(offered_at(offs[0])))
+        live = [l for l in lines_all if "[settings] live switch (read by the graph once per pair; no rebuild)" in l]
+        rebuilt = [l for l in lines_all[hosts[0]:] if "[settings] Applied revision=" in l] if hosts else []
+        checks.check(len(live) == 3, f"{name}: each switch was a live settings change", str(len(live)))
+        checks.check(not rebuilt, f"{name}: no graph rebuild after the first switch", rebuilt[0][:200] if rebuilt else "")
+        switched_off = [s for s in raw_states if "switched-off:" in s]
+        checks.note(f"{name}: [turn-assist] windows that counted pairs kept from it while switched off", str(len(switched_off)))
+        checks.note(f"{name}: [settings-effect] windows (about 10 s each; a live switch starts no window of its own)",
+                    str([m.group(1) for e in effects for m in [re.search(r"turnAssist=(\S+)", e)] if m]))
+        # A 10-s window may end before the last switch-on (14 s) when the start is slow: reported, as in drToggle.
+        checks.note(f"{name}: the last [settings-effect] line's turnAssist field", (re.search(r"turnAssist=\S+", effects[-1]) or [""])[0] if effects else "no line")
+        return
+    if expect == "budget":
+        lines_all = text.splitlines()
+        budget = [base.kv(l.split("[feature-budget]", 1)[1]) for l in lines_all if "] [feature-budget] " in l]
+        errors = [l for l in lines_all if "[ERROR]" in l and ("[detail-restore]" in l or "[turn-assist]" in l)]
+        checks.check(bool(budget), f"{name}: a [feature-budget] line (the budget of Detail restore and Turn assist ran)", str(len(budget)))
+        checks.check(not errors, f"{name}: no ERROR line of detail-restore or turn-assist", errors[0][:300] if errors else "")
+        checks.check(not fg_off, f"{name}: frame generation was never switched off", fg_off[0][:200] if fg_off else "")
+        if budget:
+            last = budget[-1]
+            num = lambda k: int(float(base.number(last.get(k), 0) or 0))
+            checks.check(num("detailRan") + num("detailAside") + num("turnRan") + num("turnAside") > 0,
+                         f"{name}: the budget chose for pairs (ran + aside > 0)", json.dumps(last)[:300])
+            checks.note(f"{name}: the budget's counts on this machine (WARP is slow: sitting pairs out is expected, not evidence)",
+                        " ".join(f"{k}={last.get(k)}" for k in ("detailRan", "detailAside", "turnRan", "turnAside", "steppedAside", "cameBack",
+                                                                 "tightMargins", "tightTails", "tightSlacks", "aside", "holdScale",
+                                                                 "detailAhead", "detailAheadDropped", "detailAheadNoSlot")))
+            checks.check(all(k in last for k in ("detailAhead", "detailAheadDropped", "detailAheadNoSlot")),
+                         f"{name}: the line counts the layers made after a Turn assist pair (detailAhead, Dropped, NoSlot)", json.dumps(last)[:300])
         return
     if expect in ("detail", "toggle"):
         detail = [l for l in text.splitlines() if "[detail-restore]" in l]

@@ -478,6 +478,8 @@ TEST(keyboard_mouse_states_coalesce_in_the_controller_queue){
 #include "OnScreenCadenceTests.inc"
 #include "ComposedHoldTests.inc"   // stream "s14-present"
 #include "CaptureEventTests.inc"   // stream "s14-present"
+#include "LateSpreadTests.inc"   // Package 20, stream "s15-time"
+#include "RideThroughTests.inc"   // Package 20, stream "s15-time", round 3
 #include "SceneFlashTests.inc"   // stream "s14-present"
 #include "GapEvidenceTests.inc"   // stream "s14-present"
 #include "LogGenerationsTests.inc"   // stream "s14-present"
@@ -489,6 +491,7 @@ TEST(keyboard_mouse_states_coalesce_in_the_controller_queue){
 #include "HudAimTests.inc"   // stream "s14-xhair"
 #include "TurnAssistTests.inc"
 #include "DetailTests.inc"   // Package 19 stream "motion": Detail restore
+#include "FeatureBudgetTests.inc"   // Package 20 stream "gpu": the budget of Detail restore and Turn assist
 #include "StageCostTests.inc"   // stream "s13-lat"
 int main(int argc,char**argv){
     std::string filter;

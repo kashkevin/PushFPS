@@ -6,53 +6,46 @@
 # so that no package ships with a blank. Plain ASCII, lines of at most 100 characters, two spaces of indent.
 # Rule: say what was compiled, run and tested and on which machine; anything that only passed checks on GitHub's
 # Windows machine has NOT run on a gaming PC. Never write "validated" or a latency figure here.
-  Experimental build: build-windows number 119 (run 47072640838), 3 December 2026, compiled by
-  MSVC with warnings as errors; its source is archived as archive/4837673e. Every step passed
+  Experimental build: build-windows number 121 (run 47390900702), 4 December 2026, compiled by
+  MSVC with warnings as errors; its source is archived as archive/9287c45b. Every step passed
   EXCEPT THE LAST ONE: the unit tests, the GPU tests on the software renderer, the going-live
-  and MP4 tests, all QML tests (with the new rows: Detail restore, the soft-edge row under the
-  undo lines), the import check, the packaging and the install test passed. The last step, the
-  end-to-end engine test written for "Lower delay" (an opt-in row, off for you), failed 22 of
-  its 569 checks, all of them timing checks of "Lower delay" runs on the build machine.
-  Package 18's own build failed 9 there; the first build of this package's code (number 118,
-  the aim refill still on) failed 26. To see whether this package's code is the cause, the
-  same suite ran twice on one machine (e2e-quick 100, run 47072710457): with this package's
-  parts 362 passed, 32 failed; with VEYRA_TEST_RP_LEGACY_PACKAGE18 = 1, 362 passed, 32 failed.
-  An earlier run of this stream's parts alone: 602 / 10 against 589 / 26 with Package 18's.
-  No difference that this machine can show; its speed varies from run to run.
-  The new parts have their own end-to-end steps, all passed in run 47072710457:
-  - Live HUD Lock and HUD Guard, the soft-edge rule on by default, the aim refill created only
-    with its test line and never under the undo lines, evidence crops: 263 passed, 0 failed.
-    (One HDR10 check of the crosshair pan, hgHdrPan, fails now and then: 2 failed in run
-    47060832535, and 2 in run 47072710457 with Package 18's parts restored.)
-  - Turn assist (forced refusals: generation stays on) and Detail restore (on, off, switched
-    live, its cost lines, one switch at a time): 215 passed, 0 failed.
+  and MP4 tests, all QML tests, the import check, the packaging and the install test passed.
+  The last step, the end-to-end engine test, passed 606 of its 624 checks. 16 of the 18
+  failures are timing checks of "Lower delay" runs (an opt-in row, off for you), as in
+  Package 19's build (22 failed there). One is a 59.94 Hz comparison (19 of 377 pairs not
+  interpolated against 0 with Package 14's parts; it passed in the second run below). One is
+  this package's own check "no delay growth with 15 game repeats a second" with duplicate
+  removal on: the reading rose 13.8 ms (limit 10 ms; the cause is not found).
+  The same suite ran again (e2e-quick 112, run 47390930840, second attempt; the first ran out
+  of time rebuilding libraries): 628 passed, 16 failed. 14 are "Lower delay" timing checks.
+  2 are this package's focus ride-through checks of absolute timing (after 2 of 5 simulated
+  losses of the display a short burst of old frames; one loss 22 ms late on the third real
+  frame); its comparisons with Package 19 passed (bursts after 2 losses against 4, the first
+  picture after a loss 44 ms old against 79 ms). The "15 repeats" check passed there (+8.8 ms).
+  Duplicate removal with game repeats (both runs): at most 1 pair refused with its time already
+  past, no step down to 2X, about 1.97 generated frames per real frame at 3X; with Package 19's
+  parts restored, Package 19's faults show (an earlier run: 47 such pairs, 1 step down).
+  In that second run: Live HUD Lock and HUD Guard 263 passed, 0 failed; Turn assist and Detail
+  restore (switched live, budget, one switch at a time) 271 passed, 0 failed.
   On GitHub's Windows machine (software renderer, no graphics card, no capture card, no PS5):
-  gpu-quick number 98 (every HUD, aim refill, Detail restore and scene-flash case, SDR and
-  HDR10, each against its CPU reference), remoteplay-checks number 637 (core tests on Linux
-  plain and with sanitizers, and MSVC; the kit's dry runs) and checks number 691: passed.
+  gpu-quick number 106 (every HUD, Detail restore, Turn assist and scene case, SDR and HDR10,
+  each against its CPU reference), remoteplay-checks number 671 (core tests on Linux plain and
+  with sanitizers, and MSVC; the kit's dry runs) and checks number 726: passed.
   Translations: 0 missing.
   NOT tested anywhere, because it needs a real graphics card or a real screen: what any of it
-  costs or looks like (every cost in this package is an estimate); what NVIDIA's generator
-  does with the cleaned pictures; Detail restore on real game pictures; the freeze evidence
-  (the card's sound, Windows device notices) with a real capture card; RTX Video HDR and AI
-  picture enhancement (they cannot run on the build machine).
-  Independent reviews (reviewers who did not write the code), per part, each with a re-check
-  of the repairs:
-  - Crosshair (found: the aim refill could copy the crosshair into the next picture NVIDIA got
-    after a pair without a find; claims beyond the evidence; it could blend scenery where no
-    crosshair was; the mark could vanish; a weak motion test; a row that hid the undo state;
-    then: a quick brightness change while aiming made it leave more wrong pixels than HUD
-    Guard alone). Repaired; the aim refill ships OFF, as an optional test line.
-  - Detail restore (found: its cost line missed about 40 % of the work; the switch test only
-    covered the screen layer; a settings line could hide a change; tests that could not fail;
-    claims to correct). Repaired; accepted; its known limits are named in its hint.
-  - Stability (found: the composed-refresh hold kept an old timing after 2X / 3X changes, could
-    switch on and off every 20-30 s and accepted 1 ms of delay; the deadline margin added 0.5 ms
-    for everyone; the crop clean-up could delete files PushFPS did not write; then: the hold's
-    delay test could not tell a free hold from a costly one). Repaired; the hold ships OFF and
-    the margin stays at Package 18's 1 ms. Its last small repairs (an interrupted log rotation,
-    the freeze thread's stop, the capture-colour hint, saved profiles) were checked by the
-    package maker only, not re-reviewed. This file's and START-HERE's texts were not reviewed.
+  costs or looks like (every cost and gain in this package is an estimate or a simulation);
+  how often Detail restore steps aside on your card; whether Windows lets the focus
+  ride-through show the newest picture sooner on your screens; NVIDIA's generator with these
+  timings; RTX Video HDR and AI picture enhancement (they cannot run on the build machine).
+  Independent review (a reviewer who did not write the code): the Detail restore / Turn assist
+  changes. Found: Detail restore could switch on and off every 3 s when it did not fit, and a
+  late reading could take Turn assist off for Detail restore's cost (both must-fix); a hitch at
+  Turn assist's first switch-on; no video-memory check at a live switch-on; frames dropped as
+  late not seen by the budget. All repaired with tests; the repairs were not re-reviewed.
+  The timing changes (duplicate removal after game repeats, the pairs across a skipped frame,
+  Smoothness mode's hold, the late spread, the focus ride-through) were checked by their own
+  tests and engine runs only, not by an independent reviewer (usage limit). This file's and
+  START-HERE's texts were not reviewed.
   What the figures marked SIMULATED in the older sections are: our own scheduling code run with
   made-up timings on a Linux machine. They say how the logic behaves, not how a graphics card
   behaves; Package 15's were never confirmed on the owner's PC.
@@ -67,7 +60,8 @@
   2026, capture card at 4K, about 6 hours) and package 16 (25 November, 23 minutes in which
   every Frame Generation setting was tried: the source of the figures marked MEASURED at the
   top) and package 17 (30 November, capture card at 4K, a long session with its log) and package 18
-  (1 and 2 December, capture card at 4K: a 4-hour log and 48 groups of full-size crops, the
+  (1 and 2 December, capture card at 4K: a 4-hour log and 48 groups of full-size crops) and
+  package 19 (3 December, capture card at 4K: about 4 hours of logs, the last hour of them the
   source of the figures marked MEASURED in this package). Of those sessions the first were the
   first whose logs were read; they showed
   that package 15's "Lower delay" never ran, and the figures marked MEASURED above come from

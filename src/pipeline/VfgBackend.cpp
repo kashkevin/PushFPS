@@ -12,6 +12,7 @@
 #include <Windows.h>
 #include <array>
 #include <algorithm>
+#include <utility>
 #include <chrono>
 #include <cmath>
 #include <atomic>
@@ -116,6 +117,13 @@ struct VfgBackend::Impl {
     std::array<Buffer,2> inputs;
     std::array<Buffer,kOutputs> outputs;
     Buffer alignedInput;   // stream "s13-turn": a pair's aligned second input (only when asked for)
+    int nvPixelFormat=0,nvComponentType=0;unsigned nvLayout=0;   // Package 20: the buffers' NvCV description, for a later aligned input
+    bool alignedFailed=false;
+    // Package 20 round 3 (review 1 D3): made on Turn assist's build thread (prepareAlignedInput), taken on the engine thread
+    // (adoptAlignedInput); nothing else reads them.
+    Buffer alignedPending;
+    Microsoft::WRL::ComPtr<ID3D12Resource> cutReadbackPending;
+    const uint32_t* cutCountsPending=nullptr;
     gfx::D3D12DeviceContext* context=nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> producer,completion;
     CUexternalSemaphore inputSemaphore=nullptr,outputSemaphore=nullptr;
@@ -310,15 +318,21 @@ struct VfgBackend::Impl {
                "Create shot-change results"))return false;
         // The read-back of the cut count is evidence only, made only with Turn assist on (review 1 S2: with the switch off
         // the test runs exactly as in Package 17).
-        if(!cutCountWanted){cutState=D3D12_RESOURCE_STATE_COMMON;return true;}
-        D3D12_HEAP_PROPERTIES readHeap{};readHeap.Type=D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC readDesc=buffer;readDesc.Width=16;readDesc.Flags=D3D12_RESOURCE_FLAG_NONE;
-        if(SUCCEEDED(context->device()->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&readDesc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&cutReadback)))){
-            void* mapped=nullptr;
-            if(SUCCEEDED(cutReadback->Map(0,nullptr,&mapped))&&mapped)cutCounts=static_cast<const uint32_t*>(mapped);
-            else cutReadback.Reset();
-        }
+        if(cutCountWanted)makeCutReadback();
         cutState=D3D12_RESOURCE_STATE_COMMON;return true;
+    }
+    // The cut count's four read-back slots (evidence; never waited for). Also made later, on the engine thread that records
+    // the test, when Turn assist is switched on while running (Package 20 stream "gpu", round 2).
+    void makeCutReadback(){makeCutReadbackInto(cutReadback,cutCounts);}
+    void makeCutReadbackInto(Microsoft::WRL::ComPtr<ID3D12Resource>& readback,const uint32_t*& counts){
+        D3D12_HEAP_PROPERTIES readHeap{};readHeap.Type=D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC readDesc{};readDesc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;readDesc.Width=16;readDesc.Height=1;
+        readDesc.DepthOrArraySize=1;readDesc.MipLevels=1;readDesc.SampleDesc.Count=1;readDesc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if(SUCCEEDED(context->device()->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&readDesc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)))){
+            void* mapped=nullptr;
+            if(SUCCEEDED(readback->Map(0,nullptr,&mapped))&&mapped)counts=static_cast<const uint32_t*>(mapped);
+            else{readback.Reset();counts=nullptr;}
+        }
     }
     // Runs after the pair's current input was copied (COPY_DEST); leaves both
     // inputs in COMMON for CUDA and the result in PREDICATION for copyOutput().
@@ -651,6 +665,7 @@ bool VfgBackend::initialize(gfx::D3D12DeviceContext& context,const std::wstring&
         pixelFormat=13;componentType=11;layout=0;
     }else if(!p.cv(p.fromD3D(format,&pixelFormat,&componentType,&layout),"NvCVImage_FromD3DFormat"))return false;
     log::info("vfg",std::format("encoded format={} NvCV pixel={} component={} layout={} pitch={} sharedBytes={}",unsigned(format),pixelFormat,componentType,layout,p.footprint.Footprint.RowPitch,p.bytes*(2+2*(multiplier-1))));
+    p.nvPixelFormat=pixelFormat;p.nvComponentType=componentType;p.nvLayout=layout;p.alignedFailed=false;
     for(auto& buffer:p.inputs)if(!p.makeBuffer(buffer,pixelFormat,componentType,layout))return false;
     for(unsigned i=0;i<2*(multiplier-1);++i)if(!p.makeBuffer(p.outputs[i],pixelFormat,componentType,layout))return false;
     // Stream "s13-turn": the aligned second input, only when asked for. Not having it costs nothing else: the graph
@@ -833,6 +848,61 @@ ID3D12Resource* VfgBackend::outputBuffer(unsigned slot)const{
     (void)slot;return nullptr;
 #endif
 }
+bool VfgBackend::ensureAlignedInput(){
+    if(test_)return test_->ensureAlignedInput();   // TEST ONLY
+#ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
+    auto& p=*impl_;
+    if(!p.ready)return false;
+    if(p.alignedInput.resource)return true;
+    if(p.alignedFailed)return false;
+    // No pair has asked for an aligned input yet: the worker reads alignedInput only for a job that asks for it, queued
+    // (under jobsMutex) after this returns. CUDA's driver API is thread-safe; the context is pushed here as in initialize.
+    Impl::Current current(p);if(!current.active)return false;
+    if(p.makeBuffer(p.alignedInput,p.nvPixelFormat,p.nvComponentType,p.nvLayout,true)){
+        // The cut count's read-back, as initialize makes it with Turn assist on (evidence: its first 10-s window may count
+        // the cuts since the start).
+        if(p.gpuShotChange&&!p.cutReadback)p.makeCutReadback();
+        log::info("vfg",std::format("aligned input buffer created while running (turn assist switched on): {} bytes, shared with CUDA, UAV-capable",p.bytes));
+        return true;
+    }
+    p.releaseBuffer(p.alignedInput);p.alignedFailed=true;
+    log::warn("vfg","aligned input buffer could not be created or shared with CUDA: turn assist stays off with this graph");
+    return false;
+#else
+    return false;
+#endif
+}
+bool VfgBackend::prepareAlignedInput(){
+    if(test_)return test_->prepareAlignedInput();   // TEST ONLY
+#ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
+    auto& p=*impl_;
+    if(!p.ready||p.alignedPending.resource)return p.alignedPending.resource!=nullptr;
+    // Only the pending buffer and read-back are written here (the engine thread reads neither until adoptAlignedInput, after
+    // this thread's work was handed over by its future). CUDA's driver API is thread-safe; the context is pushed here.
+    Impl::Current current(p);if(!current.active)return false;
+    if(!p.makeBuffer(p.alignedPending,p.nvPixelFormat,p.nvComponentType,p.nvLayout,true)){p.releaseBuffer(p.alignedPending);return false;}
+    if(p.gpuShotChange)p.makeCutReadbackInto(p.cutReadbackPending,p.cutCountsPending);
+    return true;
+#else
+    return false;
+#endif
+}
+bool VfgBackend::adoptAlignedInput(){
+    if(test_)return test_->adoptAlignedInput();   // TEST ONLY
+#ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
+    auto& p=*impl_;
+    if(!p.ready)return false;
+    if(p.alignedInput.resource)return true;
+    if(!p.alignedPending.resource)return false;
+    std::swap(p.alignedInput,p.alignedPending);   // the worker reads it only for a pair queued after this
+    if(!p.cutReadback&&p.cutReadbackPending){p.cutReadback=std::move(p.cutReadbackPending);p.cutCounts=p.cutCountsPending;}
+    p.cutReadbackPending.Reset();p.cutCountsPending=nullptr;
+    log::info("vfg",std::format("aligned input buffer taken (made beside the engine when turn assist was switched on): {} bytes, shared with CUDA, UAV-capable",p.bytes));
+    return true;
+#else
+    return false;
+#endif
+}
 ID3D12Resource* VfgBackend::alignedBuffer()const{
     if(test_)return test_->alignedBuffer();   // TEST ONLY
 #ifdef VEYRA_HAVE_CUDA_DRIVER_HEADERS
@@ -918,7 +988,7 @@ void VfgBackend::shutdown(){
             // drains its direct queue before destroying shared staging buffers.
             if(p.stream)p.cu(p.cuStreamSynchronizeFn(p.stream),"teardown cuStreamSynchronize");
             for(auto& e:p.effects)if(e.handle){p.destroy(e.handle);e.handle=nullptr;log::info("vfg","NvVFX_DestroyEffect completed (void API)");}
-            for(auto& b:p.outputs)p.releaseBuffer(b);for(auto& b:p.inputs)p.releaseBuffer(b);p.releaseBuffer(p.alignedInput);
+            for(auto& b:p.outputs)p.releaseBuffer(b);for(auto& b:p.inputs)p.releaseBuffer(b);p.releaseBuffer(p.alignedInput);p.releaseBuffer(p.alignedPending);
             for(auto event:p.events)if(event)p.cu(p.cuEventDestroyFn(event),"cuEventDestroy profile");
             if(p.outputSemaphore)p.cu(p.cuDestroyExternalSemaphoreFn(p.outputSemaphore),"destroy output semaphore");
             if(p.inputSemaphore)p.cu(p.cuDestroyExternalSemaphoreFn(p.inputSemaphore),"destroy input semaphore");

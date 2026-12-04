@@ -2176,6 +2176,22 @@ bool EnhanceGraph::initFsrFg() {
 bool EnhanceGraph::initVfg()
 {
     detailLive_=desc_.detailRestore;detailPair_=false;detailFailed_=false;detailBorn_=std::chrono::steady_clock::now();   // Package 19 "motion": the switch until the engine sets it
+    // Package 20 stream "gpu" (PushLegacy.h DetailCreate20 / DetailWords20): Detail restore's passes made beside the engine;
+    // a real frame's two words from the blur that makes its plane.
+    detailBeside_=!engine::pushLegacyRestored(engine::PushLegacyPart::DetailCreate20,engine::pushEnvironment());
+    detailWordsWithPair_=!engine::pushLegacyRestored(engine::PushLegacyPart::DetailWords20,engine::pushEnvironment());
+    // Package 20 stream "gpu", round 2 (PushLegacy.h DetailFuse20): the pair's field in three dispatches instead of six.
+    detailFuse_=!engine::pushLegacyRestored(engine::PushLegacyPart::DetailFuse20,engine::pushEnvironment());
+    // Package 20 stream "gpu", round 2 (PushLegacy.h DetailAhead20): after a Turn assist pair, the next pair's A made after it.
+    detailAheadOn_=!engine::pushLegacyRestored(engine::PushLegacyPart::DetailAhead20,engine::pushEnvironment());
+    detailAheadParity_=2;detailAheadNoSlot_=0;
+    dropDetailBuild();detailBuildPairs_=0;
+    // Package 20 stream "gpu", round 2 (PushLegacy.h TurnLive20): Turn assist's switch until the engine sets it (the engine
+    // sets it only when it is switched live: VEYRA_TEST_RP_LEGACY_TURN_LIVE=1 keeps it to the description, as Package 19).
+    turnLive_=desc_.turnAssist;turnFailed_=false;dropTurnBuild();turnBuildPairs_=0;
+    // Package 20 stream "gpu", round 2 (PushLegacy.h FeatureBudget20): the budget of Detail restore and Turn assist.
+    featureBudgetOn_=!engine::pushLegacyRestored(engine::PushLegacyPart::FeatureBudget20,engine::pushEnvironment());
+    featureBudget_=PushFeatureBudget{};budgetChoice_={true,true};budgetPairs_={};budgetTimingSource_=0;budgetLogMs_=0;
     if(!fgEnabled_||desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Vfg)return true;
     failedBackend_=engine::FailedBackend::Fg;
     vfgBackend_=std::make_unique<VfgBackend>();
@@ -2191,13 +2207,13 @@ bool EnhanceGraph::initVfg()
         else if(!vfgBackend_->gpuShotChange())veyra::log::warn("turn-assist","not created: it needs the GPU shot-change test (VEYRA_TEST_VFG_AUTO_SHOT_CHANGE is set); frame generation runs without it");
         else{
             auto pass=std::make_unique<PushTurnAssistPass>();
+            // Package 20 stream "gpu" (PushLegacy.h TurnDecide20): the estimate's decision on its group's 64 threads.
+            pass->serialDecide(engine::pushLegacyRestored(engine::PushLegacyPart::TurnDecide20,engine::pushEnvironment()));
             if(pass->initialize(context_.device(),workW_,workH_,outputFormat(),vfgBackend_->inputRowPitch()))turnAssist_=std::move(pass);
             else veyra::log::error("turn-assist",std::format("Turn assist unavailable at {}x{}; frame generation runs without it",workW_,workH_));
-            // TEST ONLY (Package 19 T7): force refused put-backs on every Nth offered pair (e2e "taRefuse").
-            {wchar_t every[8]{};const DWORD n=GetEnvironmentVariableW(L"VEYRA_TEST_TURN_FORCE_REFUSE",every,8);
-             if(turnAssist_&&n>0&&n<8){turnForceEvery_=unsigned(std::max(0,_wtoi(every)));
-                 if(turnForceEvery_)veyra::log::warn("turn-assist",std::format("TEST-ONLY VEYRA_TEST_TURN_FORCE_REFUSE={}: every {}th offered pair refuses its put-back, alternately before and after its generator run",turnForceEvery_,turnForceEvery_));}}
+            readTurnTestEnvironment();
         }
+        turnFailed_=!turnAssist_;   // Package 20: not tried again with this graph (state 2, as before)
     }
     // Package 19 stream "motion": Detail restore (off by default, switched live: setDetailRestore). On when the graph is
     // built, its passes are made right after initHudLock (review 1 S2 b: whether the HUD plan exists decides whether it
@@ -2210,6 +2226,22 @@ bool EnhanceGraph::initVfg()
 bool EnhanceGraph::ensureDetail(){
     if(detail_)return true;
     if(detailFailed_||!vfgBackend_)return false;
+    // Package 20 stream "gpu": a pass being made beside the engine is taken when it is ready, never waited for; until then
+    // this pair goes through the plain copy, exactly as with the switch off.
+    if(detailBuild_.valid()){
+        if(detailBuild_.wait_for(std::chrono::seconds(0))!=std::future_status::ready){++detailBuildPairs_;return false;}
+        std::unique_ptr<PushDetailPass> pass;
+        try{pass=detailBuild_.get();}catch(...){pass.reset();}
+        if(!pass){
+            detailFailed_=true;
+            veyra::log::error("detail-restore",std::format("Detail restore unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+            return false;
+        }
+        detail_=std::move(pass);
+        veyra::log::info("detail-restore",std::format("passes ready for this graph in {:.1f} ms, made beside the engine (no pair waited; {} pair(s) went through the plain copy meanwhile); kept until the graph ends; switching off records nothing",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-detailBuildStart_).count(),detailBuildPairs_));
+        return true;
+    }
     // Review 1 S2 (b): with Live HUD Lock on, its pixels are kept out of the transfer only through the fast path's plan. In
     // Package 17's order (VEYRA_TEST_RP_LEGACY_HUD_FAST / _HUD_GUARD, or the fast path missing) there is none, so Detail
     // restore stays off with this graph (state 2) rather than protect only the centre box.
@@ -2228,7 +2260,7 @@ bool EnhanceGraph::ensureDetail(){
     // what is in use plus what they take (Turn assist's aligned frame included when it exists) stays within 85 % of it.
     {
         uint64_t budget=0,usage=0;
-        const uint64_t need=pushDetailMemoryBytes(workW_,workH_,vfgBackend_->inputRowPitch(),turnAssist_!=nullptr);
+        const uint64_t need=pushDetailMemoryBytes(workW_,workH_,vfgBackend_->inputRowPitch(),turnAssist_!=nullptr||(turnLive_&&!turnFailed_));
         if(context_.videoMemoryInfo(budget,usage)&&!pushDetailFitsVideoMemory(budget,usage,need)){
             detailFailed_=true;
             veyra::log::warn("detail-restore",std::format("not created: it needs {} MiB of video memory and {} of {} MiB are in use (with it more than 85 % of the budget); frame generation runs without it",
@@ -2239,16 +2271,74 @@ bool EnhanceGraph::ensureDetail(){
     const auto start=std::chrono::steady_clock::now();
     PushDetailParams params;
     params.protectHalf=int32_t(std::lround(48.0*double(workW_)/3840.0));
+    if(!vfgBackend_->outputBuffer(0)){
+        detailFailed_=true;
+        veyra::log::error("detail-restore",std::format("Detail restore unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+        return false;
+    }
+    const bool words=detailWordsWithPair_,fuse=detailFuse_;
+    if(detailBeside_){
+        // Package 20 stream "gpu" (restoring part DetailCreate20): made on a thread of its own. D3D12 creation calls are
+        // free-threaded; the task touches nothing of the graph but the device, and dropDetailBuild waits for it before the
+        // graph lets the device go. With Turn assist the aligned frame's buffers are made with it (the budget above counted
+        // them already), so no 85 MB buffer is created at the first pair Turn assist aligns.
+        auto* device=context_.device();
+        const uint32_t w=workW_,h=workH_,pitch=vfgBackend_->inputRowPitch();
+        const DXGI_FORMAT format=outputFormat();
+        const bool aligned=turnAssist_!=nullptr||(turnLive_&&!turnFailed_);   // Package 20 round 2: also while Turn assist's passes are being made
+        try{
+            detailBuild_=std::async(std::launch::async,[device,w,h,format,pitch,params,words,fuse,aligned]()->std::unique_ptr<PushDetailPass>{
+                auto pass=std::make_unique<PushDetailPass>();
+                if(!pass->initialize(device,w,h,format,pitch,params))return nullptr;
+                pass->wordsWithPair(words);
+                pass->fuseField(fuse);
+                if(aligned)(void)pass->prepareAligned();   // a failure is logged by the pass: an aligned pair then uses the plain copy
+                return pass;
+            });
+            detailBuildStart_=start;detailBuildPairs_=0;
+            veyra::log::info("detail-restore",std::format("making the passes beside the engine (wordsWithPair={} fuseField={} alignedAhead={}); until they are ready each pair goes through the plain copy",
+                words?1:0,fuse?1:0,aligned?1:0));
+            return false;
+        }catch(...){
+            veyra::log::warn("detail-restore","no thread for making the passes beside the engine: made on the engine thread (Package 19)");
+        }
+    }
     auto pass=std::make_unique<PushDetailPass>();
-    if(vfgBackend_->outputBuffer(0)&&pass->initialize(context_.device(),workW_,workH_,outputFormat(),vfgBackend_->inputRowPitch(),params)){
+    if(pass->initialize(context_.device(),workW_,workH_,outputFormat(),vfgBackend_->inputRowPitch(),params)){
+        pass->wordsWithPair(words);
+        pass->fuseField(fuse);
         detail_=std::move(pass);
-        veyra::log::info("detail-restore",std::format("passes ready for this graph in {:.1f} ms (kept until the graph ends; switching off records nothing)",
-            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()));
+        veyra::log::info("detail-restore",std::format("passes ready for this graph in {:.1f} ms on the engine thread (wordsWithPair={} fuseField={}; kept until the graph ends; switching off records nothing)",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),words?1:0,fuse?1:0));
         return true;
     }
     detailFailed_=true;
     veyra::log::error("detail-restore",std::format("Detail restore unavailable at {}x{}; frame generation runs without it",workW_,workH_));
     return false;
+}
+// Package 20 stream "gpu", round 2: the newest completed pair's GPU times to the budget, once per pair.
+void EnhanceGraph::noteBudgetTimings(){
+    const auto& t=gpuTimer_.last();
+    const uint64_t source=t.identity.sourceFrameId;
+    if(!source||source==budgetTimingSource_)return;
+    budgetTimingSource_=source;
+    const uint64_t serial=budgetSerialOf(source);
+    if(!serial)return;
+    const auto ms=[&](GpuStage stage)->double{
+        const auto& g=t.gpu[size_t(stage)];
+        return g.state==diagnostics::SampleState::Measured&&g.milliseconds?*g.milliseconds:-1.0;
+    };
+    const double fg1=ms(GpuStage::Fg1),batch=ms(GpuStage::FgBatch),tail=fg1>=0&&batch>=fg1?batch-fg1:-1.0;
+    const double detailFirst=ms(GpuStage::DetailFirst),detailSecond=ms(GpuStage::Detail2),capture=ms(GpuStage::VfgCapture);
+    featureBudget_.notePair(serial,tail,batch,{detailFirst>=0?detailFirst+std::max(0.0,detailSecond):-1.0,capture},{detailSecond,-1.0});
+}
+void EnhanceGraph::noteGeneratedReady(uint64_t sourceFrameId,double marginMs){
+    if(!featureBudgetOn_)return;
+    if(const uint64_t serial=budgetSerialOf(sourceFrameId))featureBudget_.noteMargin(serial,marginMs);
+}
+void EnhanceGraph::dropDetailBuild(){
+    if(!detailBuild_.valid())return;
+    try{detailBuild_.wait();(void)detailBuild_.get();}catch(...){}   // the pass (if made) is released here, on this thread
 }
 void EnhanceGraph::setDetailRestore(bool on){
     if(on==detailLive_)return;
@@ -2257,8 +2347,130 @@ void EnhanceGraph::setDetailRestore(bool on){
     veyra::log::info("detail-restore",std::format("switched {} live at {:.3f} s of this graph (no rebuild): {} pairs={} frames={} (recorded so far)",on?"on":"off",seconds,
         !on?"the next pair records nothing; the passes stay;":!vfgBackend_?"no effect: frame generation here is not NVIDIA VFG;":
         detail_?"the next pair uses the passes made before (both real frames' layers made again);":detailFailed_?"no effect: its passes are not made with this graph (an earlier [detail-restore] line says why);":
-        "the next pair creates its passes;",detail_?detail_->pairs():0,detail_?detail_->frames():0));
+        detailBuild_.valid()?"its passes are being made beside the engine (the pairs until then go through the plain copy);":
+        detailBeside_?"the next pair starts making its passes beside the engine;":"the next pair creates its passes;",detail_?detail_->pairs():0,detail_?detail_->frames():0));
     if(on&&detail_)detail_->forget();
+}
+// TEST ONLY (Package 19 T7): force refused put-backs on every Nth offered pair (e2e "taRefuse"), read when the pass is made.
+void EnhanceGraph::readTurnTestEnvironment(){
+    wchar_t every[8]{};const DWORD n=GetEnvironmentVariableW(L"VEYRA_TEST_TURN_FORCE_REFUSE",every,8);
+    if(turnAssist_&&n>0&&n<8){turnForceEvery_=unsigned(std::max(0,_wtoi(every)));
+        if(turnForceEvery_)veyra::log::warn("turn-assist",std::format("TEST-ONLY VEYRA_TEST_TURN_FORCE_REFUSE={}: every {}th offered pair refuses its put-back, alternately before and after its generator run",turnForceEvery_,turnForceEvery_));}
+}
+// Package 20 stream "gpu", round 2 (restoring part TurnLive20): Turn assist switched live. Off: no pair is offered (the
+// generator reads its plain input; the passes, the aligned input and their counters stay). On: the next pair is offered
+// when the passes exist, else they are made beside the engine and the pairs until then are generated without it.
+void EnhanceGraph::setTurnAssist(bool on){
+    if(on==turnLive_)return;
+    turnLive_=on;
+    const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-detailBorn_).count();
+    veyra::log::info("turn-assist",std::format("switched {} live at {:.3f} s of this graph (no rebuild): {} offered={} written={} (recorded so far)",on?"on":"off",seconds,
+        !on?"no pair is offered from the next one; the passes and the aligned input stay;":!vfgBackend_?"no effect: frame generation here is not NVIDIA VFG;":
+        turnAssist_?"the next pair is offered to the passes made before;":turnFailed_?"no effect: its passes are not made with this graph (an earlier [turn-assist] line says why);":
+        turnBuild_.valid()?"its passes are being made beside the engine (the pairs until then are generated without it);":"the next pair starts making its passes beside the engine;",
+        turnAssist_?turnAssist_->prepared():0,turnAssist_?turnAssist_->written():0));
+}
+void EnhanceGraph::dropTurnBuild(){
+    if(!turnBuild_.valid())return;
+    try{turnBuild_.wait();(void)turnBuild_.get();}catch(...){}   // the pass (if made) is released here, on this thread
+}
+bool EnhanceGraph::ensureTurnAssist(){
+    if(turnAssist_)return true;
+    if(turnFailed_||!vfgBackend_)return false;
+    if(turnBuild_.valid()){
+        if(turnBuild_.wait_for(std::chrono::seconds(0))!=std::future_status::ready){++turnBuildPairs_;return false;}
+        TurnBuild built;
+        try{built=turnBuild_.get();}catch(...){built.pass.reset();}
+        if(!built.pass){
+            turnFailed_=true;
+            veyra::log::error("turn-assist",std::format("Turn assist unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+            return false;
+        }
+        // Round 3 (review 1 D3): the generator's aligned input was made on the build thread; taken here (a pointer swap: the
+        // generator's worker reads it only for a pair that asks for it, queued after this). A failure leaves frame
+        // generation exactly as it is without it.
+        const auto takeStart=std::chrono::steady_clock::now();
+        if(!built.alignedMade||!vfgBackend_->adoptAlignedInput()||!vfgBackend_->alignedBuffer()){
+            turnFailed_=true;
+            veyra::log::warn("turn-assist","not created: the generator's aligned input buffer could not be made or shared with CUDA; frame generation runs without it");
+            return false;
+        }
+        if(detail_&&(built.detailSlot.pyramid||built.detailSlot.layer))(void)detail_->adoptAlignedSlot(std::move(built.detailSlot));
+        std::array<ID3D12Resource*,kGeneratedPoolSlots> generated{};
+        for(size_t i=0;i<kGeneratedPoolSlots;++i)generated[i]=genFrame_[i].Get();
+        built.pass->createViews(context_.device(),generated.data(),unsigned(generated.size()));
+        turnAssist_=std::move(built.pass);
+        readTurnTestEnvironment();
+        veyra::log::info("turn-assist",std::format("passes ready for this graph in {:.1f} ms, made beside the engine with the generator's aligned input{} ({} pair(s) generated without it meanwhile); taken in {:.2f} ms on the engine thread; kept until the graph ends; switching off offers no pair",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-turnBuildStart_).count(),
+            detail_&&detail_->hasAlignedSlot()?" and Detail restore's aligned frame":"",turnBuildPairs_,
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-takeStart).count()));
+        return true;
+    }
+    if(pushTurnAssistSessionOff().load(std::memory_order_relaxed)){
+        turnFailed_=true;
+        veyra::log::warn("turn-assist","not created: off for this session after repeated refused put-backs (Package 19 T7); frame generation runs without it");
+        return false;
+    }
+    if(!vfgBackend_->gpuShotChange()){
+        turnFailed_=true;
+        veyra::log::warn("turn-assist","not created: it needs the GPU shot-change test (VEYRA_TEST_VFG_AUTO_SHOT_CHANGE is set); frame generation runs without it");
+        return false;
+    }
+    auto* device=context_.device();
+    const uint32_t w=workW_,h=workH_,pitch=vfgBackend_->inputRowPitch();
+    const DXGI_FORMAT format=outputFormat();
+    const bool serial=engine::pushLegacyRestored(engine::PushLegacyPart::TurnDecide20,engine::pushEnvironment());
+    // Detail restore's pass running without its aligned frame's buffers gets them with this build.
+    const PushDetailPass* slotFor=detail_&&!detail_->hasAlignedSlot()?detail_.get():nullptr;
+    // Round 3 (review 1 D4): what a rebuild with Turn assist on would have checked (EnhanceGraph::init, ensureDetail): the
+    // aligned input (and Detail restore's aligned frame) only while in-use memory stays within 85 % of the budget; past it
+    // D3D12 pages instead of failing. Otherwise it stays off with this graph (state 2), as Package 19's rebuild would.
+    {
+        uint64_t budget=0,usage=0;
+        const uint64_t need=uint64_t(pitch)*h+(slotFor?pushDetailMemoryBytes(w,h,pitch,true)-pushDetailMemoryBytes(w,h,pitch,false):0);
+        if(context_.videoMemoryInfo(budget,usage)&&!pushDetailFitsVideoMemory(budget,usage,need)){
+            turnFailed_=true;
+            veyra::log::warn("turn-assist",std::format("not created: it needs {} MiB of video memory and {} of {} MiB are in use (with it more than 85 % of the budget); frame generation runs without it",
+                need>>20,usage>>20,budget>>20));
+            return false;
+        }
+    }
+    // Made on a thread of its own: the pass's pipelines and buffers, the generator's aligned input and Detail restore's
+    // aligned frame (D3D12 creation is free-threaded; the task writes only what it makes: the pass, the backend's pending
+    // aligned input, the slot's buffers; dropTurnBuild waits for it before the graph lets the device or the backend go).
+    auto* backend=vfgBackend_.get();
+    try{
+        turnBuild_=std::async(std::launch::async,[device,w,h,format,pitch,serial,backend,slotFor]()->TurnBuild{
+            TurnBuild out;
+            auto pass=std::make_unique<PushTurnAssistPass>();
+            pass->serialDecide(serial);
+            if(!pass->initialize(device,w,h,format,pitch))return out;
+            out.alignedMade=backend->prepareAlignedInput();
+            if(slotFor)out.detailSlot=slotFor->makeAlignedSlot();
+            out.pass=std::move(pass);
+            return out;
+        });
+        turnBuildStart_=std::chrono::steady_clock::now();turnBuildPairs_=0;
+        veyra::log::info("turn-assist",std::format("making its passes and the generator's aligned input{} beside the engine (switched on while running); until they are ready each pair is generated without it",
+            slotFor?" (and Detail restore's aligned frame)":""));
+        return false;
+    }catch(...){
+        veyra::log::warn("turn-assist","no thread for making its passes beside the engine: made on the engine thread");
+    }
+    auto pass=std::make_unique<PushTurnAssistPass>();
+    pass->serialDecide(serial);
+    if(!pass->initialize(device,w,h,format,pitch)||!vfgBackend_->ensureAlignedInput()||!vfgBackend_->alignedBuffer()){
+        turnFailed_=true;
+        veyra::log::error("turn-assist",std::format("Turn assist unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+        return false;
+    }
+    std::array<ID3D12Resource*,kGeneratedPoolSlots> generated{};
+    for(size_t i=0;i<kGeneratedPoolSlots;++i)generated[i]=genFrame_[i].Get();
+    pass->createViews(device,generated.data(),unsigned(generated.size()));
+    turnAssist_=std::move(pass);
+    readTurnTestEnvironment();
+    return true;
 }
 // Package 19 stream "motion" (PushDetailPass.h): the pair's motion (with the pair's first generated frame), then this
 // frame's shifts and the transfer into the pass's own buffer, all in the list that copies the frame back. There is one
@@ -2285,6 +2497,7 @@ bool EnhanceGraph::restoreDetail(ID3D12GraphicsCommandList* list,unsigned parity
         const bool prepared=detail_->preparePair(list,a,b,parity,turnFrame,plan);
         gpuTimer_.mark(list,GpuStage::DetailPair,true);
         if(!prepared){gpuTimer_.mark(list,GpuStage::DetailFirst,true);return false;}
+        if(turnFrame&&detailAheadOn_)detailAheadParity_=parity;   // Package 20: the plain B's layer after the pair (process)
     }else if(!detail_->pairReady())return false;
     const bool timed=sub<=2;
     if(timed)gpuTimer_.mark(list,sub==1?GpuStage::Detail1:GpuStage::Detail2);
@@ -3459,6 +3672,9 @@ bool EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
 bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, FrameOutputs& out, uint64_t sourceFrameId, const ColorDescription* color, const HardwareSurfaceInput* hardwareSurface, bool retainReferences, const FgAdmission& admitFg, unsigned previewMultiplier, bool pausedResidualRefresh, const std::function<void()>& previewCheckpoint)
 {
     settleStreamChange();   // PushFPS experiment: a decoder picture held for a finished measurement is let go
+    pairSlackMs_=std::numeric_limits<double>::quiet_NaN();   // Package 20 stream "gpu": set by the admission of this pair, if any
+    detailAheadParity_=2;   // Package 20 round 2: set by this pair's Detail restore when its B is Turn assist's aligned copy
+    budgetChosePair_=false;   // Package 20 round 3: the budget chose for this pair (notRun when it is run predicted)
     retainReferences=retainReferences||desc_.exclusion.enabled;
     reset=reset||nrAutoResetPending_;nrAutoResetPending_=false;
     frameFlowValid_=false;
@@ -4972,23 +5188,60 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         vfgCapturedNow=true;vfgFlashLast_=sceneFlashNow_;
         // Package 19 stream "motion": the switch read once for the pair (passes made the first time it is on); a layer of
         // what this buffer held is no longer valid.
-        detailPair_=detailLive_&&runFg&&ensureDetail();
+        const bool detailReady=detailLive_&&runFg&&ensureDetail();
         if(detail_)detail_->captured(parity);
         // Stream "s13-turn" (off by default): the dominant shift between A and B as VFG's input buffers hold them (after
         // HUD Guard's pre-clean), and the aligned copy of B the generator reads for this pair. Both inside the VfgCapture
         // stage: gpu_vfgCapture shows their cost. Not for a pair that only records B, a reset pair (no valid A) or while
         // "Lower delay" may run the pair predicted (its passes read the unshifted buffers and ask for one frame alone).
         turnPair_=false;
-        if(turnAssist_){
+        const char* turnKept=nullptr;
+        // Package 20 stream "gpu", round 2: the live switch read once for the pair (its passes made beside the engine the
+        // first time it is on; until they are ready, and while it is off, the pair is generated exactly as without it).
+        const bool turnOn=turnLive_&&ensureTurnAssist();
+        if(turnAssist_&&turnOn){
             const bool lowerDelayPossible=predict_&&(requestedSchedule_==PushPairSchedule::OnePredicted||predictFromSwitch_||
                                                      engine::pushLowDelayShared().wanted.load(std::memory_order_relaxed));
             // Review 1 M1: a pair is offered only when every generated-frame texture has the pass's view, so each of its
             // frames can be put back (prepare checks the same; copyOutput fails loudly if a put-back is still refused).
             std::array<ID3D12Resource*,kGeneratedPoolSlots> views{};
             for(size_t i=0;i<kGeneratedPoolSlots;++i)views[i]=genFrame_[i].Get();
-            const char* kept=!runFg?"record-only":resetFg?"reset":lowerDelayPossible?"lower-delay":
-                             pushTurnAssistSessionOff().load(std::memory_order_relaxed)?"session-off":
-                             !turnAssist_->covers(views.data(),unsigned(views.size()))?"no-views":nullptr;
+            turnKept=!runFg?"record-only":resetFg?"reset":lowerDelayPossible?"lower-delay":
+                     pushTurnAssistSessionOff().load(std::memory_order_relaxed)?"session-off":
+                     !turnAssist_->covers(views.data(),unsigned(views.size()))?"no-views":nullptr;
+        }
+        // Package 20 stream "gpu", round 2 (pipeline/PushFeatureBudget.h): of what this pair could run, what it may run while
+        // the pairs keep their deadlines. A feature that sits the pair out records nothing of it: the pair is generated as
+        // with that feature switched off. Restoring part FeatureBudget20 (VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET): every pair.
+        budgetChoice_={true,true};
+        const bool turnWanted=turnOn&&!turnKept;
+        if(featureBudgetOn_&&runFg&&!resetFg&&(detailReady||turnWanted)){
+            noteBudgetTimings();
+            const double outputInterval=prevValid_&&ptsMs>prevPtsMs_?(ptsMs-prevPtsMs_)/double(std::max(2u,outputMultiplier)):0.0;
+            budgetChoice_=featureBudget_.choose(detailReady,turnWanted,pairSlackMs_,fgCalls,outputInterval);
+            budgetChosePair_=true;
+            budgetPairs_[size_t(featureBudget_.serial()%budgetPairs_.size())]={sourceFrameId,featureBudget_.serial()};
+            const std::int64_t budgetNowMs=steadyMs();
+            if(!budgetLogMs_||budgetNowMs-budgetLogMs_>=10000){
+                const bool firstLine=budgetLogMs_==0;budgetLogMs_=budgetNowMs;
+                const auto& counts=featureBudget_.counters();
+                veyra::log::info("feature-budget",std::format("detailRan={} detailAside={} turnRan={} turnAside={} steppedAside={} cameBack={} tightMargins={} tightTails={} tightSlacks={} aside={} hold={} holdScale={} detailCostMs={:.2f} detailTailCostMs={:.2f} turnCostMs={:.2f} detailAhead={} detailAheadDropped={} detailAheadNoSlot={} lateArrivals={}{}",
+                    counts.ran[0],counts.aside[0],counts.ran[1],counts.aside[1],counts.steppedAside,counts.cameBack,counts.tightMargins,counts.tightTails,counts.tightSlacks,
+                    featureBudget_.aside(),featureBudget_.hold(),featureBudget_.holdScale(),
+                    featureBudget_.cost(PushFeature::Detail),featureBudget_.tailCost(PushFeature::Detail),featureBudget_.cost(PushFeature::Turn),
+                    detail_?detail_->aheadMade():0,detail_?detail_->aheadDropped():0,detailAheadNoSlot_,counts.lateArrivals,
+                    firstLine?" (Package 20: Detail restore, then Turn assist, sit a pair out while its frames would not keep their deadlines: ready < 1 ms before "
+                          "the deadline, the tail from the first to the last generated frame within 1 ms of their spacing, or no slack left in admission's model; "
+                          "back one at a time after at least 60 pairs (doubled after a quick failure) with room for its measured cost; Ran / Aside: pairs that "
+                          "wanted it and ran it / sat it out, session totals; VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET = 1: every pair runs them; detailAhead: "
+                          "real frames whose Detail restore layer was made after a Turn assist pair instead of in front of the next pair's first frame, "
+                          "Dropped: not used (another HUD plan by then), NoSlot: not made (no free command list; made by the next pair); lateArrivals: "
+                          "pairs whose slack stayed negative without the features' cost (arrived late): run without Detail restore, nothing steps aside)":""));
+            }
+        }
+        detailPair_=detailReady&&budgetChoice_.detail;
+        if(turnAssist_){
+            const char* kept=!turnOn?"switched-off":turnKept?turnKept:!budgetChoice_.turn?"budget":nullptr;
             if(kept)turnAssist_->notOffered(parity,kept);
             else if(turnAssist_->prepare(list,parity,vfgBackend_->inputBuffer(1-parity),vfgBackend_->inputBuffer(parity),vfgBackend_->alignedBuffer(),true))turnPair_=true;
             else turnAssist_->notOffered(parity,"failed");
@@ -5163,6 +5416,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         // Stream "s12-hud": a pair whose VFG input was cleaned is never predicted (P and its HUD Lock copy read that input).
         predictPair=lastPredictRefusal_==PushPredictRefusal::Ok&&runFg&&fgCalls==2&&fgCreated()&&!hudGuardCleanedPair_;
         if(predictPair)lastPredictWorkMs_=steadyMs();
+        // Package 20 round 3 (review 1 D8): a predicted pair runs neither Detail restore nor Turn assist: its margins and
+        // times are not theirs.
+        if(predictPair&&budgetChosePair_)featureBudget_.notRun(featureBudget_.serial());
     }
     if(predictPair){
         // I(2/3), B, P (docs/drafts/PREDICT_GPU.md section 3). I: VFG FrameIndex 2 of FrameMultiplier 3, exactly the
@@ -5498,6 +5754,31 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         realWait.predictedPair=predictPair&&!predictCheckThisPair;   // Package 16: B never waits for P (a test-only checked pair excepted)
         realPresentFences_[parity]=pushRealPresentFence(realWait);
         if(realPresentFences_[parity]!=uploadFences_[parity])++metrics_.realPresentOwnFence;
+    }
+    // Package 20 stream "gpu", round 2 (PushLegacy.h DetailAhead20, PushDetailPass::prepareAhead): after a pair whose B was
+    // Turn assist's aligned copy, the plain B's pyramid and layer (the next pair's A) in a list of their own, after every
+    // fence what this pair shows waits for (above): the next pair reuses them instead of making them in front of its first
+    // generated frame. The plan is the one the next pair will read (learnHud wrote it above; nothing else writes it before
+    // the next pair), and preparePair uses them only with that plan, so every output word is Package 19's. Only when the
+    // ring's next slot is free (never a CPU wait); otherwise the next pair makes them as before.
+    if(detailAheadParity_<2){
+        const unsigned aheadParity=detailAheadParity_;detailAheadParity_=2;
+        ID3D12Resource* aheadB=vfgBackend_?vfgBackend_->inputBuffer(aheadParity):nullptr;
+        if(detail_&&aheadB&&detail_->needsAhead(aheadParity)){
+            if(!ring_.nextSlotFree())++detailAheadNoSlot_;
+            else{
+                uint32_t aheadSlot=0;Status aheadStatus=Status::Ok;
+                // Round 3 (review 1 D10): optional work after every fence the pair's frames wait for: a list that cannot be had is
+                // counted and the next pair makes the layer, as Package 19 (a submission that fails is a device fault and fails
+                // the pair, as every other submission does).
+                if(auto* aheadList=ring_.acquireNext(aheadSlot,aheadStatus)){
+                    ID3D12Resource* aheadPlan=hudFast_&&hudFast_->planned()?hudFast_->planTexture():nullptr;
+                    if(aheadPlan)tracker_.transition(aheadList,aheadPlan,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    (void)detail_->prepareAhead(aheadList,aheadB,aheadParity,aheadPlan);
+                    if(!submitGraph(aheadSlot))return false;
+                }else ++detailAheadNoSlot_;
+            }
+        }
     }
 
     prevPtsMs_ = ptsMs;
@@ -5860,6 +6141,8 @@ ID3D12Resource* EnhanceGraph::generatedFrameResource(uint32_t slot) const
 // ---------------------------------------------------------------------------
 void EnhanceGraph::shutdown()
 {
+    dropDetailBuild();   // Package 20 stream "gpu": a Detail restore pass being made beside the engine is finished and dropped first
+    dropTurnBuild();     // Package 20 stream "gpu", round 2: as a Turn assist pass being made
     // Its own list and fence: wait for it (bounded) before the decoder picture it reads is let go.
     // A list still running after that wait keeps its GPU objects and its picture: both are left
     // alone (leaked) instead of released under it.

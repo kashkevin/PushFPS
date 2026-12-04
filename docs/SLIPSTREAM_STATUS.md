@@ -12,6 +12,34 @@ has no graphics card (software renderer), no PS5 and no screen to measure (see "
 in the other documents that come from Linux models and simulators are models. Software timestamps are
 not proof of input-to-photon latency: only a camera or a light sensor on the screen is.
 
+## Package 20 (4 December 2026): smoothness first: duplicate removal after game repeats, focus ride-through, Detail restore / Turn assist within the deadlines
+
+From the owner's Package 19 session of 3 December, 20:04-21:08 ET (MEASURED by software timers): 96 s under 60 FPS = 69 s
+duplicate removal + the game's own repeated frames (the next picture dated a whole sample early, anchor +-33 ms, pairs
+offered with past deadlines and skipped, learned phase 18 -> 85 ms, callback->present P95 up to 102 ms: "delay up, 30
+FPS"), 16 s settings changes rebuilding the graph (real frames only: "delay down, 30 FPS"), 9 s capture freezes; Turn
+assist + Detail restore at Medium: fgBatch P99 16.1 ms (max 18.2; 8.3 without), fg1 P50 8.7 ms (3.7 without); Smooth
+frame pacing was off (display sync Automatic) for ~3 400 s; 21 scene resets (strong whole-picture changes, one pair
+each); GPU scheduling priority High ([gpu-priority] requested=4 actual=4) in front and behind. **Nothing new in Package 20
+has run on a gaming PC or a real graphics card.** TESTED = unit tests, WARP GPU tests and engine runs on GitHub's Windows
+machine; SIMULATED = our scheduling code with made-up or fitted timings on Linux.
+
+| Part | Default | Evidence | Undo | Hardware-verified |
+|---|---|---|---|---|
+| Duplicate removal: after the game's own repeat the next picture keeps its sample time on a <=33.4 Hz card (or counts the skipped frames at the card's own rate); `[content-dedup] gameSkips` | on (with duplicate removal) | unit (repeats 1-15/s: early-dated pictures 261/291 -> 0, anchor steps -> 0); engine run on WARP | `VEYRA_TEST_RP_LEGACY_DEDUP_REPEAT` | no |
+| Wide pairs: a pair across a skipped game frame goes out on a one-period pair's slots, judged by them, never Smoothness trouble; `[live-fg-admission] widePairs / wideRejected / pastDeadlineRejected` | on | unit; WARP engine run (repeats 1-15/s): past-deadline rejections 47 -> 1, rejected 101 -> 4, step-downs 1 -> 0, 1.94 generated per real at 3X; open: real-frame readout +14 ms in the 15/s block on WARP (check not loosened) | `VEYRA_TEST_RP_LEGACY_WIDE_PAIR` | no |
+| Smoothness mode: past-deadline rejections are not GPU trouble; 60 s before a step back up (was 10 s) | on | unit | `VEYRA_TEST_RP_LEGACY_SMOOTH_TROUBLE` | no |
+| Focus ride-through: a real frame that waited > max(20 ms, 1.5 refreshes x sync interval) for display capacity while the next pair is ready gives way to it; `[ride-through]` | on | unit (model: stale bursts after 42/60 losses -> 0); WARP engine run with injected 50-70 ms losses: bursts 4/5 -> 1/5, first picture 71 -> 41 ms old | `VEYRA_TEST_RP_LEGACY_RIDE_THROUGH` | no |
+| Late spread: a late first generated frame's lateness spread over its pair where the refresh follows the frames; `[late-spread]` | on | unit; SIMULATED on his timing: grid 93.8 -> 96.3 %, P1 interval 9.55 -> 10.20 ms | `VEYRA_TEST_RP_LEGACY_LATE_SPREAD` | no |
+| Per-pair budget: Detail restore, then Turn assist, sit out pairs that would miss their deadline (holds with back-off, one at a time back); `[feature-budget]` | on | unit (review's sequences: on/off changes 131 -> 19 per 6000 pairs, Turn assist evictions 3744 -> 0); SIMULATED share from his measured admission samples: Detail restore ~77 % of pairs at Medium with both on (~89 % Low) | `VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET` | no |
+| Turn assist switched live (no graph rebuild), its inputs made on the build thread, video-memory check | on | unit, WARP end to end (no rebuild at the switch) | `VEYRA_TEST_RP_LEGACY_TURN_LIVE` | no |
+| Detail restore cost: one blur per real frame, field in 3 dispatches (was 6), next pair's layer after a Turn assist pair, passes made beside the engine (no 421.6 ms first-enable freeze, MEASURED in P19); Turn assist's decision on 64 threads | on | WARP equal to the CPU reference / word for word; ESTIMATE about 1-2 ms less per pair in turns | `VEYRA_TEST_RP_LEGACY_DETAIL_WORDS`, `_DETAIL_FUSE`, `_DETAIL_AHEAD`, `_DETAIL_CREATE`, `_TURN_DECIDE` | no |
+| Composed hold as default behind | NOT changed (stays OFF): SIMULATED even holds 68 -> 99.8 % but +2.8 ms per frame | unit (model) | - | no |
+
+All parts at once: `VEYRA_TEST_RP_LEGACY_PACKAGE19 = 1` (implied by the earlier masters). Review: the Detail restore /
+Turn assist changes were reviewed independently (2 must-fix faults in the budget, repaired with tests, not re-reviewed);
+the timing changes were checked by their own tests and engine runs only (usage limit).
+
 ## Package 19 (3 December 2026): one accurate crosshair, detail restore (opt-in), calmer capture freezes, evidence to find their cause
 
 From the owner's Package 18 sessions (MEASURED by software timers, 4 h log and 48 full-resolution crop groups):

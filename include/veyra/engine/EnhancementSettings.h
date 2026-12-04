@@ -3,6 +3,7 @@
 #include "veyra/engine/HdrOutputTuning.h"
 #include <cmath>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -13,6 +14,15 @@
 #include "veyra/engine/BeautySettings.h"
 #include "veyra/engine/PushLowDelay.h"
 namespace veyra::engine {
+
+// Package 20 stream "gpu", round 2: Turn assist is switched live like Detail restore (the graph makes its passes the first
+// time it is on and keeps them; off records nothing): it is left out of the configuration comparisons below, so switching
+// it neither rebuilds the graph nor starts a new revision. Set once at start from the restoring part
+// VEYRA_TEST_RP_LEGACY_TURN_LIVE (EngineController's constructor: false = Package 19, a switch rebuilds the graph).
+inline std::atomic<bool>& turnAssistLiveSwitch() {
+    static std::atomic<bool> live{true};
+    return live;
+}
 inline constexpr uint32_t kMaxColorInstances = 6;
 inline constexpr uint32_t kMaxNrInstances = 4;
 // Anti-flicker route for the NR temporal pass. The tiers come from Magpie's
@@ -595,6 +605,7 @@ struct EnhancementSettings {
         active.captureFlipVertical=target.captureFlipVertical;active.exportBitrateMbps=target.exportBitrateMbps;
         active.fgAdaptive=target.fgAdaptive;active.pacingRepair=target.pacingRepair;
         active.detailRestore=target.detailRestore;   // Package 19 "motion": read per pair by the graph (EnhanceGraph::setDetailRestore)
+        if(turnAssistLiveSwitch().load(std::memory_order_relaxed))active.turnAssist=target.turnAssist;   // Package 20: EnhanceGraph::setTurnAssist
         active.clean=target.clean;
         active.lowDelay=target.lowDelay;   // never a live parameter: a graph-shape change or nothing (sameVideoConfiguration)
         return active==target;
@@ -615,6 +626,8 @@ struct EnhancementSettings {
         video.pacingRepair=target.pacingRepair;
         // Package 19 "motion" Detail restore: switched live, the graph makes its passes the first time it is on and keeps them.
         video.detailRestore=target.detailRestore;
+        // Package 20 stream "gpu": Turn assist too (turnAssistLiveSwitch above).
+        if(turnAssistLiveSwitch().load(std::memory_order_relaxed))video.turnAssist=target.turnAssist;
         // PushFPS restoration: the strength is read live; only on/off needs another graph.
         if((video.clean>0)==(target.clean>0))video.clean=target.clean;
         // Package 15 "Lower delay": another graph only where the predicted-frame pass would exist (VFG at 3X).

@@ -886,3 +886,118 @@ TEST(frame_probe_motion_floor_follows_the_noise) {
     CHECK(s.groups == 60 && s.motionGroups == 0 && s.stillGroups == 60 && s.generated == 0);
     CHECK(s.motionFloor >= PushFrameProbe::kMotionFloor);
 }
+
+// Package 20 (stream "s15-time"): the per-frame delay after the schedule ([cadence] frameDelay*), the measure the Package 19
+// review asked for so that the composed hold can be judged frame by frame (PushComposedHold.h).
+TEST(onscreen_frame_delay_dates_the_vblank_against_the_deadline) {
+    using C = veyra::engine::PushOnScreenCadence;
+    const double p = 1000.0 / 179.952;
+    // Shown at refresh 100; the reading says refresh 102 happened at 1015.0 ms: refresh 100 was at 1015 - 2 p.
+    CHECK(std::abs(C::vblankMinusDeadlineMs(1000.0, 100, 102, 1015.0, p) - (1015.0 - 2 * p - 1000.0)) < 1e-9);
+    // Signed: a frame shown before its deadline (the phase lock presents early) has a negative delay.
+    CHECK(std::abs(C::vblankMinusDeadlineMs(1010.0, 100, 100, 1007.0, p) - (-3.0)) < 1e-9);
+    // Refused, as [display-latency] refuses them: a sync count behind the present, more than 16 refreshes back, no deadline,
+    // no sync time, no period, absurd values.
+    CHECK(C::vblankMinusDeadlineMs(1000.0, 102, 100, 1015.0, p) == C::kNoDelay);
+    CHECK(C::vblankMinusDeadlineMs(1000.0, 100, 117, 1100.0, p) == C::kNoDelay);
+    CHECK(C::vblankMinusDeadlineMs(-1.0, 100, 101, 1015.0, p) == C::kNoDelay);
+    CHECK(C::vblankMinusDeadlineMs(1000.0, 100, 101, 0.0, p) == C::kNoDelay);
+    CHECK(C::vblankMinusDeadlineMs(1000.0, 100, 101, 1015.0, 0.0) == C::kNoDelay);
+    CHECK(C::vblankMinusDeadlineMs(1000.0, 100, 101, 3000.0, p) == C::kNoDelay);
+
+    // A window: presents 1..8 every 11.11 ms with deadlines 0.5 ms before each call; each is named once, shown at these
+    // refreshes, with the reading's sync count one refresh later. Refresh r happens at 900 + r x p.
+    C c;
+    const std::uint32_t refresh[] = {100, 102, 104, 107, 108, 110, 112, 114};
+    const auto vblank = [&](std::uint32_t r) { return 900.0 + double(r) * p; };
+    double t = vblank(99) - 2.0, sum = 0;
+    std::vector<double> want;
+    for (std::uint32_t id = 1; id <= 8; ++id) {
+        const double deadline = t - 0.5;
+        c.presented(id, id % 3 != 0, t, vblank(refresh[id - 1] - 1), p, id == 5 ? -1.0 : deadline);   // id 5: not a paced frame
+        c.statistics(id, refresh[id - 1], refresh[id - 1] + 1, vblank(refresh[id - 1] + 1));
+        if (id != 5) { want.push_back(vblank(refresh[id - 1]) - deadline); sum += want.back(); }
+        t += 11.11;
+    }
+    auto s = c.take(t + 10000.0);
+    CHECK(s.frameDelaySamples == 7);
+    CHECK(std::abs(s.frameDelayMeanMs - sum / 7) < 1e-9);
+    std::sort(want.begin(), want.end());
+    CHECK(std::abs(s.frameDelayP50Ms - want[3]) < 1e-9 && std::abs(s.frameDelayP95Ms - want[6]) < 1e-9);
+    // Named twice: dated once (the first naming only).
+    C d;
+    d.presented(1, false, 1000.0, 999.0, p, 999.5);
+    d.statistics(1, 100, 101, vblank(101));
+    d.presented(2, true, 1011.1, 1010.0, p, 1010.6);
+    d.statistics(1, 100, 102, vblank(102));   // still frame 1 shown: nothing new
+    s = d.take(20000.0);
+    CHECK(s.frameDelaySamples == 1);
+    // The line: signed values, "none" without a dated frame.
+    veyra::engine::PushCadenceContext ctx;
+    C e;
+    e.presented(1, false, 1000.0, 999.0, p, 1010.0);
+    e.statistics(1, 100, 100, 1007.0);
+    std::string line = veyra::engine::formatPushCadence(e.take(20000.0), ctx);
+    CHECK(onscreen_tests::field(line, "frameDelayMeanMs") == "-3.000" && onscreen_tests::field(line, "frameDelaySamples") == "1");
+    line = veyra::engine::formatPushCadence(C{}.take(20000.0), ctx);
+    CHECK(onscreen_tests::field(line, "frameDelayMeanMs") == "none" && onscreen_tests::field(line, "frameDelaySamples") == "0");
+}
+
+TEST(onscreen_frame_delay_needs_a_running_refresh_clock) {
+    // Variable refresh / independent flip: the sync count stands still while time passes. Nothing is dated then.
+    using C = veyra::engine::PushOnScreenCadence;
+    const double p = 1000.0 / 179.952;
+    C c;
+    double t = 1000.0;
+    c.presented(1, false, t, t - 1, p, t - 0.5);
+    c.statistics(1, 100, 100, t + 1.0);
+    for (std::uint32_t id = 2; id <= 6; ++id) {
+        t += 11.11;
+        c.presented(id, true, t, t - 1, p, t - 0.5);
+        c.statistics(id, 100 + id, 100, t + 1.0);   // the sync count still 100 although refreshes passed
+    }
+    const auto s = c.take(t + 10000.0);
+    CHECK(c.clockStillNow());
+    CHECK(s.frameDelaySamples == 1);   // only the first, read before the clock was seen standing
+}
+
+TEST(onscreen_frame_delay_matches_the_composed_desktop_frame_by_frame) {
+    // SIMULATED (the desktop model above, fitted to his Package 16 phase bins; not Windows): 90 FPS on 179.952 Hz, each frame
+    // presented at its deadline (+ his jitter), statistics read before every Present as DXGI reports them (the newest shown
+    // present, its first vblank, the newest vblank and its time). The window's per-frame delay must equal the true vblank -
+    // deadline of the frames it dated, and date most of them.
+    using C = veyra::engine::PushOnScreenCadence;
+    onscreen_tests::Desktop desk;
+    onscreen_tests::Lcg noise{4242};
+    C c;
+    const double interval = 1000.0 / 29.97 / 3;
+    std::vector<std::int64_t> shown;
+    std::vector<double> deadlines;
+    std::int64_t previous = -1000;
+    double trueSum = 0;
+    for (std::uint32_t i = 0; i < 900; ++i) {
+        const double deadline = 20.0 + double(i) * interval;
+        const double call = deadline + (noise.next() < 0.03 ? 1.0 + 1.5 * noise.next() : 0.05 * noise.next());
+        // The reading before this Present: the newest present already on screen at the call time.
+        const auto sync = std::int64_t(std::floor((call - desk.startMs) / desk.periodMs));
+        std::int64_t newest = -1;
+        for (std::int64_t k = std::int64_t(shown.size()) - 1; k >= 0 && k >= std::int64_t(shown.size()) - 8; --k)
+            if (shown[std::size_t(k)] <= sync) { newest = k; break; }
+        if (newest >= 0)
+            c.statistics(std::uint32_t(newest + 1), std::uint32_t(shown[std::size_t(newest)]), std::uint32_t(sync), desk.vblank(sync));
+        const auto at = desk.land(call, previous);
+        previous = at;
+        shown.push_back(at);
+        deadlines.push_back(deadline);
+        trueSum += desk.vblank(at) - deadline;
+        const auto last = std::int64_t(std::floor((call - desk.startMs) / desk.periodMs));
+        c.presented(i + 1, i % 3 != 0, call, desk.vblank(last), desk.periodMs, deadline);
+    }
+    const auto s = c.take(20000.0);
+    CHECK(s.frameDelaySamples >= 450);   // most frames dated with one reading per Present
+    const double trueMean = trueSum / double(shown.size());
+    CHECK(std::abs(s.frameDelayMeanMs - trueMean) < 1.0);   // the dated subset is close to all frames
+    CHECK(s.frameDelayP50Ms > 0 && s.frameDelayP95Ms >= s.frameDelayP50Ms);
+    std::printf("SIMULATED composed desktop: frameDelay mean %.2f (all frames %.2f) P50 %.2f P95 %.2f ms, %llu of 900 dated\n",
+                s.frameDelayMeanMs, trueMean, s.frameDelayP50Ms, s.frameDelayP95Ms, static_cast<unsigned long long>(s.frameDelaySamples));
+}

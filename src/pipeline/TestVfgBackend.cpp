@@ -8,6 +8,7 @@
 #include "veyra/Log.h"
 #include <Windows.h>
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -51,6 +52,8 @@ struct TestVfgBackend::Impl {
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,2> inputs;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,kOutputs> outputs;
     Microsoft::WRL::ComPtr<ID3D12Resource> alignedInput;   // stream "s13-turn": as VfgBackend's
+    Microsoft::WRL::ComPtr<ID3D12Resource> alignedPending,cutReadbackPending;   // round 3: as VfgBackend's
+    const uint32_t* cutCountsPending=nullptr;
     // VEYRA_TEST_FAKE_VFG_MOTION_LIMIT (0: the plain blend): the pixels of horizontal motion the stand-in follows.
     unsigned motionLimit=0;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> motionRoot;
@@ -125,6 +128,18 @@ struct TestVfgBackend::Impl {
         desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if(uav)desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         return hr(context->device()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&resource)),"Create buffer");
+    }
+    // As VfgBackend::Impl::makeCutReadback: the cut count's four read-back slots (evidence; never waited for).
+    void makeCutReadback(){makeCutReadbackInto(cutReadback,cutCounts);}
+    void makeCutReadbackInto(Microsoft::WRL::ComPtr<ID3D12Resource>& readback,const uint32_t*& counts){
+        D3D12_HEAP_PROPERTIES readHeap{};readHeap.Type=D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC readDesc{};readDesc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;readDesc.Width=16;readDesc.Height=1;
+        readDesc.DepthOrArraySize=1;readDesc.MipLevels=1;readDesc.SampleDesc.Count=1;readDesc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if(SUCCEEDED(context->device()->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&readDesc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)))){
+            void* mapped=nullptr;
+            if(SUCCEEDED(readback->Map(0,nullptr,&mapped))&&mapped)counts=static_cast<const uint32_t*>(mapped);
+            else{readback.Reset();counts=nullptr;}
+        }
     }
     // As VfgBackend::Impl::recordShotChangeTest: the same shader, constants and states.
     void recordShotChangeTest(ID3D12GraphicsCommandList* list,unsigned parity,bool compare,unsigned sceneFlags){
@@ -313,16 +328,7 @@ bool TestVfgBackend::initialize(gfx::D3D12DeviceContext& context,unsigned width,
            !p.buffer(p.cutResults,kShotChangeBytes,true))return false;
         p.cutState=D3D12_RESOURCE_STATE_COMMON;
     }
-    if(p.gpuShotChange&&alignedInput){   // as VfgBackend: the cut count is read back only with Turn assist on (review 1 S2)
-        D3D12_HEAP_PROPERTIES readHeap{};readHeap.Type=D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC readDesc{};readDesc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;readDesc.Width=16;readDesc.Height=1;
-        readDesc.DepthOrArraySize=1;readDesc.MipLevels=1;readDesc.SampleDesc.Count=1;readDesc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if(SUCCEEDED(device->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&readDesc,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&p.cutReadback)))){
-            void* mapped=nullptr;
-            if(SUCCEEDED(p.cutReadback->Map(0,nullptr,&mapped))&&mapped)p.cutCounts=static_cast<const uint32_t*>(mapped);
-            else p.cutReadback.Reset();
-        }
-    }
+    if(p.gpuShotChange&&alignedInput)p.makeCutReadback();   // as VfgBackend: the cut count is read back only with Turn assist on (review 1 S2)
     try{p.worker=std::thread([&p]{p.work();});}
     catch(...){log::error("vfg","TEST-ONLY fake VFG: worker creation failed");return false;}
     p.ready=true;
@@ -392,6 +398,33 @@ ID3D12Resource* TestVfgBackend::outputBuffer(unsigned slot)const{
     return impl_->ready&&slot<2*(impl_->maxMultiplier-1)?impl_->outputs[slot].Get():nullptr;
 }
 ID3D12Resource* TestVfgBackend::alignedBuffer()const{return impl_->ready?impl_->alignedInput.Get():nullptr;}
+bool TestVfgBackend::ensureAlignedInput(){
+    auto& p=*impl_;
+    if(!p.ready)return false;
+    if(p.alignedInput)return true;
+    if(!p.buffer(p.alignedInput,p.bytes,true)){p.alignedInput.Reset();return false;}
+    if(p.gpuShotChange&&!p.cutReadback)p.makeCutReadback();
+    log::info("vfg",std::format("TEST-ONLY fake VFG: aligned input buffer created while running (turn assist switched on): {} bytes",p.bytes));
+    return true;
+}
+bool TestVfgBackend::prepareAlignedInput(){
+    auto& p=*impl_;
+    if(!p.ready||p.alignedPending)return p.alignedPending!=nullptr;
+    if(!p.buffer(p.alignedPending,p.bytes,true)){p.alignedPending.Reset();return false;}
+    if(p.gpuShotChange)p.makeCutReadbackInto(p.cutReadbackPending,p.cutCountsPending);
+    return true;
+}
+bool TestVfgBackend::adoptAlignedInput(){
+    auto& p=*impl_;
+    if(!p.ready)return false;
+    if(p.alignedInput)return true;
+    if(!p.alignedPending)return false;
+    p.alignedInput=std::move(p.alignedPending);
+    if(!p.cutReadback&&p.cutReadbackPending){p.cutReadback=std::move(p.cutReadbackPending);p.cutCounts=p.cutCountsPending;}
+    p.cutReadbackPending.Reset();p.cutCountsPending=nullptr;
+    log::info("vfg",std::format("TEST-ONLY fake VFG: aligned input buffer taken (made beside the engine when turn assist was switched on): {} bytes",p.bytes));
+    return true;
+}
 uint64_t TestVfgBackend::gpuShotChangeCuts()const{
     const auto* counts=impl_->cutCounts;if(!counts)return 0;
     return std::max(std::max(counts[0],counts[1]),std::max(counts[2],counts[3]));

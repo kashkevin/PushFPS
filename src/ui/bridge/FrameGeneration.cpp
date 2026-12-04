@@ -286,8 +286,9 @@ void QmlPlayerBridge::setHudLock(bool value) {
     if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "HUD lock not saved");
     emit settingsChanged();
 }
-// Stream "s13-turn" Turn assist: a third generator input and its passes in the graph, so switching it with NVIDIA VFG
-// rebuilds the graph. Off unless the preference turnAssist is true.
+// Stream "s13-turn" Turn assist: a third generator input and its passes in the graph. Since Package 20 (stream "gpu") the
+// graph switches it live, like Detail restore (made the first time it is on, kept; VEYRA_TEST_RP_LEGACY_TURN_LIVE=1: a
+// switch with NVIDIA VFG rebuilds the graph as before). Off unless the preference turnAssist is true.
 bool QmlPlayerBridge::turnAssist() const { return settings().turnAssist; }
 void QmlPlayerBridge::setTurnAssist(bool value) {
     auto s = settings();

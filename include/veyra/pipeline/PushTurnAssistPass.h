@@ -73,6 +73,11 @@ public:
     uint64_t refused() const { return refusedTotal_; }
     // TEST ONLY (VEYRA_TEST_TURN_FORCE_REFUSE): the next write() refuses as if its conditions did not hold.
     void refuseNextWrite() { refuseNext_ = true; }
+    // Package 20 stream "gpu": the estimate's last stage (the vote and the decision) runs on the 64 threads of its group, the
+    // bands' votes in parallel, every header word as before; true restores Package 19's single thread (restoring part
+    // VEYRA_TEST_RP_LEGACY_TURN_DECIDE, PushLegacy.h; the WARP test compares the two word for word).
+    void serialDecide(bool on) { serialDecide_ = on; }
+    bool serialDecide() const { return serialDecide_; }
     const PushTurnGeometry& geometry() const { return geometry_; }
     const PushTurnParams& params() const { return params_; }
     ID3D12Resource* state() const { return state_.Get(); }
@@ -102,6 +107,7 @@ private:
     bool forgetEngaged_ = false;     // a pair was not offered since the last prepare: the engaged word starts cleared
     uint64_t refusedTotal_ = 0;
     bool refuseNext_ = false;
+    bool serialDecide_ = false;
     static constexpr unsigned kReadbackSlots = 8;
     static constexpr UINT kHeaderBytes = kPushTurnHeaderUsed * 4;
     std::array<uint64_t, kReadbackSlots> slotFence_{};
@@ -110,7 +116,7 @@ private:
     std::array<uint32_t, kPushTurnHeaderUsed> lastHeader_{};
     PushTurnWindow window_;
     uint64_t preparedTotal_ = 0, writtenTotal_ = 0, assistedTotal_ = 0, preparedWindow_ = 0, writtenWindow_ = 0;
-    std::array<std::pair<const char*, uint32_t>, 6> notOffered_{};
+    std::array<std::pair<const char*, uint32_t>, 8> notOffered_{};   // Package 20: + "budget", "switched-off" (8 reasons)
     int64_t lastReportMs_ = 0;
 };
 

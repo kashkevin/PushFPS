@@ -8,6 +8,10 @@
 //   stage 3  per tile: the best 1/16-size candidate charged for its distance from the common motion, refined at 1/4 size
 //            (+-refineRange), the parabola's quarter-pixel step -> the tile's vector in whole pixels
 //   stage 4  per tile (one thread): the component-wise median of the valid vectors of its 3 x 3 neighbourhood
+//   stage 5  (Package 20 stream "gpu": stages 2 and 3 in one dispatch) stage 3, each group first finding the common motion
+//            from the histograms itself, exactly as stage 2 (group 0 also stores it); stage 4 then runs inside the
+//            refinement (PushDetailRefine.hlsl mode 1), which also clears the header for the next pair, so stage 0 runs
+//            only when the header is not known to be clear (PushDetailPass::preparePair).
 // Field layout (bytes): 0 histogram x [32], 128 histogram y [32], 256 count, 260 common x, 264 common y, 268 common valid;
 // 512 + 16 t: the tile's vector (x, y, valid); 512 + 16 tiles + 16 t: the smoothed vector.
 cbuffer Constants : register(b0)
@@ -39,6 +43,8 @@ groupshared uint gsA[576];        // A's window (8 x 8 at 1/16, 24 x 24 at 1/4)
 groupshared uint gsB[1024];       // B's region (up to 32 x 32)
 groupshared uint gsKeys[64];      // the refine stage's keys by candidate
 groupshared uint gsBest;
+groupshared int gsCommon[3];      // stage 5: the common motion (x, y, valid) as stage 2 finds it
+groupshared uint gsHistogram[65]; // stage 5: the histograms x [0, 32), y [32, 64) and the count [64], read once by the group
 
 uint keyOf(uint cost, uint count, uint index)
 {
@@ -123,6 +129,24 @@ uint neighbourAt(int tx, int ty, int q)
     const uint at = kVectors + uint(y * int(gx) + x) * 16;
     return field.Load(at + 8) != 0 ? at : 0u;
 }
+// Stage 2's rule on the group's copy of the histograms (gsHistogram): the lower middle (count n, element (n - 1) / 2), as
+// (x, y, valid).
+int3 commonMotion(int r16, int side16)
+{
+    const uint n = gsHistogram[64];
+    if (n == 0) return int3(0, 0, 0);
+    const uint k = (n - 1) / 2;
+    int cxv = 0, cyv = 0;
+    uint seenX = 0, seenY = 0;
+    bool foundX = false, foundY = false;
+    for (int v = 0; v < side16; ++v) {
+        seenX += gsHistogram[v];
+        seenY += gsHistogram[32 + v];
+        if (!foundX && seenX > k) { cxv = v - r16; foundX = true; }
+        if (!foundY && seenY > k) { cyv = v - r16; foundY = true; }
+    }
+    return int3(cxv, cyv, 1);
+}
 // The lower middle of the valid neighbours' component c (0 x, 1 y): the value with at most `want` smaller values and
 // more than `want` values not larger, as sorting would pick element want = (n - 1) / 2.
 int lowerMedian(int tx, int ty, uint component, uint want)
@@ -155,13 +179,28 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint3 id : 
         return;
     }
     const int r16 = int(coarseRange), side16 = 2 * r16 + 1;
-    if (stage == 1 || stage == 3) {
+    if (stage == 1 || stage == 3 || stage == 5) {
         const uint t = group.x;
         if (t >= tiles) return;
         const int tx = int(t % gx), ty = int(t / gx);
         const int cx16 = tx * 4, cy16 = ty * 4;
-        const bool charge = stage == 3 && field.Load(268) != 0;
-        const int commonX = int(field.Load(260)), commonY = int(field.Load(264));
+        // Stage 5: the common motion found here from the histograms (stage 1's, complete), as stage 2 would store it.
+        if (stage == 5) {
+            if (local < 32) { gsHistogram[local] = field.Load(local * 4); gsHistogram[32 + local] = field.Load(128 + local * 4); }
+            if (local == 0) gsHistogram[64] = field.Load(256);
+            GroupMemoryBarrierWithGroupSync();
+            if (local == 0) {
+                const int3 found = commonMotion(r16, side16);
+                gsCommon[0] = found.x; gsCommon[1] = found.y; gsCommon[2] = found.z;
+                if (t == 0) {
+                    if (found.z != 0) { field.Store(260, uint(found.x)); field.Store(264, uint(found.y)); }
+                    field.Store(268, uint(found.z));
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        const bool charge = stage == 5 ? gsCommon[2] != 0 : stage == 3 && field.Load(268) != 0;
+        const int commonX = stage == 5 ? gsCommon[0] : int(field.Load(260)), commonY = stage == 5 ? gsCommon[1] : int(field.Load(264));
         searchLevel(base16, base16, int(w16), int(h16), cx16 - 2, cy16 - 2, cx16 + 6, cy16 + 6, 0, 0, r16, false, charge, commonX, commonY, local);
         const uint best = gsBest;
         if (stage == 1) {

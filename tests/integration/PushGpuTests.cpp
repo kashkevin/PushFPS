@@ -94,6 +94,7 @@
 #include <thread>
 #include <type_traits>
 #include <format>
+#include <future>
 #include <functional>
 #include <vector>
 
@@ -3102,6 +3103,39 @@ void testTurnAssist(Gpu& gpu, bool tenBit) {
             }
         }
     }
+    // Package 20 stream "gpu": the estimate's decision on its group's 64 threads (the bands' votes in parallel) equals
+    // Package 19's single thread (VEYRA_TEST_RP_LEGACY_TURN_DECIDE), every header word but the pair count, for an assisted
+    // pair and for each reason a pair is not; both runs of a pair start from the same state (engaged cleared).
+    {
+        struct Case { const char* name; std::vector<uint32_t> a, b; };
+        const Case cases[] = {
+            {"pan 36 px", still, picture(36, 0)},
+            {"pan with a tilt", still, picture(-24, 12)},
+            {"small shift", still, picture(4, 0)},
+            {"no common shift", still, picture(0, 5000)},
+            {"two motions", still, picture(36, 0, H * 5 / 8, 48)},
+            {"still content", picture(0, 0, H, 0, W / 10), picture(36, 0, H, 0, W / 10)},
+        };
+        check(!pass.serialDecide(), tag + ": the decision runs on the group's 64 threads by default");
+        for (const auto& c : cases) {
+            std::array<std::array<uint32_t, pipeline::kPushTurnHeaderUsed>, 2> headers{};
+            bool ran = true;
+            for (int serial = 0; serial < 2 && ran; ++serial) {
+                pass.serialDecide(serial == 1);
+                pass.notOffered(kParity, "test");
+                const auto o = runPair(pass, c.a, c.b, true, 1, 3);
+                ran = o.ok;
+                headers[size_t(serial)] = o.header;
+            }
+            pass.serialDecide(false);
+            uint32_t differing = 0;
+            for (uint32_t w = 0; w < pipeline::kPushTurnHeaderUsed; ++w) differing += w != pipeline::kPushTurnPairs && headers[0][w] != headers[1][w];
+            check(ran && differing == 0, tag + ": " + c.name + ": the 64-thread decision equals the one-thread decision, word for word",
+                  std::format("ran={} differing words={} assisted={}/{} reason={}/{}", ran, differing, headers[0][pipeline::kPushTurnAssisted],
+                              headers[1][pipeline::kPushTurnAssisted], headers[0][pipeline::kPushTurnReason], headers[1][pipeline::kPushTurnReason]),
+                  "ran, 0 differing");
+        }
+    }
     // Review 1 M1: a pair is aligned only when its frames can be put back. A pass without views refuses the pair (records
     // nothing), and a put-back that is refused anyway is reported (false, counted, logged once): VfgBackend::copyOutput
     // returns that false and the graph fails frame generation instead of showing a frame left in the aligned position.
@@ -3295,6 +3329,28 @@ void testTurnAssistFullSize(Gpu& gpu) {
             checkValue(different == 0, tag + ": 192 px pan, frame " + std::to_string(index) + "/3 is the translated scene, every pixel", different, 0);
         }
     }
+    // Package 20 stream "gpu": at the product's size, the decision on the group's 64 threads equals Package 19's single
+    // thread, every header word but the pair count (both runs of a pair start with engaged cleared).
+    const auto decideBoth = [&](const std::string& name, const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+        std::array<std::array<uint32_t, pipeline::kPushTurnHeaderUsed>, 2> headers{};
+        bool ran = true;
+        for (int serial = 0; serial < 2 && ran; ++serial) {
+            pass.serialDecide(serial == 1);
+            pass.notOffered(kParity, "test");
+            const auto o = runPair(a, b, 1, false);
+            ran = o.ok;
+            headers[size_t(serial)] = o.header;
+        }
+        pass.serialDecide(false);
+        uint32_t differing = 0;
+        for (uint32_t w = 0; w < pipeline::kPushTurnHeaderUsed; ++w) differing += w != pipeline::kPushTurnPairs && headers[0][w] != headers[1][w];
+        check(ran && differing == 0, tag + ": " + name + ": the 64-thread decision equals the one-thread decision, word for word",
+              std::format("ran={} differing words={}", ran, differing), "ran, 0 differing");
+    };
+    decideBoth("pan 192 px", still, picture(192, 0));
+    decideBoth("pan with a tilt (-120, 60)", still, picture(-120, 60));
+    decideBoth("two layers", still, picture(192, 0, H * 5 / 8, 312));
+    decideBoth("cockpit-style still band", picture(0, 0, 0xFFFFFFFFu, 0, W / 10), picture(192, 0, 0xFFFFFFFFu, 0, W / 10));
     check(!gpu.debugErrors(), tag + ": no D3D12 debug-layer error");
 }
 
@@ -3320,11 +3376,19 @@ inline double lattice(double x, double y, int cell, uint32_t seed) {
 inline double scene(double x, double y) { return 200.0 + 500.0 * lattice(x, y, 48, 1) + 160.0 * lattice(x, y, 6, 4); }
 }  // namespace detail_gpu
 
-void testDetailRestore(Gpu& gpu, bool tenBit) {
+// Package 20 stream "gpu": B's two words per pixel are made with its plane in the pair's preparation (one blur per real
+// frame); legacyWords = Package 19's order (VEYRA_TEST_RP_LEGACY_DETAIL_WORDS: the words again from a second blur with the
+// pair's first frame that takes detail from B). The output words are the reference's either way; only which pair makes
+// which layer differs where a pair's second frame never ran (counted below).
+// Package 20 stream "gpu", round 2: the pair's field in three dispatches (PushDetailPass::fuseField, the default);
+// legacyFuse = Package 19's six (VEYRA_TEST_RP_LEGACY_DETAIL_FUSE). Both equal the CPU reference word for word, and the
+// default run also compares the two fields directly, pair after pair.
+void testDetailRestore(Gpu& gpu, bool tenBit, bool legacyWords = false, bool legacyFuse = false) {
     using namespace detail_gpu;
     constexpr uint32_t W = 296, H = 136;
     const DXGI_FORMAT F = tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
-    const std::string tag = tenBit ? "detail restore hdr10" : "detail restore";
+    const std::string tag = std::string(tenBit ? "detail restore hdr10" : "detail restore") + (legacyWords ? " (Package 19 words)" : "") +
+                            (legacyFuse ? " (Package 19 field dispatches)" : "");
     auto* device = gpu.device.Get();
     const uint32_t pitch = (W * 4 + 255) & ~255u, pitchWords = pitch / 4;   // as VfgBackend's footprint
     const uint64_t bytes = uint64_t(pitch) * H;
@@ -3432,6 +3496,10 @@ void testDetailRestore(Gpu& gpu, bool tenBit) {
     pipeline::PushDetailPass pass;
     check(pass.initialize(device, W, H, F, pitch, params), tag + ": pass created");
     if (!pass.output()) return;
+    check(pass.wordsWithPair(), tag + ": B's words are made with the pair by default");
+    pass.wordsWithPair(!legacyWords);
+    check(pass.fuseField(), tag + ": the pair's field is made in three dispatches by default");
+    pass.fuseField(!legacyFuse);
     // Review 1 S6: the graph checks the video-memory budget with pushDetailMemoryBytes before it creates the pass.
     checkValue(pass.memoryBytes() == pipeline::pushDetailMemoryBytes(W, H, pitch, false), tag + ": the pass takes the memory pushDetailMemoryBytes says",
                pass.memoryBytes(), pipeline::pushDetailMemoryBytes(W, H, pitch, false));
@@ -3440,8 +3508,8 @@ void testDetailRestore(Gpu& gpu, bool tenBit) {
     std::array<std::vector<uint32_t>, 2> held;   // what the input buffers hold (the CPU's copy)
     // Whether the layer the pass holds for input 0 / 1 was made with the HUD plan (a real frame's layer is made once, with
     // the plan in force when it arrived, and reused as the next pair's A), and which of its parts the pass holds: the
-    // 16-bit plane (made with the pair) and the two words per pixel (made by the pair's first frame that takes detail
-    // from B; if that frame never ran, the next pair makes A's whole layer again).
+    // 16-bit plane (made with the pair) and the two words per pixel (made with the pair too; in Package 19's order by the
+    // pair's first frame that takes detail from B, and if that frame never ran, the next pair makes A's whole layer again).
     std::array<bool, 2> layerWithPlan = {false, false}, planeHeld = {false, false}, wordsHeld = {false, false};
 
     // One pair: `frame` goes into input `parity` (a capture), B is that buffer or the aligned input holding `alignedWords`;
@@ -3512,13 +3580,14 @@ void testDetailRestore(Gpu& gpu, bool tenBit) {
         }
         const uint64_t made = pass.framesMade() - framesBefore, words = pass.wordsMade() - wordsBefore;
         checkValue(made == framesWanted, label + ": real frames whose pyramid and 16-bit plane were made for the pair", made, framesWanted);
-        checkValue(words == wordsWanted, label + ": layers whose two words were made (B's with its second frame, A's only if it had none)", words,
+        checkValue(words == wordsWanted, label + (legacyWords ? ": layers whose two words were made (B's with its second frame, A's only if it had none)"
+                                                              : ": layers whose two words were made (B's with the pair, A's only if it had none)"), words,
                    wordsWanted);
         // As the pass does (PushDetailPass::preparePair / apply): A's whole layer again unless it has both parts.
         if (!planeHeld[1 - parity] || !wordsHeld[1 - parity]) layerWithPlan[1 - parity] = withPlan;
         planeHeld[1 - parity] = wordsHeld[1 - parity] = true;
         const bool aWithPlan = layerWithPlan[1 - parity];
-        if (!alignedWords) { layerWithPlan[parity] = withPlan; planeHeld[parity] = true; wordsHeld[parity] = framesToRun >= 2; }
+        if (!alignedWords) { layerWithPlan[parity] = withPlan; planeHeld[parity] = true; wordsHeld[parity] = !legacyWords || framesToRun >= 2; }
         // The reference: each real frame's layer with the plan it was made with, the field and the pair's gate once.
         const auto& aWords = held[1 - parity];
         const auto& bWords = alignedWords ? *alignedWords : held[parity];
@@ -3570,6 +3639,7 @@ void testDetailRestore(Gpu& gpu, bool tenBit) {
     {
         pipeline::PushDetailPass probe;
         check(probe.initialize(device, W, H, F, pitch, params), tag + ": probe pass created");
+        probe.fuseField(!legacyFuse);
         uploads.clear();
         const bool uploaded = gpu.begin() && recordUpload(picture(18, 2), inputs[1].Get()) && gpu.submitAndWait();
         check(uploaded, tag + ": probe B uploaded");
@@ -3586,11 +3656,72 @@ void testDetailRestore(Gpu& gpu, bool tenBit) {
                   std::format("recorded={} ran={} ready={}", recorded, ran, ready), "ran; ready only with the gate");
         }
     }
-    // Per pair: real frames whose pyramid and plane were made, then layers whose two words were made (B's with frame 2/3).
+    // Package 20 stream "gpu", round 2: the field in three dispatches equals Package 19's six word for word (each tile's
+    // vector and its smoothed, refined vector), pair after pair with different motions (so a header the fused refinement
+    // did not clear would change the next pair's common motion), and after a fused pair its header is clear. B goes into
+    // input 1 (A, input 0, stays as the pairs below expect it).
+    if (!legacyFuse) {
+        pipeline::PushDetailPass fused, staged;
+        const bool made = fused.initialize(device, W, H, F, pitch, params) && staged.initialize(device, W, H, F, pitch, params);
+        check(made, tag + ": the two passes for the field comparison created");
+        staged.fuseField(false);
+        const auto fieldGeo = pipeline::pushDetailGeometry(W, H);
+        const uint32_t fieldTiles = fieldGeo.gx * fieldGeo.gy;
+        const uint64_t fieldBytes = 512 + uint64_t(fieldTiles) * 64;
+        const std::array<std::pair<double, uint32_t>, 3> pans = {{{18.0, 2u}, {-31.0, 9u}, {7.0, 10u}}};
+        for (size_t k = 0; k < pans.size() && made; ++k) {
+            const std::string what = tag + std::format(": field, pair {} (B moved {} px)", k + 1, pans[k].first);
+            uploads.clear();
+            const bool up = gpu.begin() && recordUpload(picture(pans[k].first, pans[k].second), inputs[1].Get()) && gpu.submitAndWait();
+            fused.captured(1); staged.captured(1);
+            auto rbFused = makeBuffer(device, fieldBytes, D3D12_HEAP_TYPE_READBACK), rbStaged = makeBuffer(device, fieldBytes, D3D12_HEAP_TYPE_READBACK);
+            bool ok = up && rbFused && rbStaged && gpu.begin() &&
+                      fused.preparePair(gpu.list.Get(), inputs[0].Get(), inputs[1].Get(), 1, false, plan.Get()) &&
+                      staged.preparePair(gpu.list.Get(), inputs[0].Get(), inputs[1].Get(), 1, false, plan.Get());
+            if (ok) {
+                for (const auto& [from, to] : {std::pair{fused.testField(), rbFused.Get()}, std::pair{staged.testField(), rbStaged.Get()}}) {
+                    transition(from, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    gpu.list->CopyBufferRegion(to, 0, from, 0, fieldBytes);
+                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                }
+            }
+            ok = ok && timedSubmit(what + ": both passes");
+            check(ok, what + ": both preparations recorded and ran");
+            if (!ok) break;
+            std::vector<uint32_t> a(size_t(fieldBytes / 4)), b(size_t(fieldBytes / 4));
+            uint8_t* mapped = nullptr;
+            bool read = SUCCEEDED(rbFused->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) && mapped;
+            if (read) { std::memcpy(a.data(), mapped, size_t(fieldBytes)); const D3D12_RANGE none{0, 0}; rbFused->Unmap(0, &none); }
+            mapped = nullptr;
+            read = read && SUCCEEDED(rbStaged->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) && mapped;
+            if (read) { std::memcpy(b.data(), mapped, size_t(fieldBytes)); const D3D12_RANGE none{0, 0}; rbStaged->Unmap(0, &none); }
+            check(read, what + ": read back");
+            if (!read) break;
+            uint32_t different = 0, valid = 0, headerSet = 0;
+            std::string first;
+            for (size_t i = 128; i < 128 + size_t(fieldTiles) * 8; ++i) {
+                if (a[i] != b[i]) { if (!different) first = std::format("word {} three {:08x} six {:08x}", i, a[i], b[i]); ++different; }
+            }
+            for (uint32_t t = 0; t < fieldTiles; ++t) valid += b[128 + size_t(fieldTiles) * 4 + size_t(t) * 4 + 2] != 0 ? 1u : 0u;
+            for (size_t i = 0; i < 128; ++i) headerSet += a[i] != 0 ? 1u : 0u;
+            check(different == 0, what + ": three dispatches equal six, every vector word", std::format("{} different, first {}", different, first), "0");
+            checkValue(valid > fieldTiles / 2, what + ": most tiles have a smoothed vector (the comparison means something)", valid, std::format("> {}", fieldTiles / 2));
+            checkValue(headerSet == 0, what + ": the fused refinement left the header clear for the next pair", headerSet, 0);
+        }
+    }
+    // Per pair: real frames whose pyramid and plane were made, then layers whose two words were made (B's with the pair; in
+    // Package 19's order with frame 2/3).
     // 1. Pan 18 px a real frame, B into input 1; with the HUD plan: both real frames' layers are made.
     runPair(tag + ": pan 18 px with the HUD plan", 1, picture(18, 2), nullptr, {G(6), G(12)}, true, 2, 2);
     // 2. The next real frame into input 0: A (input 1) was the previous pair's B: its layer (made with the plan) is reused.
     runPair(tag + ": next pair, A's layer reused", 0, picture(36, 3), nullptr, {G(24), G(30)}, false, 1, 1);
+    // Round 3 (review 1 D3): Turn assist switched on while the pass runs: the aligned frame's buffers are made on another
+    // thread (EnhanceGraph: Turn assist's build) and taken here, so the first aligned pair creates nothing.
+    if (!legacyWords && !legacyFuse) {
+        check(!pass.hasAlignedSlot(), tag + ": no aligned frame's buffers before Turn assist");
+        auto slot = std::async(std::launch::async, [&pass] { return pass.makeAlignedSlot(); }).get();
+        check(pass.adoptAlignedSlot(std::move(slot)) && pass.hasAlignedSlot(), tag + ": the aligned frame's buffers made on another thread and taken");
+    }
     // 3. Turn assist aligned B (the frame moved back by its shift): A reused, the aligned B's layer made (one).
     {
         const auto aligned = picture(36, 4);
@@ -3598,15 +3729,47 @@ void testDetailRestore(Gpu& gpu, bool tenBit) {
         checkValue(pass.memoryBytes() == pipeline::pushDetailMemoryBytes(W, H, pitch, true), tag + ": with the aligned frame's buffers, as pushDetailMemoryBytes says",
                    pass.memoryBytes(), pipeline::pushDetailMemoryBytes(W, H, pitch, true));
     }
-    // 4. The next pair's A is input 1, whose frame was never B of a plain pair: both layers again.
-    runPair(tag + ": after an aligned pair, A made again", 0, picture(72, 5), nullptr, {G(60), G(66)}, true, 2, 2);
+    // 4. The next pair's A is input 1, whose frame was never B of a plain pair. Package 20 stream "gpu", round 2 (the default,
+    // PushDetailPass::prepareAhead): its pyramid and layer are made after the aligned pair, in a list of their own, with the
+    // plan the next pair reads; that pair makes only B's and its words are still the reference's. Package 19 (the runs with
+    // a restoring part here): both layers again in front of the first frame.
+    const bool ahead = !legacyWords && !legacyFuse;
+    if (ahead) {
+        check(pass.needsAhead(1), tag + ": after an aligned pair its plain B has no layer yet");
+        const uint64_t framesBefore = pass.framesMade(), wordsBefore = pass.wordsMade();
+        const bool made = gpu.begin() && pass.prepareAhead(gpu.list.Get(), inputs[1].Get(), 1, plan.Get());
+        check(made && timedSubmit(tag + ": the plain B's layer after the aligned pair"), tag + ": the plain B's layer made after the aligned pair");
+        checkValue(pass.framesMade() - framesBefore == 1 && pass.wordsMade() - wordsBefore == 1 && pass.aheadMade() == 1,
+                   tag + ": one pyramid, plane and words made ahead", pass.framesMade() - framesBefore, 1);
+        check(!pass.needsAhead(1), tag + ": not made twice");
+        planeHeld[1] = wordsHeld[1] = true;
+        layerWithPlan[1] = true;
+    }
+    runPair(tag + (ahead ? ": after an aligned pair, A's layer made after it is used" : ": after an aligned pair, A made again"), 0, picture(72, 5), nullptr,
+            {G(60), G(66)}, true, ahead ? 1 : 2, ahead ? 1 : 2);
+    if (ahead) {
+        checkValue(pass.aheadDropped() == 0, tag + ": the layer made ahead was used (same plan)", pass.aheadDropped(), 0);
+        // Made ahead with another plan than the next pair's: not used, A made again with the pair's plan (Package 19).
+        pipeline::PushDetailPass other;
+        const bool created = other.initialize(device, W, H, F, pitch, params);
+        other.captured(0); other.captured(1);
+        const bool aheadMade = created && gpu.begin() && other.prepareAhead(gpu.list.Get(), inputs[1].Get(), 1, nullptr) && gpu.submitAndWait();
+        const uint64_t framesBefore = other.framesMade();
+        const bool prepared = aheadMade && gpu.begin() && other.preparePair(gpu.list.Get(), inputs[1].Get(), inputs[0].Get(), 0, false, plan.Get()) && gpu.submitAndWait();
+        check(prepared && other.aheadDropped() == 1 && other.framesMade() - framesBefore == 2,
+              tag + ": a layer made ahead with another plan is not used: A made again with the pair's plan",
+              std::format("prepared={} dropped={} made={}", prepared, other.aheadDropped(), other.framesMade() - framesBefore), "dropped 1, made 2");
+    }
     // 5. Switched off and on again (EnhanceGraph::setDetailRestore): the pass forgets its layers and makes both again.
     pass.forget();
     runPair(tag + ": switched on again, both layers made again", 1, picture(90, 6), nullptr, {G(78), G(84)}, true, 2, 2);
-    // 6. Only the first generated frame runs (the pair's second was never made): B's two words are not made...
-    runPair(tag + ": only frame 1/3 ran", 0, picture(108, 7), nullptr, {G(96), G(102)}, true, 1, 0, 1);
-    // 7. ...so the next pair makes A's whole layer again (its plane, its words) from one blur with this pair's plan.
-    runPair(tag + ": after a pair without its second frame, A's layer made again", 1, picture(126, 8), nullptr, {G(114), G(120)}, false, 1, 2);
+    // 6. Only the first generated frame runs (the pair's second was never made): B's two words were made with the pair (in
+    // Package 19's order they are not made at all)...
+    runPair(tag + ": only frame 1/3 ran", 0, picture(108, 7), nullptr, {G(96), G(102)}, true, 1, legacyWords ? 0 : 1, 1);
+    // 7. ...so the next pair reuses A's whole layer, made with the plan in force when A arrived (Package 19's order: it makes
+    // A's whole layer again, its plane and its words, from one blur with this pair's plan).
+    runPair(tag + (legacyWords ? ": after a pair without its second frame, A's layer made again" : ": after a pair without its second frame, A's layer reused"),
+            1, picture(126, 8), nullptr, {G(114), G(120)}, false, 1, legacyWords ? 2 : 1);
     // A pair that was not prepared records nothing.
     {
         pass.pairNotOffered();
@@ -5600,6 +5763,8 @@ int main(int argc, char** argv) {
         {"turn-assist-4k", [](Gpu& g) { testTurnAssistFullSize(g); }},   // review 1 M2: his size and geometry
         {"detail-restore", [](Gpu& g) { testDetailRestore(g, false); }},             // Package 19 stream "motion"
         {"detail-restore-hdr10", [](Gpu& g) { testDetailRestore(g, true); }},
+        {"detail-restore-legacy-words", [](Gpu& g) { testDetailRestore(g, false, true); }},   // Package 20 stream "gpu": Package 19's order
+        {"detail-restore-legacy-fuse", [](Gpu& g) { testDetailRestore(g, false, false, true); }},   // Package 20 round 2: six field dispatches
         {"gpu-path-real-wait", [](Gpu& g) { testGpuPathRealWait(g); }},
         {"predict", [](Gpu& g) { testPredict(g, false); }},
         {"predict-hdr10", [](Gpu& g) { testPredict(g, true); }},

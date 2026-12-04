@@ -365,3 +365,96 @@ TEST(deadline_margin_cap_package19_and_the_counter_of_the_old_cap) {
     const auto line = veyra::engine::formatPushCadence(s, ctx);
     CHECK(line.find(" hold=trial holdSync=2 holdTrials=1 holdKept=0 holdBackoffs=0 lateOver1msAtOtherCap=4 otherCapMs=1.5 ") != std::string::npos);
 }
+
+// Package 20 (stream "s15-time"): the per-frame delay ([cadence] frameDelayMeanMs) judges the trial when both windows have it;
+// the whole-way readout, which the scene moves by more than 0.5 ms between windows, then decides nothing.
+TEST(composed_hold_judges_the_per_frame_delay_when_both_windows_have_it) {
+    using namespace composed_hold_tests;
+    const auto with = [](PushComposedHoldWindow w, double frameDelayMs) { w.frameDelayMs = frameDelayMs; return w; };
+    const auto base = with(window(48.0, 52.0, 0, 11.5, 34.1), 8.0);
+    // +0.3 ms per frame, the scene 3 ms heavier on the readout: kept (the scene is not the hold's).
+    auto h = through(base, with(window(93.0, 97.0, 0, 11.5, 37.1), 8.3));
+    CHECK(h.state() == PushComposedHold::State::Hold);
+    CHECK(std::abs(h.baseline().frameDelayMs - 8.0) < 1e-9 && std::abs(h.trial().frameDelayMs - 8.3) < 1e-9);
+    // +1.0 ms per frame (a refresh added to some frames) with the same whole way: refused.
+    h = through(base, with(window(93.0, 97.0, 0, 11.5, 34.1), 9.0));
+    CHECK(h.state() == PushComposedHold::State::Backoff && std::string(h.reason()) == "frame-delay-longer");
+    // Negative delays are measures too (frames shown before their deadline).
+    h = through(with(window(48.0, 52.0), -1.0), with(window(93.0, 97.0), -0.8));
+    CHECK(h.state() == PushComposedHold::State::Hold);
+    // Only the trial has the per-frame delay and no whole way: the two windows cannot be compared: backoff.
+    h = through(window(48.0, 52.0, 0, 11.5, 34.1), with(window(93.0, 97.0, 0, 11.5, -1), 8.3));
+    CHECK(h.state() == PushComposedHold::State::Backoff && std::string(h.reason()) == "not-comparable");
+    // Neither measure in the trial: not measurable, as in Package 19.
+    h = through(base, window(93.0, 97.0, 0, -1, -1));
+    CHECK(h.state() == PushComposedHold::State::Backoff && std::string(h.reason()) == "trial-not-measurable");
+    // A baseline with only the per-frame delay is measured (Package 19 measured it again for ever).
+    h = through(with(window(48.0, 52.0, 0, -1, -1), 8.0), with(window(93.0, 97.0, 0, -1, -1), 8.2));
+    CHECK(h.state() == PushComposedHold::State::Hold);
+    CHECK(!PushComposedHold::Measure{}.hasFrameDelay() && !PushComposedHold::Measure{}.measured());
+}
+
+// Package 20 (stream "s15-time", round 3): why the hold is not on by default on a composed path. SIMULATED on the desktop model
+// of OnScreenCadenceTests.inc (fitted to his Package 16 phase bins: a compositor cut-off 0.3-3.0 ms before each vblank, a whole
+// refresh late on 12 % of them; not Windows) with what the hold changes: sync interval 2 (a frame is never shown before two
+// vblanks after the previous one) and the lock 0.3 ms after a vblank; max frame latency 1 (a Present waits until the compositor
+// took the previous frame; a generated frame that would wait more than 2 ms is dropped). The holds become even, but a frame shown
+// late keeps every later frame late (sync interval 2 leaves no room to catch up a refresh), so frames are shown about half a
+// refresh later on average: the +0.5 ms rule refuses every trial, and as a default the hold would only flip on for a trial
+// after each backoff. The lock alone (sync interval 1) evens part of the holds and shows frames earlier.
+namespace composed_model {
+struct Result { double evenPct = 0, delayMs = 0; };
+inline Result run(double contentHz, std::int64_t syncInterval, bool lock, double seconds) {
+    onscreen_tests::Desktop desk;
+    onscreen_tests::Lcg jitter{77};
+    const double interval = 1000.0 / contentHz / 3.0;
+    std::int64_t previous = -1000;
+    double retire = -1e9, delaySum = 0;
+    std::vector<std::int64_t> shown;
+    const auto frames = std::size_t(seconds * 1000.0 / interval);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double deadline = 5.0 + double(i) * interval;
+        const bool generated = i % 3 != 2;
+        double due = deadline;
+        if (lock) {
+            const auto last = std::int64_t(std::floor((deadline - desk.startMs) / desk.periodMs));
+            due = desk.vblank(last) + 0.3;
+            if (due > deadline) due = desk.vblank(last - 1) + 0.3;
+        }
+        const double u = jitter.next();
+        double call = due + (u < 0.03 ? 1.0 + 1.5 * jitter.next() : 0.05 * jitter.next());
+        if (generated && retire - call > 2.0) continue;   // dropped for display capacity
+        call = std::max(call, retire);
+        std::int64_t j = std::int64_t(std::floor((call - desk.startMs) / desk.periodMs)) + 1;
+        for (;; ++j) {
+            desk.ensure(j + 2);
+            if (desk.vblank(j) - call >= desk.lead[std::size_t(j)]) break;
+        }
+        const std::int64_t at = std::max(j + 1 + std::int64_t(desk.late[std::size_t(j)]), previous + syncInterval);
+        previous = at;
+        retire = desk.vblank(at - 1);
+        shown.push_back(at);
+        delaySum += desk.vblank(at) - deadline;
+    }
+    Result r;
+    std::size_t even = 0;
+    for (std::size_t i = 1; i < shown.size(); ++i)
+        if (shown[i] - shown[i - 1] == 2) ++even;
+    r.evenPct = 100.0 * double(even) / double(shown.size() - 1);
+    r.delayMs = delaySum / double(shown.size());
+    return r;
+}
+}  // namespace composed_model
+
+TEST(composed_hold_model_evens_the_holds_but_shows_every_frame_later) {
+    using veyra::engine::PushComposedHold;
+    for (double hz : {29.97, 30.0}) {
+        const auto today = composed_model::run(hz, 1, false, 120.0), hold = composed_model::run(hz, 2, true, 120.0),
+                   lock = composed_model::run(hz, 1, true, 120.0);
+        std::printf("SIMULATED composed %.2f x3 on 179.952 Hz: even %.1f / %.1f / %.1f %%, frame delay %.2f / %.2f / %.2f ms (today / hold / lock alone)\n",
+                    hz, today.evenPct, hold.evenPct, lock.evenPct, today.delayMs, hold.delayMs, lock.delayMs);
+        CHECK(hold.evenPct > today.evenPct + 20.0);                                    // the holds are even ...
+        CHECK(hold.delayMs > today.delayMs + 4.0 * PushComposedHold::kTotalSlackMs);   // ... every frame shown about half a refresh later
+        CHECK(lock.evenPct > today.evenPct + 5.0 && lock.delayMs < today.delayMs);     // the lock alone: part of it, frames earlier
+    }
+}

@@ -41,6 +41,9 @@ public:
     bool copyOutput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned slot,VfgOutputWriter* writer=nullptr,ID3D12Resource* source=nullptr);
     ID3D12Resource* outputBuffer(unsigned slot) const;
     ID3D12Resource* alignedBuffer() const;
+    bool ensureAlignedInput();   // Package 20 stream "gpu": as VfgBackend's
+    bool prepareAlignedInput();  // round 3: as VfgBackend's (any thread)
+    bool adoptAlignedInput();    // round 3: as VfgBackend's (engine thread)
     uint64_t gpuShotChangeCuts() const;
     bool copyInput(ID3D12GraphicsCommandList*,ID3D12Resource*,unsigned parity,bool onlyOnCut);
     ID3D12Resource* shotChangeResults() const;

@@ -111,6 +111,14 @@ public:
         // (PushSmoothness.h). VEYRA_TEST_RP_LEGACY_SMOOTH_MODEL = 1 (or PACKAGE17 = 1) restores Package 17's.
         modelLegacy_ = pushLegacyRestored(PushLegacyPart::SmoothModel18, pushEnvironment());
         if (modelLegacy_) { PushSmoothConfig c; c.stallQuiet100ns = 0; mode_ = PushSmoothnessMode(c); }
+        // Package 20 (stream "s15-time"): a minute between a step down and the next step up (PushSmoothConfig); the engine
+        // also leaves pairs whose deadline had already passed at admission out of the rejections (a moved timeline, never
+        // GPU cost). VEYRA_TEST_RP_LEGACY_SMOOTH_TROUBLE = 1 (or PACKAGE19 = 1) restores Package 19's 10 s and counting.
+        else if (!pushLegacyRestored(PushLegacyPart::SmoothTrouble20, pushEnvironment())) {
+            PushSmoothConfig c;
+            c.upLockout100ns = PushSmoothConfig::kPackage20UpLockout100ns;
+            mode_ = PushSmoothnessMode(c);
+        }
     }
     ~PushSmoothHook() { clearShared(); }
     PushSmoothHook(const PushSmoothHook&) = delete;

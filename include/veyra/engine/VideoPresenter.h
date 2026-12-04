@@ -18,6 +18,7 @@
 #include "veyra/engine/PushOnScreenCadence.h"
 #include "veyra/engine/PushPhaseLock.h"
 #include "veyra/engine/PushComposedHold.h"
+#include "veyra/engine/PushRideThrough.h"
 #include "veyra/engine/PushFrameProbe.h"
 #include "veyra/engine/PushDownscale.h"
 #include <string>
@@ -110,6 +111,9 @@ public:
     void setOtherMarginCapMs(double ms){otherMarginCapMs_=ms;}
     // Package 19 B1: a generated frame was dropped because it waited too long for display capacity (the hold's trial counts it).
     void capacityDropped(){++holdCapacityDrops_;}
+    // Package 20 (stream "s15-time", round 3, PushRideThrough.h): how long a ready real frame may wait for display capacity while
+    // the pair behind it is ready: from the monitor's known refresh and the sync interval in use (no display query).
+    double rideThroughLimitMs()const{return PushRideThrough::limitMs(refreshHz_,unsigned(std::max(1,sink_.presentSyncInterval())));}
     // Package 19 B1: the engine's delay readout of the last second (callback -> real frame's Present returned), for the
     // composed hold's whole-way test (PushComposedHold::kTotalSlackMs).
     void noteDelayReadout(double ms){if(ms>0&&ms<1000){holdReadoutSum_+=ms;++holdReadoutSeconds_;}}
@@ -121,6 +125,13 @@ public:
     // Stream "s12-pace" (review 2 SHOULD 4): the next presented frame's subframe (0 real) and its group's frame count.
     // Package 19 B1: outputInterval100ns, the content interval / multiplier of that group (the Present spacing wanted).
     void frameInfo(unsigned subframe,unsigned groupFrames,double outputInterval100ns=0){probeSubframe_=subframe;probeGroupFrames_=groupFrames;if(outputInterval100ns>0)holdOutputInterval100ns_=outputInterval100ns;}
+    // Package 20 (stream "s15-time"): the time the schedule meant the next Present for (host 100 ns; 0 = not a paced frame).
+    // [cadence] frameDelay* dates the vblank that showed it against this (PushOnScreenCadence::vblankMinusDeadlineMs).
+    void frameDeadline(int64_t deadline100ns){frameDeadline100ns_=deadline100ns;}
+    // Package 20 (stream "s15-time", engine/PushLateSpread.h): the panel's refresh follows the Presents (variable refresh: the
+    // measured refresh period well above the panel's own) or its clock stands still: a Present moved by a millisecond is shown
+    // a millisecond later. False on a fixed refresh (composed or not), with tearing, XeSS or no refresh rate known.
+    bool refreshFollowsFrames()const;
     // True while XeSS owns Present: the low-latency queue and the output
     // cap cannot reach provider-generated frames, so the UI greys them out.
     bool providerOwnedPresentation()const{return providerOwnedPresentation_;}
@@ -248,6 +259,7 @@ private:
     gfx::ReflexSession::DriverStatus sleepStatus_{};
     // Stream "s12-pace": the measured on-screen hold of each frame ([cadence] every 10 s) and the opt-in phase lock.
     PushOnScreenCadence onScreen_;
+    int64_t frameDeadline100ns_=0;   // Package 20: the next Present's deadline (frameDeadline), used once
     PushOnScreenCadence::Summary lastOnScreen_{};
     bool phaseLockSwitch_=false;double phaseLockOffsetMs_=kPushPhaseLockDefaultOffsetMs;const char* phaseLockRefusalLogged_=nullptr;int64_t phaseLockCounted_=0;int foreground_=-1;
     void observeOnScreen(bool generated);

@@ -96,6 +96,48 @@
 //   VEYRA_TEST_RP_LEGACY_SCENE_FLASH = 1        every cut-like change is a scene cut again, the end of a flash included
 //                                               (core/SceneFlash.h; the CPU analyser and the GPU pair test)
 //
+// Since Package 20 (performance round, 3-4 Dec 2026), restored together by ONE line (every earlier master restores these
+// too):
+//
+//   VEYRA_TEST_RP_LEGACY_PACKAGE19 = 1          every part below as Package 19
+//   VEYRA_TEST_RP_LEGACY_DETAIL_WORDS = 1       Detail restore makes a real frame's two words per pixel with a second
+//                                               whole-picture blur, in the list of the pair's first generated frame that
+//                                               takes detail from B (Package 19), instead of from the blur that makes its
+//                                               16-bit plane in the pair's preparation (pipeline/PushDetailPass.h; the same
+//                                               words either way)
+//   VEYRA_TEST_RP_LEGACY_DETAIL_CREATE = 1      Detail restore's passes and buffers are made on the engine thread when they
+//                                               are first needed, in the middle of a pair, and the aligned frame's buffers at
+//                                               the first pair Turn assist aligns (Package 19), instead of beside the engine
+//                                               (EnhanceGraph::ensureDetail)
+//   VEYRA_TEST_RP_LEGACY_TURN_DECIDE = 1        Turn assist's estimate makes its decision on one GPU thread (Package 19)
+//                                               instead of the 64 threads of its group (shaders/PushTurnEstimate.hlsl; the
+//                                               same header words either way)
+//   VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET = 1     Detail restore and Turn assist run on every pair they can (Package 19)
+//                                               instead of sitting a pair out while the pairs would not keep their
+//                                               deadlines (pipeline/PushFeatureBudget.h)
+//   VEYRA_TEST_RP_LEGACY_TURN_LIVE = 1          switching Turn assist rebuilds the graph (Package 19) instead of being
+//                                               read per pair like Detail restore (EnhanceGraph::setTurnAssist)
+//   VEYRA_TEST_RP_LEGACY_DETAIL_FUSE = 1        Detail restore's field in six dispatches (Package 19) instead of three
+//                                               (PushDetailPass::fuseField; every vector the same)
+//   VEYRA_TEST_RP_LEGACY_DETAIL_AHEAD = 1       after a Turn assist pair the next pair makes its A's Detail restore layer
+//                                               in front of its first generated frame (Package 19) instead of a list
+//                                               after the pair (PushDetailPass::prepareAhead; every word the same)
+//   VEYRA_TEST_RP_LEGACY_DEDUP_REPEAT = 1       with duplicate removal on a capture card, the picture after the game's own
+//                                               repeat is dated a whole sample early again and the content clock stays there
+//                                               (Package 19) instead of keeping the game's frame grid (ContentDedup::setLegacyRepeat)
+//   VEYRA_TEST_RP_LEGACY_SMOOTH_TROUBLE = 1     Smoothness Mode steps back up 10 s after a step down (Package 19; now 60 s) and
+//                                               counts pairs rejected with their deadline already past as GPU trouble
+//                                               (PushSmoothHook.h, EngineController.cpp)
+//   VEYRA_TEST_RP_LEGACY_LATE_SPREAD = 1        a pair's later generated frames keep their deadlines when its first one went
+//                                               out late (Package 19) instead of moving by a share of that lateness on a refresh
+//                                               that follows the frames (engine/PushLateSpread.h; stream "s15-time")
+//   VEYRA_TEST_RP_LEGACY_RIDE_THROUGH = 1       under Vsync a real frame waits for display capacity however long Windows
+//                                               retires nothing (Package 19) instead of giving way, after 20 ms or more, to a
+//                                               ready pair behind it (engine/PushRideThrough.h; stream "s15-time")
+//   VEYRA_TEST_RP_LEGACY_WIDE_PAIR = 1          a pair across a frame the game skipped keeps its generated frames on their content
+//                                               times and is judged by them, its rejection counted as Smoothness trouble, instead
+//                                               of going out on a one-period pair's slots (engine/PushWidePair.h; stream "s15-time")
+//
 // Each value is exactly "1" (anything else, "0" included, restores nothing). The earlier names keep working from the
 // environment as aliases: VEYRA_TEST_RP_FG_SCHED_LEGACY=<parts> (robustAdmit, gridEarly), VEYRA_TEST_RP_DEDUP_LEGACY_CADENCE,
 // VEYRA_TEST_GPU_REAL_WAITS_GROUP, VEYRA_TEST_UPLOAD_LATE_RELEASE, VEYRA_TEST_NR_KEEP_SAVED_ON (each "1"; the
@@ -124,6 +166,18 @@ enum class PushLegacyPart : unsigned {
     // Package 19 (after Package 18): restored by PACKAGE18 = 1 and by the earlier masters.
     HudMarkDefault19, HudRefill19,   // stream "s14-xhair": the soft-edge rule on by default; the aim refill (PushHudAimPass.h)
     ComposedHold19, DeadlineMargin19, StallClock19, SceneFlash19,   // stream "s14-present"
+    // Package 20 (after Package 19): restored by PACKAGE19 = 1 and by the earlier masters.
+    DetailWords20, DetailCreate20,   // stream "gpu": Detail restore's layer from one blur; its passes made beside the engine
+    TurnDecide20,                    // stream "gpu": Turn assist's decision on 64 threads
+    FeatureBudget20,                 // stream "gpu" round 2: Detail restore and Turn assist within the pairs' deadlines
+    TurnLive20,                      // stream "gpu" round 2: Turn assist switched live (no graph rebuild)
+    DetailFuse20,                    // stream "gpu" round 2: Detail restore's field in three dispatches
+    DetailAhead20,                   // stream "gpu" round 2: the next pair's A layer made after a Turn assist pair
+    LateSpread20,                    // stream "s15-time": a late first generated frame spread over its pair (PushLateSpread.h)
+    DedupRepeat20,                   // stream "s15-time": a picture after a game repeat keeps the game's frame grid (ContentDedup.h)
+    SmoothTrouble20,                 // stream "s15-time": Smoothness Mode's minute of hold; past-deadline rejections not trouble
+    RideThrough20,                   // stream "s15-time": a real frame without display capacity gives way (PushRideThrough.h)
+    WidePair20,                      // stream "s15-time": a pair across a skipped game frame on a one-period pair's slots (PushWidePair.h)
     Count
 };
 // The first part that Package 14 did not have: PACKAGE14 = 1 restores this one and every later one.
@@ -137,6 +191,9 @@ inline constexpr PushLegacyPart kPushLegacyFirstAfter17 = PushLegacyPart::HudFas
 // The first part that Package 18 did not have: PACKAGE18 = 1 restores this one and every later one. Written as "the part
 // after StageCost18" so that it stays right whichever Package 19 stream's parts come first after a merge.
 inline constexpr PushLegacyPart kPushLegacyFirstAfter18 = static_cast<PushLegacyPart>(static_cast<unsigned>(PushLegacyPart::StageCost18) + 1u);
+// The first part that Package 19 did not have: PACKAGE19 = 1 restores this one and every later one (written as "the part
+// after SceneFlash19", as above, so that it stays right whichever Package 20 stream's parts come first after a merge).
+inline constexpr PushLegacyPart kPushLegacyFirstAfter19 = static_cast<PushLegacyPart>(static_cast<unsigned>(PushLegacyPart::SceneFlash19) + 1u);
 struct PushLegacyName {
     std::string_view part, name, alias;
 };
@@ -146,6 +203,7 @@ inline constexpr std::string_view kPushLegacyMaster15 = "VEYRA_TEST_RP_LEGACY_PA
 inline constexpr std::string_view kPushLegacyMaster16 = "VEYRA_TEST_RP_LEGACY_PACKAGE16";
 inline constexpr std::string_view kPushLegacyMaster17 = "VEYRA_TEST_RP_LEGACY_PACKAGE17";
 inline constexpr std::string_view kPushLegacyMaster18 = "VEYRA_TEST_RP_LEGACY_PACKAGE18";
+inline constexpr std::string_view kPushLegacyMaster19 = "VEYRA_TEST_RP_LEGACY_PACKAGE19";
 inline constexpr std::array<PushLegacyName, static_cast<std::size_t>(PushLegacyPart::Count)> kPushLegacyNames{{
     {"robustAdmit", "VEYRA_TEST_RP_LEGACY_ROBUST_ADMIT", ""},
     {"gridEarly", "VEYRA_TEST_RP_LEGACY_GRID_EARLY", ""},
@@ -178,6 +236,18 @@ inline constexpr std::array<PushLegacyName, static_cast<std::size_t>(PushLegacyP
     {"deadlineMargin", "VEYRA_TEST_RP_LEGACY_DEADLINE_MARGIN", ""},
     {"stallClock", "VEYRA_TEST_RP_LEGACY_STALL_CLOCK", ""},
     {"sceneFlash", "VEYRA_TEST_RP_LEGACY_SCENE_FLASH", ""},
+    {"detailWords", "VEYRA_TEST_RP_LEGACY_DETAIL_WORDS", ""},
+    {"detailCreate", "VEYRA_TEST_RP_LEGACY_DETAIL_CREATE", ""},
+    {"turnDecide", "VEYRA_TEST_RP_LEGACY_TURN_DECIDE", ""},
+    {"featureBudget", "VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET", ""},
+    {"turnLive", "VEYRA_TEST_RP_LEGACY_TURN_LIVE", ""},
+    {"detailFuse", "VEYRA_TEST_RP_LEGACY_DETAIL_FUSE", ""},
+    {"detailAhead", "VEYRA_TEST_RP_LEGACY_DETAIL_AHEAD", ""},
+    {"lateSpread", "VEYRA_TEST_RP_LEGACY_LATE_SPREAD", ""},
+    {"dedupRepeat", "VEYRA_TEST_RP_LEGACY_DEDUP_REPEAT", ""},
+    {"smoothTrouble", "VEYRA_TEST_RP_LEGACY_SMOOTH_TROUBLE", ""},
+    {"rideThrough", "VEYRA_TEST_RP_LEGACY_RIDE_THROUGH", ""},
+    {"widePair", "VEYRA_TEST_RP_LEGACY_WIDE_PAIR", ""},
 }};
 // Reads one variable: its value, or nothing when it is not set.
 using PushEnvLookup = std::function<std::optional<std::string>(std::string_view)>;
@@ -211,6 +281,7 @@ inline bool pushLegacyMaster15(const PushEnvLookup& env) { return push_legacy_de
 inline bool pushLegacyMaster16(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster16); }
 inline bool pushLegacyMaster17(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster17); }
 inline bool pushLegacyMaster18(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster18); }
+inline bool pushLegacyMaster19(const PushEnvLookup& env) { return push_legacy_detail::one(env, kPushLegacyMaster19); }
 // True when this part runs as before its change (Package 13 for the first six, Package 14 for the later ones).
 inline bool pushLegacyRestored(PushLegacyPart part, const PushEnvLookup& env) {
     const auto& n = kPushLegacyNames[static_cast<std::size_t>(part)];
@@ -220,9 +291,10 @@ inline bool pushLegacyRestored(PushLegacyPart part, const PushEnvLookup& env) {
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter16) && pushLegacyMaster16(env)) return true;
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter17) && pushLegacyMaster17(env)) return true;
     if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter18) && pushLegacyMaster18(env)) return true;
+    if (static_cast<unsigned>(part) >= static_cast<unsigned>(kPushLegacyFirstAfter19) && pushLegacyMaster19(env)) return true;
     return (part == PushLegacyPart::RobustAdmit || part == PushLegacyPart::GridEarly) && push_legacy_detail::listed(env, n.part);
 }
-// For the start-up lines: "package13=0 package14=0 package15=0 package16=0 package17=0 package18=0 restored=[robustAdmit gridEarly]"
+// For the start-up lines: "package13=0 package14=0 package15=0 package16=0 package17=0 package18=0 package19=0 restored=[robustAdmit gridEarly]"
 // ("restored=[]" without any).
 inline std::string pushLegacyDescribe(const PushEnvLookup& env) {
     std::string t = pushLegacyMaster(env) ? "package13=1" : "package13=0";
@@ -230,7 +302,8 @@ inline std::string pushLegacyDescribe(const PushEnvLookup& env) {
     t += pushLegacyMaster15(env) ? " package15=1" : " package15=0";
     t += pushLegacyMaster16(env) ? " package16=1" : " package16=0";
     t += pushLegacyMaster17(env) ? " package17=1" : " package17=0";
-    t += pushLegacyMaster18(env) ? " package18=1 restored=[" : " package18=0 restored=[";
+    t += pushLegacyMaster18(env) ? " package18=1" : " package18=0";
+    t += pushLegacyMaster19(env) ? " package19=1 restored=[" : " package19=0 restored=[";
     bool first = true;
     for (unsigned i = 0; i < static_cast<unsigned>(PushLegacyPart::Count); ++i)
         if (pushLegacyRestored(static_cast<PushLegacyPart>(i), env)) {

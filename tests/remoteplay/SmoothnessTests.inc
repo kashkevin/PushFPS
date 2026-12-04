@@ -843,3 +843,28 @@ TEST(smooth_mode_quiet_ticks_restart_the_calm_run_for_a_step_up) {
     q.run(8.0, 10.5, 4.35);
     CHECK(q.mode.applied() == 3u && q.mode.stepUps() == 1u);
 }
+
+// Package 20 (stream "s15-time"): the config PushSmoothHook uses since Package 20 holds a step down for a minute before any
+// step up (his 00:57 episode of 3 Dec: 3X -> 2X -> 3X -> 2X within 40 s, each change a 46-91 ms gap); Package 19's default
+// (10 s) stays the struct's default and the rollback's.
+TEST(smooth_mode_package20_holds_a_step_down_for_a_minute){
+    using namespace smooth_tests;
+    PushSmoothConfig c;
+    c.upLockout100ns = PushSmoothConfig::kPackage20UpLockout100ns;
+    CHECK(PushSmoothConfig{}.upLockout100ns == 100000000 && c.upLockout100ns == 600000000);
+    PushSmoothnessMode mode(c);
+    PushSmoothInput in;
+    in.targetFps = 180; in.contentFps = 60; in.refreshHz = 180; in.ceiling = 6; in.offered = vfgMask();
+    PushSmoothCostModel costs = perFrame(6.5);
+    in.baseMs = 4.0; in.costs = &costs; in.now100ns = 1000000000;
+    mode.update(in);
+    for (int i = 0; i < 8; ++i) { in.now100ns += 2500000; mode.update(in); }
+    CHECK(mode.applied() == 2u);
+    // Headroom returns at once: no step up for a minute after the step down, then one.
+    costs = perFrame(2.0);
+    const std::int64_t downAt = in.now100ns;
+    unsigned seen = 2;
+    while (in.now100ns - downAt < 585000000) { in.now100ns += 2500000; seen = mode.update(in).multiplier; CHECK(seen == 2u); }
+    for (int i = 0; i < 80 && seen == 2u; ++i) { in.now100ns += 2500000; seen = mode.update(in).multiplier; }
+    CHECK(seen == 3u && mode.stepUps() == 1u);
+}

@@ -893,7 +893,8 @@ VGroup {
             onToggled: checked => veyra.detailRestore = checked
         }
     }
-    PushEffectNote { objectName: "pushfps-note-detailRestore"; effect: quickEffect.facts; setting: "detailRestore"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 1 }
+    // Package 20 stream "gpu": its passes are made beside the engine, so switching it no longer pauses the picture.
+    PushEffectNote { objectName: "pushfps-note-detailRestore"; effect: quickEffect.facts; setting: "detailRestore"; visible: veyra.fgBackendName === "vfg" }
 
     // Evidence crops (preference pushEvidence, unset = on; pipeline/PushEvidence.h).
     VRow {

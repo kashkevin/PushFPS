@@ -312,7 +312,18 @@ void testExistingChainContracts() {
           check(vfg3.sameVideoConfiguration(on) && on.sameVideoConfiguration(vfg3), "Detail restore is never a new graph configuration (no new revision)");
           check(on.sameActiveVideoParameters(vfg3), "Detail restore is read by the graph per pair, not through applySettings");
           auto withTurn = on; withTurn.turnAssist = true;
-          check(requiresGraphRebuild(on, withTurn), "Turn assist beside it still rebuilds (its own passes)"); }
+          // Package 20 stream "gpu", round 2: Turn assist is switched live too (EnhanceGraph::setTurnAssist), unless the
+          // restoring part VEYRA_TEST_RP_LEGACY_TURN_LIVE=1 (turnAssistLiveSwitch false) restores Package 19's rebuild.
+          check(turnAssistLiveSwitch().load(), "Turn assist is switched live by default");
+          check(!requiresGraphRebuild(on, withTurn) && !requiresGraphRebuild(withTurn, on), "Turn assist switches without a rebuild, both ways");
+          check(on.sameVideoConfiguration(withTurn) && withTurn.sameVideoConfiguration(on), "Turn assist is never a new graph configuration (no new revision)");
+          check(withTurn.sameActiveVideoParameters(on), "Turn assist is read by the graph per pair, not through applySettings");
+          turnAssistLiveSwitch().store(false);
+          check(requiresGraphRebuild(on, withTurn) && requiresGraphRebuild(withTurn, on), "restored (Package 19): Turn assist beside it rebuilds (its own passes)");
+          check(!on.sameVideoConfiguration(withTurn), "restored (Package 19): Turn assist is a new graph configuration");
+          auto dlssTurn = withTurn; dlssTurn.frameGenerationBackend = FrameGenerationBackend::Dlss; auto dlssOff = dlssTurn; dlssOff.turnAssist = false;
+          check(!requiresGraphRebuild(dlssOff, dlssTurn), "restored (Package 19): with another method Turn assist changes nothing in the graph");
+          turnAssistLiveSwitch().store(true); }
     }
 
     {

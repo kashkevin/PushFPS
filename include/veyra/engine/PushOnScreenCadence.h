@@ -48,7 +48,10 @@ public:
 
     // One successful Present: its DXGI present id (0 when it cannot be dated), whether it was a generated frame, the call time
     // (ms, steady clock), the last vblank known before it (ms on the same clock, <= 0 unknown) and the refresh period (ms).
-    void presented(std::uint32_t id, bool generated, double callMs, double lastVblankMs, double periodMs) {
+    // Package 20 (stream "s15-time", the per-frame delay): deadlineMs = the time the schedule meant this frame to go out (ms,
+    // same steady clock; <= 0 unknown: not a paced capture frame). When a later reading names this present, the vblank that
+    // first showed it minus this deadline is the frame's own delay to the screen ([cadence] frameDelay*).
+    void presented(std::uint32_t id, bool generated, double callMs, double lastVblankMs, double periodMs, double deadlineMs = -1.0) {
         if (!(callMs > 0)) return;
         if (windowStartMs_ <= 0) windowStartMs_ = callMs;
         ++presents_;
@@ -71,7 +74,7 @@ public:
             named_ = Frame{};
         }
         lastId_ = id;
-        ring_[id % kRing] = Frame{id, generated, callMs, -1, bin, false};
+        ring_[id % kRing] = Frame{id, generated, callMs, -1, bin, false, std::isfinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : -1.0};
     }
     // One frame-statistics reading (taken before a Present): the last shown present, the vblank it was first shown at, the
     // vblank of the reading and the reading's time (ms, steady clock; <= 0 unknown).
@@ -97,7 +100,10 @@ public:
         lastShown_ = presentCount;
         auto& slot = ring_[presentCount % kRing];
         if (slot.id != presentCount) { named_ = Frame{}; return; }   // not ours (older than the ring) or never dated
-        if (slot.refresh < 0) slot.refresh = static_cast<std::int64_t>(presentRefreshCount);
+        if (slot.refresh < 0) {
+            slot.refresh = static_cast<std::int64_t>(presentRefreshCount);
+            frameDelay(slot.deadlineMs, presentRefreshCount, syncRefreshCount, syncMs);
+        }
         const Frame previous = named_;
         named_ = slot;
         if (!previous.id || previous.refresh < 0 || presentCount <= previous.id) return;
@@ -194,6 +200,9 @@ public:
         std::uint64_t late = 0, lateReadySeenLate = 0, lateCapacity = 0, lateOther = 0;
         std::array<std::uint64_t, 4> lateBySubframe{};   // real, first generated, second, third or later
         std::uint64_t lateAtCap1 = 0;                    // Package 19 B2: late over 1 ms had the margin been capped at 1 ms
+        // Package 20 (stream "s15-time"): each dated frame's first vblank minus its deadline (ms): mean, median, P95; -1 unknown.
+        double frameDelayMeanMs = -1, frameDelayP50Ms = -1, frameDelayP95Ms = -1;
+        std::uint64_t frameDelaySamples = 0;
     };
     bool due(double nowMs) const { return windowStartMs_ > 0 && nowMs - windowStartMs_ >= kWindowMs; }
     // Summarises the window that ends now and starts the next one. The ring of recent presents stays (a hold may span windows).
@@ -240,6 +249,19 @@ public:
         s.lateOther = lateOther_;
         s.lateBySubframe = lateBySubframe_;
         s.lateAtCap1 = lateAtCap1_;
+        if (delayCount_) {
+            std::vector<double>& v = scratch_;
+            v.assign(delays_.begin(), delays_.begin() + static_cast<std::ptrdiff_t>(delayCount_));
+            double sum = 0;
+            for (const double d : v) sum += d;
+            s.frameDelayMeanMs = sum / double(v.size());
+            std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+            s.frameDelayP50Ms = v[v.size() / 2];
+            const std::size_t rank = std::min(v.size() - 1, (v.size() * 95 + 99) / 100 - 1);
+            std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(rank), v.end());
+            s.frameDelayP95Ms = v[rank];
+            s.frameDelaySamples = delayCount_;
+        }
         reset(nowMs);
         return s;
     }
@@ -261,8 +283,30 @@ public:
         return int(k);
     }
 
+    // Package 20 (stream "s15-time"): the vblank that first showed a present, dated as PresentSink::sampleDisplayLatency dates
+    // it (sync time - (sync count - present count) x period, at most 16 refreshes back), minus the frame's deadline. It
+    // measures only what happens after the schedule's own time: Windows' queue and composition, the sync interval and the
+    // Present phase. The capture, the GPU and the learned phase move the deadline itself and do not enter it, so two windows
+    // of different scenes compare (what the composed hold's trials need). Under a still refresh clock (variable refresh)
+    // nothing is dated. Public for the unit tests.
+    static double vblankMinusDeadlineMs(double deadlineMs, std::uint32_t presentRefreshCount, std::uint32_t syncRefreshCount, double syncMs,
+                                        double periodMs) {
+        if (!(deadlineMs > 0) || !(syncMs > 0) || !(periodMs > 0) || !std::isfinite(deadlineMs) || !std::isfinite(syncMs)) return kNoDelay;
+        if (syncRefreshCount < presentRefreshCount || syncRefreshCount - presentRefreshCount > 16) return kNoDelay;
+        const double shownMs = syncMs - double(syncRefreshCount - presentRefreshCount) * periodMs;
+        const double delay = shownMs - deadlineMs;
+        return delay > -100.0 && delay < 1000.0 ? delay : kNoDelay;
+    }
+    static constexpr double kNoDelay = -1.0e9;
+
 private:
-    struct Frame { std::uint32_t id = 0; bool generated = false; double callMs = 0; std::int64_t refresh = -1; std::int8_t phaseBin = -1; bool late = false; };
+    struct Frame { std::uint32_t id = 0; bool generated = false; double callMs = 0; std::int64_t refresh = -1; std::int8_t phaseBin = -1; bool late = false;
+                   double deadlineMs = -1; };
+    void frameDelay(double deadlineMs, std::uint32_t presentRefreshCount, std::uint32_t syncRefreshCount, double syncMs) {
+        if (stillNow_ || delayCount_ >= kHolds) return;   // a still clock dates nothing
+        const double d = vblankMinusDeadlineMs(deadlineMs, presentRefreshCount, syncRefreshCount, syncMs, periodMs_);
+        if (d != kNoDelay) delays_[delayCount_++] = d;
+    }
     struct Hold { std::uint8_t refreshes = 0; bool generated = false; std::uint32_t id = 0; std::int8_t phaseBin = -1; bool late = false; };
     struct Gap { std::uint32_t frames = 0, refreshes = 0; };
     void summariseHolds(Summary& s) {
@@ -330,8 +374,11 @@ private:
         late_ = lateReadySeenLate_ = lateCapacity_ = lateOther_ = 0;
         lateBySubframe_ = {};
         lateAtCap1_ = 0;
+        delayCount_ = 0;
     }
     std::array<Frame, kRing> ring_{};
+    std::array<double, kHolds> delays_{};   // Package 20: per-frame vblank - deadline (ms) of this window
+    std::size_t delayCount_ = 0;
     Frame named_{};
     std::array<double, kIntervals> intervals_{};
     std::array<Hold, kHolds> holds_{};
@@ -423,7 +470,18 @@ inline std::string formatPushCadence(const PushOnScreenCadence::Summary& s, cons
         static_cast<unsigned long long>(s.lateBySubframe[2]), static_cast<unsigned long long>(s.lateBySubframe[3]), c.directPath, c.driverVrr, c.foreground,
         c.reflex, c.syncInterval, c.hold ? c.hold : "off", c.holdSync, c.holdTrials, c.holdKept, c.holdBackoffs,
         static_cast<unsigned long long>(s.lateAtCap1), c.otherCapMs);
-    return std::string(line) +
+    // Package 20 (stream "s15-time"): the per-frame delay after the schedule (PushOnScreenCadence::vblankMinusDeadlineMs).
+    // Signed: a frame shown before its deadline has a negative delay; "none" without a dated frame.
+    char delay[200];
+    if (s.frameDelaySamples)
+        std::snprintf(delay, sizeof delay, " frameDelayMeanMs=%.3f frameDelayP50Ms=%.3f frameDelayP95Ms=%.3f frameDelaySamples=%llu", s.frameDelayMeanMs,
+                      s.frameDelayP50Ms, s.frameDelayP95Ms, static_cast<unsigned long long>(s.frameDelaySamples));
+    else
+        std::snprintf(delay, sizeof delay, " frameDelayMeanMs=none frameDelayP50Ms=none frameDelayP95Ms=none frameDelaySamples=0");
+    return std::string(line) + delay +
+        " (frameDelay* = each dated frame's first vblank minus the time its schedule meant it to go out: Windows' queue and composition, the "
+        "sync interval and the Present phase, not the capture, the GPU or the learned phase; dated like [display-latency]; none under a still "
+        "refresh clock; a negative value is a frame shown before its deadline)"
         " (how long each frame stayed on the screen, from DXGI frame statistics, not photons: PresentRefreshCount of two shown presents named by "
         "consecutive readings; one reading per Present, so short holds are named less often: evenPct (frames with their own hold) is biased "
         "upwards; gaps = runs of n frames between two named presents with their total refreshes known (gapUneven: total != n x expected, at least "

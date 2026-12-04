@@ -75,6 +75,7 @@ class Present:
     end: int          # host 100 ns, Present returned
     arrival: int      # host 100 ns, capture arrival of the item's source
     generated: bool
+    late: float = 0.0  # ms after its paced deadline (Present call; 0 when not paced)
 
 
 @dataclass
@@ -103,6 +104,10 @@ class Run:
     exit_totals: list = field(default_factory=list)      # (log seconds, {exit: session total}) from [capture-timing] lowDelayExits=
     fg_drops: list = field(default_factory=list)         # dicts of [fg-drops] (session totals of generated frames dropped)
     capture_gaps: list = field(default_factory=list)     # dicts of [capture-gap] (Package 19 B4: one per capture event)
+    admission: list = field(default_factory=list)        # dicts of [live-fg-admission] (Package 20: pastDeadlineRejected)
+    dedup: list = field(default_factory=list)            # dicts of [content-dedup] (per second)
+    capacity_losses: list = field(default_factory=list)  # (startHost100ns, lossMs) of [e2e-capacity-loss] (Package 20 round 3)
+    ride: list = field(default_factory=list)             # dicts of [ride-through] (session totals)
 
 
 def parse_log(text: str, run: Run) -> None:
@@ -120,7 +125,8 @@ def parse_log(text: str, run: Run) -> None:
         if tag == "pacing-sample":
             d = kv(msg)
             try:
-                run.presents.append(Present(int(d["pts"]), int(d["end"]), int(d.get("arrival", 0)), truthy(d.get("generated"))))
+                run.presents.append(Present(int(d["pts"]), int(d["end"]), int(d.get("arrival", 0)), truthy(d.get("generated")),
+                                            number(d.get("lateMs"), 0.0)))
             except (KeyError, ValueError):
                 pass
         elif tag == "submit":
@@ -161,6 +167,15 @@ def parse_log(text: str, run: Run) -> None:
             run.fg_drops.append(kv(msg))
         elif tag == "capture-gap":
             run.capture_gaps.append(kv(msg))
+        elif tag == "live-fg-admission":
+            run.admission.append(kv(msg))
+        elif tag == "content-dedup":
+            run.dedup.append(kv(msg))
+        elif tag == "e2e-capacity-loss":
+            d = kv(msg)
+            run.capacity_losses.append((int(number(d.get("startHost100ns"), 0)), number(d.get("lossMs"), 0.0)))
+        elif tag == "ride-through":
+            run.ride.append(kv(msg))
         elif tag == "capture-test":
             run.capture_test.append(msg)
         elif tag == "log-backpressure":
@@ -354,6 +369,8 @@ class Checks:
 OWNER = ["--hud-lock", "--smoothness", "--quality", "5", "--nv-low-latency", "--sync", "auto"]
 OWNER_ENV = {"VEYRA_TEST_FAKE_VFG_COST_MS": OWNER_COSTS}
 OWNER_HZ = "179.952"
+# Package 20 (stream "s15-time", round 3): his settings with smooth pacing (Vsync + variable refresh + cap) at 2X.
+RIDE = ["--hud-lock", "--quality", "5", "--nv-low-latency", "--smooth-pacing", "--multiplier", "2"]
 
 # name -> (clip kind, host arguments, extra environment, length kind)
 RUNS = {
@@ -404,6 +421,19 @@ RUNS = {
     # back on its line), with the capture event (default) and as Package 18 (VEYRA_TEST_RP_LEGACY_STALL_CLOCK=1).
     "stallCatchUp": ("card30", OWNER, dict(OWNER_ENV, VEYRA_TEST_REPLAY_STALL="6,140,87"), "main"),
     "stallCatchUpP18": ("card30", OWNER, dict(OWNER_ENV, VEYRA_TEST_REPLAY_STALL="6,140,87", VEYRA_TEST_RP_LEGACY_STALL_CLOCK="1"), "main"),
+    # Package 20 (stream "s15-time"): his 30 Hz card with duplicate removal on while the game repeats pictures (1, 4, 8 and 15
+    # a second, blocks of 4 s after a clean start; repeat_clip). The fix keeps the content clock on the game's frame grid;
+    # P19 restores Package 19's dating and Smoothness counting for the comparison (noted, not asserted).
+    "repeats30": ("card30rep", OWNER + ["--content-auto"], OWNER_ENV, "main"),
+    "repeats30P19": ("card30rep", OWNER + ["--content-auto"], dict(OWNER_ENV, VEYRA_TEST_RP_LEGACY_DEDUP_REPEAT="1", VEYRA_TEST_RP_LEGACY_SMOOTH_TROUBLE="1"), "main"),
+    # Round 3 (PushWidePair.h): the same clip with the pairs across a skipped game frame on their content times (round 2).
+    "repeats30W": ("card30rep", OWNER + ["--content-auto"], dict(OWNER_ENV, VEYRA_TEST_RP_LEGACY_WIDE_PAIR="1"), "main"),
+    # Package 20 (stream "s15-time", round 3): a loss of display capacity like his focus changes (Windows retired no frame for
+    # 45-70 ms, MEASURED), every 4 s, 50 / 60 / 70 ms in turn (VEYRA_TEST_RP_CAPACITY_LOSS), under Vsync (smooth pacing; 2X so
+    # that the 60 frames a second fit the 64 Hz runner). rideThrough: a real frame without capacity gives way to a ready pair
+    # behind it (PushRideThrough.h); P19: it waits, as in Package 19 (VEYRA_TEST_RP_LEGACY_RIDE_THROUGH=1).
+    "rideThrough": ("card30", RIDE, dict(OWNER_ENV, VEYRA_TEST_RP_CAPACITY_LOSS="4,50,60,70"), "main"),
+    "rideThroughP19": ("card30", RIDE, dict(OWNER_ENV, VEYRA_TEST_RP_CAPACITY_LOSS="4,50,60,70", VEYRA_TEST_RP_LEGACY_RIDE_THROUGH="1"), "main"),
     # Secondary: 59.94 Hz with every picture twice.
     "A": ("card60", ["--content-auto"], {}, "main"),
     "B": ("card60", ["--content-auto", "--low-delay"], {}, "main"),
@@ -489,11 +519,11 @@ def check_common(name: str, run: Run, summary: dict, checks: Checks) -> None:
                 f"fgBatchP50={s['fgBatchP50Ms']} delayWait={s['delayWaitMs']} delay={s['delayMs']}")
 
 
-def keeps_up(name: str, summary: dict, checks: Checks, minimum: float = 1.8) -> bool:
+def keeps_up(name: str, summary: dict, checks: Checks, minimum: float = 1.8, share: float = 0.9) -> bool:
     r = summary[name]["readout"]
     chosen = summary[name].get("meanMultiplier")
     if chosen and chosen < 2.9:   # Smoothness Mode at 2X part of the time (WARP): 90 % of (multiplier - 1)
-        minimum = round(0.9 * (chosen - 1.0), 2)
+        minimum = round(share * (chosen - 1.0), 2)
     return checks.check(r.get("generatedPerReal", 0) >= minimum,
                         f"{name}: the pipeline keeps up (>= {minimum} generated frames shown per real frame)", json.dumps(r))
 
@@ -634,6 +664,126 @@ def check_capture_events(name: str, run: Run, summary: dict, checks: Checks, leg
     checks.note(f"{name}: capture events (WARP, not a timing result)",
                 json.dumps({"events": [{k: e.get(k) for k in ("gaps", "freezeMs", "pairs", "fastCallbacks", "lineMovedMs", "phaseBeforeMs", "phaseNowMs")} for e in ev],
                             "snapsOverRun": span, "package18SnapsOverRun": legacy_span}))
+
+
+def readout_between(run: Run, start_s: float, end_s: float) -> dict:
+    """The real frame's readout (capture arrival -> its Present returned) between two times of the run (s after its first
+    real Present)."""
+    reals = [p for p in run.presents if not p.generated and p.arrival > 0]
+    if not reals:
+        return {"n": 0}
+    t0 = reals[0].end
+    ms = sorted((p.end - p.arrival) / 1e4 for p in reals if start_s * 1e7 <= p.end - t0 < end_s * 1e7)
+    if not ms:
+        return {"n": 0}
+    return {"n": len(ms), "meanMs": statistics.fmean(ms), "p95Ms": ms[min(len(ms) - 1, int(0.95 * len(ms)))]}
+
+
+def check_repeats(name: str, run: Run, summary: dict, checks: Checks, legacy, wide_legacy=None) -> None:
+    """Package 20 (stream "s15-time"): duplicate removal on his 30 Hz card while the game repeats pictures. The content clock
+    on the game's grid (gameSkips); the pairs across a skipped game frame recognised (widePairs) and admitted like any pair, on
+    a one-period pair's slots (PushWidePair.h, round 3: before it, e2e-quick 47257708007 rejected 25 of 118 with their deadline
+    past and 17 more as too close, which stepped Smoothness Mode down); at most 2 pairs rejected with their deadline past; no
+    more Smoothness step downs than with Package 19's counting; the generated frames keep up; the real frame's readout in the
+    15-a-second block within 10 ms of the 1-a-second block. repeats30W (VEYRA_TEST_RP_LEGACY_WIDE_PAIR=1) is noted beside it."""
+    def facts(r: Run) -> dict:
+        past = max((int(number(a.get("pastDeadlineRejected"), 0)) for a in r.admission), default=0)
+        wide = max((int(number(a.get("widePairs"), 0)) for a in r.admission), default=0)
+        wide_rejected = max((int(number(a.get("wideRejected"), 0)) for a in r.admission), default=0)
+        rejected = max((int(number(a.get("rejectedPairs"), 0)) for a in r.admission), default=0)
+        repeats = sum(int(number(d.get("repeats"), 0)) for d in r.dedup)
+        skips = sum(int(number(d.get("gameSkips"), 0)) for d in r.dedup)
+        downs = sum(1 for m in r.smooth if "event=change" in m and re.search(r"from=(\d)X to=(\d)X", m) and
+                    int(re.search(r"from=(\d)X to=(\d)X", m).group(1)) > int(re.search(r"from=(\d)X to=(\d)X", m).group(2)))
+        snaps = number(r.anchors[-1].get("snaps")) if r.anchors else None
+        return {"pastDeadlineRejected": past, "rejectedPairs": rejected, "widePairs": wide, "wideRejected": wide_rejected,
+                "repeats": repeats, "gameSkips": skips, "stepDowns": downs,
+                "snaps": snaps, "readout4to8": readout_between(r, 4, 8), "readout16to20": readout_between(r, 16, 20)}
+    f = facts(run)
+    summary[name]["repeats"] = f
+    checks.check(f["repeats"] >= 40, f"{name}: the clip's repeats reached duplicate removal (>= 40 dropped as repeats)", json.dumps(f))
+    checks.check(f["gameSkips"] >= 20, f"{name}: pictures after a game repeat kept on the game's grid ([content-dedup] gameSkips)", str(f["gameSkips"]))
+    checks.check(f["pastDeadlineRejected"] <= 2, f"{name}: at most 2 pairs rejected with their deadline already past", json.dumps(f))
+    checks.check(f["widePairs"] >= 20, f"{name}: the pairs across a skipped game frame were recognised (widePairs >= 20)", json.dumps(f))
+    checks.check(f["wideRejected"] <= max(2, f["widePairs"] // 5),
+                 f"{name}: those pairs admitted like any pair (at most a fifth rejected; never Smoothness trouble)", json.dumps(f))
+    a, b = f["readout4to8"], f["readout16to20"]
+    if a.get("n", 0) >= 20 and b.get("n", 0) >= 20:
+        checks.check(b["meanMs"] <= a["meanMs"] + 10.0, f"{name}: no delay growth with 15 repeats a second (readout mean within 10 ms of the 1-a-second block; his Package 19 phase grew 67 ms)",
+                     f"1/s {a['meanMs']:.2f} ms (n={a['n']}), 15/s {b['meanMs']:.2f} ms (n={b['n']}) - WARP: logic, not timing")
+    if wide_legacy is not None:
+        w = facts(wide_legacy)
+        summary[name]["repeatsRound2"] = w
+        checks.note(f"{name}: the same clip without the wide-pair slots (repeats30W, round 2)", json.dumps(w))
+    if legacy is not None:
+        g = facts(legacy)
+        summary[name]["repeatsPackage19"] = g
+        checks.note(f"{name}: the same clip with Package 19's dating and counting (repeats30P19)", json.dumps(g))
+        # On WARP Smoothness Mode can also step down for the runner's own slowness: compared with the same clip under
+        # Package 19, never more step downs.
+        checks.check(f["stepDowns"] <= g["stepDowns"], f"{name}: Smoothness Mode steps down no more often than with Package 19's counting",
+                     f"now {f['stepDowns']}, Package 19 {g['stepDowns']}; " + "; ".join(m[:160] for m in run.smooth[-2:]))
+    else:
+        checks.note(f"{name}: Smoothness Mode step downs (WARP)", str(f["stepDowns"]))
+
+
+def ride_effects(run: Run, content_ms: float = 1000.0 / 30.0) -> list:
+    """Per injected loss of display capacity: the real frames shown after it ends. lateReals: of the first four, how many went
+    out more than half a content interval after their deadlines (stale pictures; two or more in a row = a catch-up burst);
+    the age (capture arrival -> Present returned) of the first and of the third, and the steady age (median of the real
+    frames 2 s to 0.2 s before the loss)."""
+    reals = sorted((p for p in run.presents if not p.generated and p.arrival > 0), key=lambda p: p.end)
+    out = []
+    for start, loss in run.capacity_losses:
+        end = start + int(loss * 1e4)
+        before = sorted((p.end - p.arrival) / 1e4 for p in reals if start - 20000000 <= p.end < start - 2000000)
+        after = [p for p in reals if p.end >= end][:4]
+        if len(before) < 10 or len(after) < 3:
+            continue
+        out.append({"lossMs": loss, "steadyAgeMs": round(before[len(before) // 2], 2),
+                    "lateReals": sum(1 for p in after if p.late > content_ms / 2),
+                    "firstAgeMs": round((after[0].end - after[0].arrival) / 1e4, 2), "thirdAgeMs": round((after[2].end - after[2].arrival) / 1e4, 2),
+                    "lateMs": [round(p.late, 1) for p in after]})
+    return out
+
+
+def check_ride_through(name: str, run: Run, summary: dict, checks: Checks, legacy) -> None:
+    """Package 20 (stream "s15-time", round 3, PushRideThrough.h): after a loss of display capacity (as his focus changes) no
+    catch-up burst of stale real frames (at most the one Windows resumes with is late), the delay back to the steady one by the
+    third real frame, the newest picture first (no older than Package 19's). P19 (rideThroughP19) beside it: the same losses."""
+    effects = ride_effects(run)
+    summary[name]["rideThrough"] = {"losses": effects, "line": run.ride[-1] if run.ride else None}
+    checks.check(len(run.capacity_losses) >= 3 and len(effects) >= 3, f"{name}: losses of display capacity injected and measured",
+                 f"injected={len(run.capacity_losses)} measured={len(effects)}")
+    drops = int(number(run.ride[-1].get("drops"), 0)) if run.ride else 0
+    checks.check(drops > 0, f"{name}: real frames without capacity gave way ([ride-through] drops > 0)", json.dumps(run.ride[-1] if run.ride else None))
+    bursts = sum(1 for e in effects if e["lateReals"] >= 2)
+    # WARP's own display stalls (e2e-quick 47257708007: 9 ride-through episodes beside the 5 injected losses, waits up to
+    # 107 ms) can follow a loss: one loss of the run may show two late real frames.
+    checks.check(bursts <= 1, f"{name}: no catch-up burst after a loss (at most one late real frame; one loss of the run may meet a WARP stall)",
+                 json.dumps(effects))
+    # Back on the schedule by the third real frame: its lateness after its deadline ([pacing-sample] lateMs). Its age (arrival ->
+    # Present returned) is noted: on WARP it moves by +-5 ms between losses with the replay and the runner (e2e-quick
+    # 47270574262: +16.1 ms for a third frame only 6.3 ms late).
+    late3 = [e["lateMs"][2] for e in effects if len(e["lateMs"]) >= 3]
+    checks.check(bool(late3) and statistics.median(late3) <= 5.0 and max(late3) <= 15.0,
+                 f"{name}: back on the schedule by the third real frame after a loss (late median <= 5 ms, each <= 15; WARP)",
+                 json.dumps([round(x, 1) for x in late3]))
+    checks.note(f"{name}: the third real frame's age minus the steady age per loss", json.dumps([round(e["thirdAgeMs"] - e["steadyAgeMs"], 1) for e in effects]))
+    if legacy is not None:
+        old = ride_effects(legacy)
+        summary[name]["rideThroughPackage19"] = {"losses": old, "line": legacy.ride[-1] if legacy.ride else None}
+        kept = int(number(legacy.ride[-1].get("keptWaiting"), 0)) if legacy.ride else 0
+        checks.check(kept > 0, f"{name}: Package 19's run met the same case (rideThroughP19 [ride-through] keptWaiting > 0)",
+                     json.dumps(legacy.ride[-1] if legacy.ride else None))
+        bursts19 = sum(1 for e in old if e["lateReals"] >= 2)
+        checks.note(f"{name}: Package 19 after the same losses (catch-up bursts {bursts19} of {len(old)})", json.dumps(old))
+        if bursts19:
+            checks.check(bursts < bursts19, f"{name}: fewer losses with a catch-up burst than with Package 19", f"now {bursts}, Package 19 {bursts19}")
+        if effects and old:
+            first, first19 = statistics.fmean(e["firstAgeMs"] for e in effects), statistics.fmean(e["firstAgeMs"] for e in old)
+            checks.check(first <= first19 + 2.0, f"{name}: the first real frame after a loss is no older than with Package 19 (mean, 2 ms WARP margin)",
+                         f"now {first:.1f} ms, Package 19 {first19:.1f} ms")
 
 
 def check_mechanics(name: str, run: Run, summary: dict, checks: Checks) -> None:
@@ -939,6 +1089,11 @@ def assert_runs(runs: dict, checks: Checks, expect: str = "p15") -> dict:
             check_stall(name, runs[name], summary, checks, expect)
     if "stallCatchUp" in runs:
         check_capture_events("stallCatchUp", runs["stallCatchUp"], summary, checks, runs.get("stallCatchUpP18"))
+    if "repeats30" in runs:
+        keeps_up("repeats30", summary, checks)
+        check_repeats("repeats30", runs["repeats30"], summary, checks, runs.get("repeats30P19"), runs.get("repeats30W"))
+    if "rideThrough" in runs:
+        check_ride_through("rideThrough", runs["rideThrough"], summary, checks, runs.get("rideThroughP19"))
     for before, after in (("stallRide", "stallRideClock"), ("stallRide60", "stallRideClock60")):
         if before in summary and after in summary:
             def agg(n):
@@ -1130,9 +1285,54 @@ def print_excerpt(log: Path, before: int = 40, tagged: int = 80) -> None:
     print("----- end -----", flush=True)
 
 
+REPEAT_BLOCKS = ((4, 8, 1), (8, 12, 4), (12, 16, 8), (16, 99, 15))   # (from s, to s, repeats a second)
+
+
+def repeat_at(k: int) -> bool:
+    """Frame k of the 30 FPS repeats clip shows the frame before it again (a game hitch), by its second's block."""
+    second, f = divmod(k, 30)
+    for start, end, per in REPEAT_BLOCKS:
+        if start <= second < end:
+            return {1: f == 15, 4: f % 7 == 3 and f < 28, 8: f % 4 == 1, 15: f % 2 == 0}[per]
+    return False
+
+
+def repeat_clip(src: Path, dst: Path) -> None:
+    """The 30 FPS y4m clip with game hitches: a repeated frame is an exact copy of the frame shown before it, and the clip
+    continues from where it was afterwards (the game's time stood still), as his game's repeats look to duplicate removal."""
+    data = src.read_bytes()
+    end = data.index(b"\n")
+    header = data[:end].decode("ascii")
+    w = int(re.search(r" W(\d+)", header).group(1))
+    h = int(re.search(r" H(\d+)", header).group(1))
+    c = re.search(r" C(\S+)", header)
+    depth = 2 if c and ("p10" in c.group(1) or "p12" in c.group(1) or "p16" in c.group(1)) else 1
+    size = w * h * 3 // 2 * depth
+    frames, at = [], end + 1
+    while at < len(data):
+        nl = data.index(b"\n", at)
+        frames.append(data[nl + 1:nl + 1 + size])
+        at = nl + 1 + size
+    out, source, previous = [data[:end + 1]], 0, None
+    for k in range(len(frames)):
+        if repeat_at(k) and previous is not None:
+            picture = previous
+        else:
+            if source >= len(frames):
+                break
+            picture = frames[source]
+            source += 1
+        out.append(b"FRAME\n")
+        out.append(picture)
+        previous = picture
+    dst.write_bytes(b"".join(out))
+
+
 def make_clips(exe: Path, out: Path, size: str, seconds: int, uhd_seconds: int, wanted_kinds: set) -> dict:
     w, h = (int(v) for v in size.lower().split("x"))
     clips = {}
+    if "card30rep" in wanted_kinds:
+        wanted_kinds = set(wanted_kinds) | {"card30"}
     for kind, rate in (("card60", "59.94"), ("card30", "30")):
         if kind not in wanted_kinds:
             continue
@@ -1143,6 +1343,11 @@ def make_clips(exe: Path, out: Path, size: str, seconds: int, uhd_seconds: int, 
                 print(f"FAIL clip {kind} not written", flush=True)
                 continue
         clips[kind] = clip
+    if "card30rep" in wanted_kinds and "card30" in clips:
+        clip = out / f"card30rep-{w}x{h}.y4m"
+        if not clip.exists():
+            repeat_clip(clips["card30"], clip)
+        clips["card30rep"] = clip
     ffmpeg = shutil.which("ffmpeg")
     if (("uhd" in wanted_kinds and uhd_seconds > 0) or "hdr" in wanted_kinds) and not ffmpeg:
         print("NOTE 4K and HDR10 runs skipped: no ffmpeg on this machine (a lossless 4K clip is about 12 MB per frame)", flush=True)

@@ -744,6 +744,7 @@ bool VideoPresenter::dxgiPresent(PendingPresent& p,gfx::CommandSlotRing& ring){
     if(presented)pushFgHealth().presented(lastPresentCallHost100ns_,p.generated);
     if(presented)++thumbSequence_;   // stream "s12-pace": every Present has a number; one not probed leaves a gap
     if(presented)observeOnScreen(p.generated);   // stream "s12-pace": [cadence]
+    frameDeadline100ns_=0;   // Package 20: one deadline per Present, never carried to another
     watchPresentPath(lastPresentReturnHost100ns_,p.windowW,p.windowH);
     const auto ms=[](auto d){return std::chrono::duration<double,std::milli>(d).count();};
     const bool slow=ms(presentEnd-p.presentStart)>=80.0;
@@ -782,7 +783,9 @@ void VideoPresenter::observeOnScreen(bool generated){
     lastReading100ns_=lastPresentCallHost100ns_;
     const auto grid=sink_.refreshGrid();
     const double callMs=double(lastPresentCallHost100ns_)/10000;
-    onScreen_.presented(sink_.lastDatedPresentId(),generated,callMs,grid.period100ns>0?double(grid.lastVblank100ns)/10000:-1.0,grid.period100ns/10000);
+    onScreen_.presented(sink_.lastDatedPresentId(),generated,callMs,grid.period100ns>0?double(grid.lastVblank100ns)/10000:-1.0,grid.period100ns/10000,
+                        frameDeadline100ns_>0?double(frameDeadline100ns_)/10000:-1.0);   // Package 20: [cadence] frameDelay*
+    frameDeadline100ns_=0;
     if(thumbs_)thumbs_->collect([&](uint64_t sequence,bool frameGenerated,unsigned subframe,unsigned groupFrames,const float* thumb){frameGroups_.frame(sequence,frameGenerated,subframe,groupFrames,thumb);});
     if(!onScreen_.due(callMs))return;
     lastOnScreen_=onScreen_.take(callMs);
@@ -801,6 +804,13 @@ void VideoPresenter::observeOnScreen(bool generated){
     veyra::log::info("cadence",formatPushCadence(lastOnScreen_,context));
     pushOnScreenBoard().publish(pushCadencePathCode(lastOnScreen_,context),lastOnScreen_.k,lastOnScreen_.evenPctMin,lastOnScreen_.evenPctMax,lastOnScreen_.spacingEvenPct,
         context.directPath==1&&context.driverVrr==1&&context.foreground==1,callMs);
+}
+bool VideoPresenter::refreshFollowsFrames()const{
+    if(sink_.xess()||sink_.presentTearing()||!(refreshHz_>=1.0))return false;
+    if(onScreen_.clockStillNow()||lastOnScreen_.clockFrozen)return true;
+    // His Package 19 log in front: [cadence] periodMs 7.5-13.8 ms on a 179.952 Hz panel (5.557 ms); behind (composed): 5.557.
+    const double period=double(sink_.refreshGrid().period100ns),nominal=1e7/refreshHz_;
+    return period>1.25*nominal;
 }
 int64_t VideoPresenter::statisticsReadingDue()const{
     if(!statsReadings_||!hasPresented_||sink_.xess()||!lastReading100ns_)return 0;
@@ -884,6 +894,9 @@ void VideoPresenter::judgeComposedHold(const PushOnScreenCadence::Summary& s,con
                     std::abs(s.periodMs-nominalMs)<=0.02*nominalMs&&s.k>=2;
     w.k=s.k;w.evenPctMin=s.evenPctMin;w.evenPctMax=s.evenPctMax;w.coveredPct=s.coveredPct;
     w.waits=s.capacityWaits;w.drops=drops;w.toScreenP50Ms=toScreen;w.readoutMs=readout;
+    // Package 20 (stream "s15-time"): the per-frame delay judges the trial when the window dated enough frames (at least 100 of
+    // about 900 at 90 FPS; [cadence] frameDelaySamples).
+    w.frameDelayMs=s.frameDelaySamples>=100?s.frameDelayMeanMs:kPushNoFrameDelay;
     const auto before=composedHold_.state();
     if(!composedHold_.window(w,nowMs))return;
     const auto b=composedHold_.baseline();
@@ -892,18 +905,21 @@ void VideoPresenter::judgeComposedHold(const PushOnScreenCadence::Summary& s,con
         "state={} from={} reason={} syncInterval={} k={} windowEvenPct={:.1f}..{:.1f} baselineEvenMid={:.1f} measuredEvenMid={:.1f} baselineWaits={} "
         "measuredWaits={} baselineDrops={} measuredDrops={} baselineToScreenP50Ms={:.2f} measuredToScreenP50Ms={:.2f} baselineReadoutMs={:.2f} "
         "measuredReadoutMs={:.2f} baselineCaptureToScreenMs={:.2f} measuredCaptureToScreenMs={:.2f} addedMs={:.2f} trials={} kept={} backoffs={} "
-        "backoffUntilS={:.0f} foreground={} coversMonitor={} vrrEnabled={} "
+        "backoffUntilS={:.0f} foreground={} coversMonitor={} vrrEnabled={} baselineFrameDelayMs={:.3f} measuredFrameDelayMs={:.3f} frameDelayAddedMs={:.3f} "
         "(the hold on a composed fixed refresh, PushComposedHold.h: a baseline window without it, a trial window with sync interval k and "
         "the Present phase locked kOffsetMs after the vblank, twice; kept only when every trial raises the even share at least 10 points, "
-        "capacity waits by at most 3 and drops by at most 2 per window, and the way from the capture callback to the screen (readout + "
-        "Present-to-screen median; the lock moves time between the two) by at most 0.5 ms; addedMs = that difference, -1 unknown; a window "
-        "without that measure decides nothing; any end but a change of the foreground window backs off 1, 2, 4, 8, then 15 minutes; "
+        "capacity waits by at most 3 and drops by at most 2 per window, and the frames' own delay after their deadline (frameDelay: the "
+        "mean of each dated frame's first vblank minus its deadline, [cadence] frameDelayMeanMs; Package 20) by at most 0.5 ms, or, when a "
+        "window lacks it, the way from the capture callback to the screen (readout + Present-to-screen median; the lock moves time between "
+        "the two) by at most 0.5 ms; addedMs = that whole-way difference, frameDelayAddedMs = the per-frame one, -1000000000 unknown; a "
+        "window with neither measure decides nothing; any end but a change of the foreground window backs off 1, 2, 4, 8, then 15 minutes; "
         "VEYRA_TEST_RP_LEGACY_COMPOSED_HOLD = 1 turns it off)",
         PushComposedHold::name(composedHold_.state()),PushComposedHold::name(before),composedHold_.reason(),composedHold_.syncInterval(),s.k,
         s.evenPctMin,s.evenPctMax,b.evenMid,t.evenMid,b.waits,t.waits,b.drops,t.drops,b.toScreenP50Ms,t.toScreenP50Ms,b.readoutMs,t.readoutMs,
         b.totalMs(),t.totalMs(),b.totalMs()>=0&&t.totalMs()>=0?t.totalMs()-b.totalMs():-1.0,composedHold_.trials(),composedHold_.kept(),
         composedHold_.backoffs(),composedHold_.state()==PushComposedHold::State::Backoff?(composedHold_.backoffUntilMs()-nowMs)/1000:0.0,
-        foreground_,holdCovers_,vrr_.enabled?1:0));
+        foreground_,holdCovers_,vrr_.enabled?1:0,b.frameDelayMs,t.frameDelayMs,
+        b.hasFrameDelay()&&t.hasFrameDelay()?t.frameDelayMs-b.frameDelayMs:kPushNoFrameDelay));
 }
 void VideoPresenter::recordOverlay(ID3D12Device* device,ID3D12GraphicsCommandList* list,pipeline::EnhanceGraph& graph,ID3D12Resource* backBuffer,unsigned backBufferIndex,unsigned windowW,unsigned windowH,bool& uploaded,bool& drew){
     uploaded=drew=false;

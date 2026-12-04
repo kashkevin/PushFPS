@@ -192,6 +192,9 @@ jobs:
             '#include "veyra/engine/PushComposedHold.h"',
             '#include "veyra/engine/PushCaptureEvent.h"',
             '#include "veyra/engine/PushGapEvidence.h"',
+            '#include "veyra/engine/PushLateSpread.h"',
+            '#include "veyra/engine/PushRideThrough.h"',
+            '#include "veyra/engine/PushWidePair.h"',
             '#include "veyra/core/SceneFlash.h"',
             '#include "veyra/core/SceneCadenceAnalyzer.h"',
             'int main() { return 0; }') | Set-Content -Encoding ascii out\headers.cpp

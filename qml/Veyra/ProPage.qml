@@ -1902,7 +1902,8 @@ VPage {
                                     onToggled: checked => veyra.turnAssist = checked
                                 }
                             }
-                            PushEffectNote { objectName: "list-fg-note-turnAssist"; effect: fgEffect.facts; setting: "turnAssist"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 1 }
+                            // Package 20 stream "gpu": switched live (EnhanceGraph::setTurnAssist), so a change no longer pauses the picture.
+                            PushEffectNote { objectName: "list-fg-note-turnAssist"; effect: fgEffect.facts; setting: "turnAssist"; visible: veyra.fgBackendName === "vfg" }
                             // Package 19 stream "motion": Detail restore, NVIDIA VFG only, off by default (EnhancementSettings::detailRestore).
                             VRow {
                                 objectName: "list-fg-detailrestore-row"
@@ -1915,7 +1916,8 @@ VPage {
                                     onToggled: checked => veyra.detailRestore = checked
                                 }
                             }
-                            PushEffectNote { objectName: "list-fg-note-detailRestore"; effect: fgEffect.facts; setting: "detailRestore"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 1 }
+                            // Package 20 stream "gpu": its passes are made beside the engine, so switching it no longer pauses the picture.
+                            PushEffectNote { objectName: "list-fg-note-detailRestore"; effect: fgEffect.facts; setting: "detailRestore"; visible: veyra.fgBackendName === "vfg" }
                             VRow {
                                 label: qsTr("DLSS 性能模式")
                                 visible: veyra.fgBackendName === "dlss"

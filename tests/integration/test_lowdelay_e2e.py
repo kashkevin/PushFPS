@@ -245,3 +245,48 @@ def test_exits_counted_after_start_up_from_the_per_second_totals():
     run.exit_totals = [(100.0, {"skipped": 0, "late": 0}), (102.0, {"skipped": 1, "late": 0}),      # a start-up exit
                        (104.0, {"skipped": 1, "late": 0}), (115.0, {"skipped": 1, "late": 1})]     # a late one near the end
     assert e2e.exit_counts(run) == {"skipped": 0, "late": 1}
+
+
+def ride_log(burst: bool) -> str:
+    """Package 20 (stream "s15-time", round 3): 2X pairs for 20 s with three 60 ms losses of display capacity at 5, 9 and 13 s.
+    After each loss: one late real frame (the newest picture, ride-through) or two stale ones in a row (Package 19)."""
+    base, t = 10_000_000_000, 333_333
+    starts = [base + s * 10_000_000 for s in (5, 9, 13)]
+    lines = []
+    for k in range(600):
+        arrival = base + k * t
+        end = arrival + 400_000   # steady age 40 ms
+        if any(s - 50_000 <= end < s + 1_200_000 for s in starts):
+            continue   # nothing shown from the loss until 120 ms after its start but the frames below
+        for gen, e in ((True, end - t // 2), (False, end)):
+            lines.append(f"{TS} t=3 [INFO ] [pacing-sample] mode=0 enabled=true sync=1 pts={k * t} begin={e - 100} end={e} ready=0 process=0 "
+                         f"generated={'true' if gen else 'false'} queue=1 lateMs=0.000 arrival={arrival} deadlinePaced=true duringProcess=false")
+    for s in starts:
+        end = s + 600_000
+        shown = [(end + 5_000, 60.0, 1_000_000), (end + 160_000, 30.0, 700_000)] if burst else [(end + 5_000, 20.0, 600_000)]
+        for e, late, age in shown:
+            lines.append(f"{TS} t=3 [INFO ] [pacing-sample] mode=0 enabled=true sync=1 pts=0 begin={e - 100} end={e} ready=0 process=0 "
+                         f"generated=false queue=2 lateMs={late:.3f} arrival={e - age} deadlinePaced=true duringProcess=false")
+        lines.append(f"{TS} t=9 [INFO ] [e2e-capacity-loss] loss=1 startHost100ns={s} lossMs=60.0 (TEST ONLY)")
+    lines.sort(key=lambda line: int(e2e.kv(line).get("end", e2e.kv(line).get("startHost100ns", 0))))
+    ride = "drops=0 episodes=0 keptWaiting=3" if burst else "drops=4 episodes=3 keptWaiting=0"
+    lines.insert(0, f"{TS} t=1 [WARN ] [vfg] TEST-ONLY fake VFG (VEYRA_TEST_FAKE_VFG=1): ... size=480x270 format=28 multiplier=2")
+    lines.append(f"{TS} t=9 [INFO ] [ride-through] {ride} meanWaitMs=22.0 maxWaitMs=24.0 limitMs=23.4 resumed=3 (session totals ...)")
+    return "\n".join(lines)
+
+
+def test_ride_through_burst_and_recovery(tmp_path):
+    now, old = make(tmp_path, "rideThrough", ride_log(False), "idle", "switch-off"), make(tmp_path, "rideThroughP19", ride_log(True), "idle", "switch-off")
+    eff, eff19 = e2e.ride_effects(now), e2e.ride_effects(old)
+    assert [e["lateReals"] for e in eff] == [1, 1, 1] and [e["lateReals"] for e in eff19] == [2, 2, 2]
+    assert all(abs(e["thirdAgeMs"] - e["steadyAgeMs"]) < 0.5 for e in eff) and all(e["firstAgeMs"] == 60.0 for e in eff)
+    checks = e2e.Checks()
+    e2e.assert_runs({"rideThrough": now, "rideThroughP19": old}, checks, "fixed")
+    names = {c["name"] for c in failed(checks)}
+    assert not any(n.startswith("rideThrough:") for n in names), names
+    # Package 19's shape under the new run's name: the burst is caught.
+    checks = e2e.Checks()
+    e2e.assert_runs({"rideThrough": make(tmp_path, "bursty", ride_log(True), "idle", "switch-off")}, checks, "fixed")
+    names = {c["name"] for c in failed(checks)}
+    assert "rideThrough: no catch-up burst after a loss (at most one late real frame; one loss of the run may meet a WARP stall)" in names
+    assert "rideThrough: real frames without capacity gave way ([ride-through] drops > 0)" in names

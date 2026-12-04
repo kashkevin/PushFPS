@@ -174,6 +174,10 @@ struct PushSmoothConfig {
     std::int64_t gate100ns = 5000000;          // a higher multiplier the target asks for (content rate fell) after 0.5 s
     std::int64_t upHold100ns = 50000000;       // 5 s of headroom at the level above before a step up after trouble
     std::int64_t upLockout100ns = 100000000;   // and at least 10 s after the last step down
+    // PushFPS Package 20 (stream "s15-time", the owner's 00:57 episode of 3 Dec: 3X -> 2X -> 3X -> 2X within 40 s, each change
+    // a 46-91 ms gap): the hook uses this instead, so a step down is never followed by a step up within a minute (and a level
+    // that falls twice still stays down for the revision). PushSmoothHook; VEYRA_TEST_RP_LEGACY_SMOOTH_TROUBLE = 1: 10 s.
+    static constexpr std::int64_t kPackage20UpLockout100ns = 600000000;
     double highLoad = 0.92;                    // predicted GPU time / pair interval above this: trouble
     double lowLoad = 0.75;                     // the level above predicted under this: room to step up
     double rejectedShare = 0.10;               // more than 10 % of the tick's pairs rejected by admission: trouble

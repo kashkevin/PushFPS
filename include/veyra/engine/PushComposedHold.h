@@ -84,7 +84,13 @@ struct PushComposedHoldWindow {
     std::uint64_t drops = 0;          // frames dropped for display capacity
     double toScreenP50Ms = -1;        // Present -> vblank median of the window (-1 unknown)
     double readoutMs = -1;            // the delay readout (capture callback -> real frame's Present returned), the window's mean
+    // Package 20 (stream "s15-time", the per-frame measure the Package 19 review asked for): the mean of each dated frame's
+    // first vblank minus its deadline ([cadence] frameDelayMeanMs; PushOnScreenCadence::vblankMinusDeadlineMs). It holds only
+    // what comes after the schedule (Windows' queue and composition, the sync interval, the Present phase), so a hold that adds
+    // a refresh shows up here whatever the scene does to the capture or the GPU. Signed; kNoFrameDelay when not measured.
+    double frameDelayMs = -1.0e9;
 };
+inline constexpr double kPushNoFrameDelay = -1.0e9;
 
 // Review 1 (S14_PRESENT_REVIEW1, M1-M3, S3), 3 Dec 2026:
 //   - entry needs evidence of composition on (nearly) every Present of a whole window: PushFPS not in front, or its window
@@ -144,7 +150,7 @@ public:
         windowPresents_ = windowQualified_ = 0;
         const bool composedFixed = w.composedFixed && evidence;
         const bool valid = composedFixed && w.evenPctMin >= 0 && w.evenPctMax >= w.evenPctMin && w.coveredPct >= kMinCoveredPct;
-        const Measure m{valid ? (w.evenPctMin + w.evenPctMax) / 2 : -1, w.waits, w.drops, w.toScreenP50Ms, w.readoutMs};
+        const Measure m{valid ? (w.evenPctMin + w.evenPctMax) / 2 : -1, w.waits, w.drops, w.toScreenP50Ms, w.readoutMs, w.frameDelayMs};
         if (!composedFixed) {
             if (applying()) backoff("window-not-composed-fixed", nowMs);
             else if (state_ != State::Off) leave("window-not-composed-fixed", nowMs);
@@ -158,14 +164,14 @@ public:
             pairs_ = 0;
             break;
         case State::Baseline:
-            if (!pure || !valid || m.totalMs() < 0) break;   // measure again (nothing was applied)
+            if (!pure || !valid || !m.measured()) break;   // measure again (nothing was applied)
             if (w.k != k_) { k_ = w.k; break; }               // the rate moved: measure again at the new k
             base_[pairs_] = m;
             set(State::Trial, pairs_ == 0 ? "baseline-measured" : "baseline-measured-again", nowMs);
             ++trials_;
             break;
         case State::Trial:
-            if (!pure || !valid || m.totalMs() < 0) { backoff("trial-not-measurable", nowMs); break; }   // review 1 M2
+            if (!pure || !valid || !m.measured()) { backoff("trial-not-measurable", nowMs); break; }   // review 1 M2
             trial_ = m;
             if (const char* why = worse(m, base_[pairs_], kGainPoints)) { backoff(why, nowMs); break; }
             if (++pairs_ < kPairs) { set(State::Baseline, "trial-better-measure-again", nowMs); break; }
@@ -174,7 +180,7 @@ public:
             ++kept_;
             break;
         case State::Hold:
-            if (!valid || m.totalMs() < 0) {
+            if (!valid || !m.measured()) {
                 if (++holdUnmeasured_ >= kHoldUnmeasured) backoff("hold-not-measurable", nowMs);
                 break;
             }
@@ -204,8 +210,12 @@ public:
     double backoffUntilMs() const { return backoffUntil_; }
     struct Measure {
         double evenMid = -1; std::uint64_t waits = 0, drops = 0; double toScreenP50Ms = -1; double readoutMs = -1;
+        double frameDelayMs = kPushNoFrameDelay;   // Package 20: per-frame vblank - deadline, the window's mean (signed)
         // Capture callback -> screen: the readout plus the Present-to-screen median (-1 when either is unknown).
         double totalMs() const { return toScreenP50Ms >= 0 && readoutMs >= 0 ? readoutMs + toScreenP50Ms : -1; }
+        bool hasFrameDelay() const { return frameDelayMs > kPushNoFrameDelay / 2; }
+        // A window judges something when it has the per-frame delay or (Package 19's measure) the whole way.
+        bool measured() const { return hasFrameDelay() || totalMs() >= 0; }
     };
     // The baseline a kept hold is checked against: the mean of the kPairs baselines (or the last one measured).
     Measure baseline() const {
@@ -213,11 +223,16 @@ public:
         Measure b;
         b.evenMid = 0; b.toScreenP50Ms = 0; b.readoutMs = 0;
         std::uint64_t waits = 0, drops = 0;
+        bool delays = true;
+        double delay = 0;
         for (unsigned i = 0; i < n; ++i) {
             b.evenMid += base_[i].evenMid / n; b.toScreenP50Ms += base_[i].toScreenP50Ms / n; b.readoutMs += base_[i].readoutMs / n;
             waits += base_[i].waits; drops += base_[i].drops;
+            delays = delays && base_[i].hasFrameDelay();
+            delay += base_[i].frameDelayMs / n;
         }
         b.waits = waits / n; b.drops = drops / n;
+        b.frameDelayMs = delays ? delay : kPushNoFrameDelay;
         return b;
     }
     const Measure& trial() const { return trial_; }
@@ -239,6 +254,14 @@ private:
         if (m.evenMid < base.evenMid + points) return "even-share-not-better";
         if (m.waits > base.waits + kWaitSlack) return "capacity-waits";
         if (m.drops > base.drops + kDropSlack) return "capacity-drops";
+        // Package 20: with the per-frame delay on both sides it decides alone (the scene moves the whole-way readout by a median
+        // 1.47 ms between his unfocused windows, the reviewer's numbers, more than the 0.5 ms this rule allows); without it on
+        // both, Package 19's whole-way rule as before, and a window with neither judges nothing (measured()).
+        if (m.hasFrameDelay() && base.hasFrameDelay()) {
+            if (m.frameDelayMs > base.frameDelayMs + kTotalSlackMs) return "frame-delay-longer";
+            return nullptr;
+        }
+        if (m.totalMs() < 0 || base.totalMs() < 0) return "not-comparable";
         if (m.totalMs() > base.totalMs() + kTotalSlackMs) return "capture-to-screen-longer";
         return nullptr;
     }
