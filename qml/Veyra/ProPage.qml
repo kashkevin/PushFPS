@@ -1770,6 +1770,9 @@ VPage {
                             on: veyra.fgEnabled
                             onToggled: on => veyra.fgEnabled = on
                             open: true
+                            // Stream "s12-settings": what runs now, and a status line under each row from the same facts as [settings-effect].
+                            PushEffectBoard { id: fgEffect; active: fgCard.open }
+                            PushRunningNow { objectName: "list-fg-running-now"; effect: fgEffect.facts; Layout.bottomMargin: 4 }
 
                             VRow {
                                 label: qsTr("补帧方式")
@@ -1808,6 +1811,7 @@ VPage {
                                     onPicked: id => veyra.fgMultiplier = Number(id)
                                 }
                             }
+                            PushEffectNote { objectName: "list-fg-note-multiplier"; effect: fgEffect.facts; setting: "multiplier"; pauseSeconds: veyra.fgBackendName === "vfg" ? 3 : 1 }
                             // PushFPS adaptive multiplier (EnhancementSettings::fgAdaptive): the multiplier
                             // above becomes the ceiling. XeSS paces itself; 2X-only backends have nothing to adapt.
                             VRow {
@@ -1826,6 +1830,7 @@ VPage {
                                     }
                                 }
                             }
+                            PushEffectNote { objectName: "list-fg-note-adaptive"; effect: fgEffect.facts; setting: "adaptive"; alsoDedup: true }
                             // PushFPS measurements: ground-truth quality (any source with CPU frames) and the
                             // Remote Play latency test (PS5 streaming).
                             VRow {
@@ -1852,6 +1857,7 @@ VPage {
                                     }
                                 }
                             }
+                            PushEffectNote { objectName: "list-fg-note-pacingRepair"; effect: fgEffect.facts; setting: "pacingRepair"; alsoDedup: true }
                             VRow {
                                 objectName: "list-fg-hudlock-row"
                                 label: qsTr("实时 HUD 锁定")
@@ -1863,6 +1869,53 @@ VPage {
                                     onToggled: checked => veyra.hudLock = checked
                                 }
                             }
+                            PushEffectNote { objectName: "list-fg-note-hudLock"; effect: fgEffect.facts; setting: "hudLock"; pauseSeconds: 1 }
+                            // Stream "s13-hud": HUD Guard and its soft-edge rule, each with its own switch under Live HUD Lock
+                            // (the rows of the quick setup: PushHudGuardRow / PushHudMarkRow; live facts from [settings-effect]).
+                            PushHudGuardRow {
+                                id: listHudGuardRow
+                                objectName: "list-fg-hudguard-row"
+                                switchName: "list-fg-hudguard"
+                                visible: !veyra.presentationOwned
+                                // Review 2 SHOULD 2: nothing runs while frame generation is off.
+                                fgOn: veyra.fgEnabled === true
+                                lockOn: veyra.fgEnabled === true && veyra.hudLock === true
+                                live: fgEffect.facts
+                            }
+                            PushEffectNote { objectName: "list-fg-note-hudGuard"; effect: fgEffect.facts; setting: "hudGuard"; pauseSeconds: 1 }
+                            PushHudMarkRow {
+                                objectName: "list-fg-hudmark-row"
+                                switchName: "list-fg-hudmark"
+                                visible: !veyra.presentationOwned
+                                possible: listHudGuardRow.lockOn && listHudGuardRow.guardOn
+                                live: fgEffect.facts
+                            }
+                            // Stream "s13-turn": Turn assist, NVIDIA VFG only, off by default (EnhancementSettings::turnAssist).
+                            VRow {
+                                objectName: "list-fg-turnassist-row"
+                                label: qsTr("转向辅助（试验）")
+                                visible: veyra.fgBackendName === "vfg"
+                                hint: qsTr("只用于 NVIDIA VFG。转动镜头时，先把整幅画面共同的位移从两帧原帧里去掉再交给补帧，补出来的帧再按各自的时间放回原位；只按整像素移动，不缩放、不变糊。每对原帧单独判断：画面里有两种不同的运动、大面积静止的内容，或位移太小、太大时，这一对帧照常处理。注意：准星、玩家角色和其他固定在屏幕上的小东西不会被排除，在补帧里它们要跟着整个转动移动，所以它们的重影（包括准星）可能比不开时出现得更远；逆着转向移动的小物体在补帧里的运动会变大。比较开和关时请打开“实时 HUD 锁定”。在 NVIDIA 的补帧上是否更清晰还没有在真实显卡上验证；开启“更低延迟”时不起作用。开启后每对原帧多一次估算和拷贝，估算本身要多久还不知道；被处理的那一对帧，第一帧补帧会晚约 0.5–1 毫秒显示（估计，未实测）")
+                                VSwitch {
+                                    objectName: "list-fg-turnassist"
+                                    checked: veyra.turnAssist === true
+                                    onToggled: checked => veyra.turnAssist = checked
+                                }
+                            }
+                            PushEffectNote { objectName: "list-fg-note-turnAssist"; effect: fgEffect.facts; setting: "turnAssist"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 1 }
+                            // Package 19 stream "motion": Detail restore, NVIDIA VFG only, off by default (EnhancementSettings::detailRestore).
+                            VRow {
+                                objectName: "list-fg-detailrestore-row"
+                                label: qsTr("细节恢复（试验）")
+                                visible: veyra.fgBackendName === "vfg"
+                                hint: qsTr("只用于 NVIDIA VFG。画面运动时，补帧会丢掉大部分最细的细节。开启后，每一帧补帧从时间上更近的那张原帧里，按测得的运动取回最细的一层细节；补帧的位置和较粗的画面不变。只在两张原帧彼此一致、又与补帧一致的地方取回，同一对原帧之间的补帧在同样的地方取回。离线模拟中大部分最细的细节回到了原帧的水平，少数细节很密的地方（如草木）比原帧稍锐；在真实显卡上的效果还没有验证。已知不足（离线模拟）：草木等不规则运动一两个像素的地方，细节可能放到稍有偏差的位置；“实时 HUD 锁定”还没识别出的 HUD（开始的几秒，或关闭“实时 HUD 锁定”时）只有画面正中的准星区域受保护，对比度低、带描边的 HUD 元素可能在旁边出现淡淡的副本或变淡；两张原帧之间转动超过约 200 像素时不取回（开启转向辅助时除外）。“实时 HUD 锁定”已识别的像素和准星区域既不改动、也不取用；“实时 HUD 锁定”以没有识别结果的旧方式运行时不开启。第一次开启时要创建约 210 MB（4K；开启转向辅助时约 300 MB）显存的缓冲区，可能卡顿一次；显存不足时不开启。每一帧补帧都多一次处理，补帧会因此稍晚显示（估计第一帧约 0.6–1.0 毫秒，第二帧约 1.2–1.7 毫秒，开启转向辅助时更多；未实测）。开启“更低延迟”时，被预测的那一对帧不处理")
+                                VSwitch {
+                                    objectName: "list-fg-detailrestore"
+                                    checked: veyra.detailRestore === true
+                                    onToggled: checked => veyra.detailRestore = checked
+                                }
+                            }
+                            PushEffectNote { objectName: "list-fg-note-detailRestore"; effect: fgEffect.facts; setting: "detailRestore"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 1 }
                             VRow {
                                 label: qsTr("DLSS 性能模式")
                                 visible: veyra.fgBackendName === "dlss"
@@ -1886,6 +1939,7 @@ VPage {
                                     onPicked: id => veyra.vfgQuality = Number(id)
                                 }
                             }
+                            PushEffectNote { objectName: "list-fg-note-vfgQuality"; effect: fgEffect.facts; setting: "vfgQuality"; visible: veyra.fgBackendName === "vfg"; pauseSeconds: 3 }
                             VRow {
                                 label: qsTr("PushFlow 档位")
                                 visible: veyra.fgBackendName === "pushflow"
@@ -1939,7 +1993,7 @@ VPage {
                             VRow {
                                 label: qsTr("VFG 自动调控")
                                 visible: veyra.fgBackendName === "vfg"
-                                enabled: veyra.vfgQuality !== 0 && veyra.fgMultiplier === 2
+                                enabled: veyra.vfgQuality > 0 && veyra.vfgQuality < 3 && veyra.fgMultiplier === 2   // s12 D2: mixed levels 3-5 never load the faster model (VfgBackend.cpp)
                                 opacity: enabled ? 1 : 0.5
                                 hint: qsTr("实时采集 2X 时，当前档来不及赶上屏幕刷新，这一对帧就改用下一档，不丢帧也不加延迟。多占约 2 GB 显存，显存不够时不生效")
                                 VSwitch {
@@ -1948,6 +2002,7 @@ VPage {
                                     onToggled: checked => veyra.vfgAutoRegulate = checked
                                 }
                             }
+                            PushEffectNote { objectName: "list-fg-note-vfgAutoRegulate"; effect: fgEffect.facts; setting: "vfgAutoRegulate"; visible: veyra.fgBackendName === "vfg" && parts.length > 0 }
                             VRow {
                                 label: qsTr("严格补帧节奏")
                                 hint: qsTr("帧同步 · 默认关闭")
@@ -1956,6 +2011,7 @@ VPage {
                                     onToggled: checked => veyra.fgStrict = checked
                                 }
                             }
+                            PushEffectNote { objectName: "list-fg-note-strictCadence"; effect: fgEffect.facts; setting: "strictCadence" }
                             VSubGroup {
                                 objectName: "list-fg-flow-group"
                                 Layout.fillWidth: true
@@ -1963,6 +2019,7 @@ VPage {
                                 label: qsTr("光流 · 运动估算")
                                 count: veyra.opticalFlowChoice === 1 ? 5 : 4
                                 expanded: true
+                                PushEffectNote { objectName: "list-fg-note-flow"; effect: fgEffect.facts; setting: "flow"; groupRows: veyra.opticalFlowChoice === 1 ? 3 : 2 }
                                 VRow {
                                     label: qsTr("光流算法")
                                     hint: qsTr("补帧与 NR 共用 · 输入后计算一次")
@@ -1982,6 +2039,7 @@ VPage {
                                         onToggled: checked => veyra.edgeAegis = checked
                                     }
                                 }
+                                PushEffectNote { objectName: "list-fg-note-edgeAegis"; effect: fgEffect.facts; setting: "edgeAegis" }
                                 VRow {
                                     label: qsTr("AMD 性能档")
                                     hint: qsTr("光流宽高减半，更省但更糙")
@@ -2002,8 +2060,11 @@ VPage {
                                     }
                                 }
                                 DedupModeRow { backend: veyra; namePrefix: "list" }
+                                PushEffectNote { objectName: "list-fg-note-dedup"; effect: fgEffect.facts; setting: "dedup" }
                             }
                             NvidiaLowLatencyEditor { namePrefix: "list" }
+                            PushEffectNote { objectName: "list-fg-note-nvidiaLowLatency"; effect: fgEffect.facts; setting: "nvidiaLowLatency"; visible: veyra.nvidiaLowLatencyAvailable === true && parts.length > 0 }
+                            PushEffectNote { objectName: "list-fg-note-lowQueue"; effect: fgEffect.facts; setting: "lowQueue"; visible: veyra.nvidiaLowLatencyAvailable !== true && parts.length > 0 }
                             VRow {
                                 visible: !veyra.nvidiaLowLatencyAvailable
                                 label: qsTr("低延迟队列")
