@@ -11,17 +11,23 @@
 #include "veyra/pipeline/Rdna3NrBackend.h"
 #include "veyra/pipeline/AmdNrProvider.h"
 #include "veyra/pipeline/VfgBackend.h"
+#include "veyra/pipeline/StreamChangePass.h"
 #include "veyra/engine/GraphDescription.h"
+#include "veyra/engine/PushStreamDedup.h"
+#include "veyra/engine/PushLowDelay.h"
+#include "veyra/engine/PushFgHealth.h"
 #include "veyra/engine/ColorLut.h"
 #include "veyra/engine/EffectChain.h"
 #include "veyra/diagnostics/CpuStallTrace.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <thread>
 
 #include "veyra/Log.h"
@@ -43,7 +49,10 @@
 #include "veyra/ngx/DlssNrRuntimeAdapter.h"
 #include "veyra/ngx/DlssSrBackend.h"
 #include "veyra/ngx/VideoSrBackend.h"
+#include "veyra/engine/PushSrPlan.h"
+#include "veyra/engine/PushPipelinePlan.h"
 #include "veyra/pipeline/VfxSrBackend.h"
+#include "veyra/pipeline/PushGpuPath.h"
 #include "veyra/ngx/TrueHdrBackend.h"
 #include "veyra/ngx/NgxCoreHost.h"
 #include "veyra/ngx/DlssgLite.h"
@@ -52,6 +61,7 @@
 #include "veyra/ngx/NvOfSession.h"
 #include "veyra/guidance/AmdOpticalFlow.h"
 #include "veyra/guidance/GpuDisOpticalFlow.h"
+#include "veyra/engine/PushLegacyEnv.h"
 
 extern "C" {
 #include <libavutil/frame.h>
@@ -67,6 +77,27 @@ static_assert(diagnostics::kTimedNrLayers==engine::kMaxNrInstances&&diagnostics:
               "every NR layer / Color / anti-aliasing / beauty instance needs its own node timing slot");
 
 namespace {
+
+// Stream "gpupath" (PushGpuPath.h): the two restore switches, each exactly "1", read once per process; the first use
+// logs what is in force (the defaults are on in every build: they only lower fences that something waits for).
+struct PushGpuPathRestore { bool realWaitsGroup=false,uploadLate=false; };
+const PushGpuPathRestore& pushGpuPathRestore(){
+    static const PushGpuPathRestore value=[]{
+        auto one=[](const wchar_t* name){wchar_t v[4]{};return GetEnvironmentVariableW(name,v,4)==1&&v[0]==L'1';};
+        // Package 14's rollback (PushLegacy.h): VEYRA_TEST_RP_LEGACY_GPU_REAL_WAITS / _UPLOAD_RELEASE / _PACKAGE13 = 1, the
+        // earlier names as aliases.
+        PushGpuPathRestore r;r.realWaitsGroup=engine::pushLegacyRestored(engine::PushLegacyPart::GpuRealWaits,engine::pushEnvironment());
+        r.uploadLate=engine::pushLegacyRestored(engine::PushLegacyPart::UploadRelease,engine::pushEnvironment());
+        // Stream "delay90"'s experiment switch for the same release: now the default, read only to say so in the log.
+        const bool earlyAsked=one(L"VEYRA_EXP_RP_UPLOAD_EARLY_RELEASE");
+        veyra::log::info("gpu-path",std::format("realFrameWait={} uploadRelease={} (stream gpupath defaults: a real frame's presentation waits for its own lists with VFG "
+            "and no HUD Lock or exclusion, the capture upload buffer is released after the base list; VEYRA_TEST_RP_LEGACY_GPU_REAL_WAITS=1 and "
+            "VEYRA_TEST_RP_LEGACY_UPLOAD_RELEASE=1 (or VEYRA_TEST_RP_LEGACY_PACKAGE13=1) restore the old waits; no picture or order changes; VEYRA_EXP_RP_UPLOAD_EARLY_RELEASE set={} has no further effect)",
+            r.realWaitsGroup?"pair-group":"own-lists",r.uploadLate?"pair-group":"base-list",earlyAsked?1:0));
+        return r;
+    }();
+    return value;
+}
 
 constexpr int64_t usPerSecond = 1000000;
 float uintBits(uint32_t v) { return std::bit_cast<float>(v); }
@@ -100,6 +131,37 @@ bool mixedDualSr(const EnhanceGraphDesc& d){
 }
 const char* srRuntimeName(uint32_t quality){
     return quality==0?"dlss":quality==engine::kVideoSrFsr?"fsr":quality==engine::kVideoSrNis?"nis":engine::vfxVideoSr(quality)?"video-effects":"ngx";
+}
+// PushFPS sprint 4 (stream "sr"): [slipstream-sr] statistics and the RTX Video SR level experiments
+// (engine/PushSrPlan.h, docs/SUPER_RESOLUTION.md). Each switch is read once. With none of them set and no
+// autorun request, the level passed to the SDK is the configured one and noteSrTimings returns at once.
+std::string srSwitchText(const wchar_t* name){
+    wchar_t value[16]{};
+    const DWORD length=GetEnvironmentVariableW(name,value,16);
+    std::string text;
+    if(length==0||length>=16)return text;
+    for(DWORD i=0;i<length;++i)text.push_back(value[i]>0&&value[i]<128?static_cast<char>(value[i]):'?');
+    return text;
+}
+bool srStatsSwitch(){static const bool on=srSwitchText(L"VEYRA_EXP_RP_STATS")=="1";return on;}
+uint32_t srFixedLevel(){static const uint32_t level=engine::pushSrLevelSwitch(srSwitchText(L"VEYRA_EXP_SR_QUALITY"));return level;}
+double srBudgetMs(){static const double ms=engine::pushSrBudgetSwitch(srSwitchText(L"VEYRA_EXP_SR_BUDGET_MS"));return ms;}
+// PushFPS sprint 5 (stream "pipeline"): VEYRA_EXP_PIPE_IDLE_NR_FLOW=1 skips the neural-size flow adaptation while
+// nothing reads it (engine::pipeIdleNrFlowSkippable, docs/NEURAL_RENDERING.md section 9). Read once.
+bool pipeIdleNrFlowSwitch(){
+    static const bool on=[]{
+        const bool set=srSwitchText(L"VEYRA_EXP_PIPE_IDLE_NR_FLOW")=="1";
+        if(set)veyra::log::info("pipeline-exp","VEYRA_EXP_PIPE_IDLE_NR_FLOW=1: the neural-size flow adaptation is skipped while no neural layer or reuse pass reads it");
+        return set;
+    }();
+    return on;
+}
+// Written by noteSrTimings (VEYRA_EXP_SR_BUDGET_MS), read when the pass is recorded; 0 = the user's level.
+std::atomic<uint32_t>& srBudgetLevel(){static std::atomic<uint32_t> level{0};return level;}
+// The level evaluated by the single standard RTX Video SR pass (any other choice is returned unchanged).
+engine::PushSrLevel srLevelFor(uint32_t configured){
+    return engine::pushSrEffectiveLevel(configured,engine::pushSrLevelRequest().load(std::memory_order_relaxed),srFixedLevel(),
+        srBudgetLevel().load(std::memory_order_relaxed));
 }
 
 // N1 packed capture ingress helpers. Codes match pipeline::packedInputCode:
@@ -228,6 +290,15 @@ float EnhanceGraph::outputDitherStep() const{
     if(hdr10Output())return 1.0f/1023.0f;
     if(desc_.hdrOutput)return 0.0f;   // FP16 target: nothing to quantise
     return 1.0f/255.0f;
+}
+// PushFPS restoration: a debanded gradient bands again when the final 8- or 10-bit write rounds it, so a
+// frame the clean-up stage changed is written with the ordered dither that keeps black exact (ScaleBlit.hlsl
+// OrderedDitherRound, after libplacebo's sh_dither). 0 = the write is exactly as without the stage.
+float EnhanceGraph::cleanDitherSteps() const{
+    if(!cleanRanLast_)return 0.0f;
+    if(hdr10Output())return 1023.0f;
+    if(desc_.hdrOutput)return 0.0f;   // FP16 target: nothing to quantise here
+    return 255.0f;
 }
 void EnhanceGraph::refreshColorTables(){
     auto effective=desc_.color;
@@ -773,7 +844,8 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
     const bool videoRestore=!desc.stillImage&&desc.videoSrQuality>=1&&desc.videoSrQuality<=4;
     srEnabled_ = desc.enableSr && (srcW_ != workW_ || srcH_ != workH_ || videoRestore || srPrescaleActive() || srResolveActive());
     lmxxfNr_ = context_.adapter().vendorId == 0x1002 || desc.nrRuntime == engine::NrRuntime::LmxxfAmd;
-    if(context_.adapter().vendorId==0x1002 && desc_.opticalFlowBackend==engine::OpticalFlowBackend::Nvidia)
+    // PushFPS: any non-NVIDIA adapter (AMD as before, now also Intel and unknown vendors) uses FidelityFX flow.
+    if(!context_.adapter().isNvidia && desc_.opticalFlowBackend==engine::OpticalFlowBackend::Nvidia)
         desc_.opticalFlowBackend=engine::OpticalFlowBackend::AmdFidelityFx;
     nrEnabled_ = desc.enableNr && !desc.noFeatures && (!desc.noNgx || lmxxfNr_);
     fgEnabled_ = desc.enableFg && !desc.noFeatures && !desc.stillImage &&
@@ -814,7 +886,8 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
         const auto extent=desc_.nrFullExtent(target);interProtectionBytes=uint64_t(extent.width)*extent.height*8;
     }
     const bool vfg=fgEnabled_&&desc_.frameGenerationBackend==engine::FrameGenerationBackend::Vfg;
-    const uint64_t vfgSharedBytes=vfg?uint64_t((workW_*4u+255u)&~255u)*workH_*(2u+2u*(desc_.fgMultiplier-1u)):0;
+    // Stream "s13-turn": + the aligned input buffer with Turn assist.
+    const uint64_t vfgSharedBytes=vfg?uint64_t((workW_*4u+255u)&~255u)*workH_*(2u+2u*(desc_.fgMultiplier-1u)+(desc_.turnAssist?1u:0u)):0;
     const unsigned generatedTextures=fgEnabled_?(fsrEnabled()?2u:vfg?2u*(desc_.fgMultiplier-1u):10u):0;
     // Constant depth / zero motion for the temporal SR passes: the source extent
     // for a single FSR pass, the largest DLSS SR / FSR input or motion extent of
@@ -860,7 +933,10 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
     const bool reuseRequested=desc_.nrReusePreview&&desc_.enableNr&&desc_.nrReuse!=engine::NrReuseMode::Off;
     const uint64_t reuseBytes=reuseRequested?uint64_t(desc_.finalNrAfterSr()?workW_:srcW_)*(desc_.finalNrAfterSr()?workH_:srcH_)*16u+
         uint64_t(nvofW_)*nvofH_*20u:0;
-    const uint64_t estimate=reuseBytes+temporalHdrBytes+dlaaBytes+vfxSrBytes+dualBytes+supersampleBytes+uint64_t(workW_)*workH_*(76u+4u*generatedTextures)+vfgSharedBytes
+    // Stream "s12-hud" (review SHOULD 7): HUD Guard's textures with Live HUD Lock (change, state, mask, the cleaned copy).
+    const uint64_t hudGuardBytes=desc_.hudLock&&desc_.enableFg?PushHudGuardPass::textureBytes(workW_,workH_,true)+PushHudFast::textureBytes(workW_,workH_)+
+        2u*uint64_t(workW_)*workH_*(desc_.hdrOutput&&!hdr10Output()?8u:4u):0;   // + the fast path's plan + the lock's two private real-frame copies
+    const uint64_t estimate=hudGuardBytes+reuseBytes+temporalHdrBytes+dlaaBytes+vfxSrBytes+dualBytes+supersampleBytes+uint64_t(workW_)*workH_*(76u+4u*generatedTextures)+vfgSharedBytes
         +nrTextureBytes+fullLayerBytes
         +uint64_t(srcW_)*srcH_*(32u+(desc_.protectionBeforeSr()?8u:0u))+temporalBytes+tailColorBytes+interProtectionBytes
         +(flowRefine_?uint64_t(nvofW_)*nvofH_*(flowConsistency_?13u:flowClaims_?18u:12u)+uint64_t(workW_)*workH_*4u:0)
@@ -905,11 +981,14 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
     if (!initNvof()) { failedBackend_=engine::FailedBackend::OpticalFlow; return false; }
     if (!initFsrSr()) return false;
     if (!initNis()) return false;
+    if (!initClean()) return false;
     if (!initFsrFg()) return false;
     if (!initVfg()) return false;
     if (!initAmfFrc()) return false;
     if (!initPushFlow()) return false;
     if (!initHudLock()) return false;
+    if(detailLive_)ensureDetail();   // Package 19 "motion": on when the graph is built (after initHudLock: it reads hudFast_)
+    if (!initPredict()) return false;   // stream "predict": nothing unless the Lower delay row or VEYRA_EXP_RP_FG_SCHEDULE=onepredicted
     if(nrEnabled_&&GetEnvironmentVariableW(L"VEYRA_TEST_NR_INIT_FAILURE",nullptr,0)){
         failedBackend_=engine::FailedBackend::Nr;
         veyra::log::error("backend-recovery-test","test-only NR initialization rejection before SDK call; not a hardware failure");return false;
@@ -923,6 +1002,7 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc)
         if(firstTemporal&&!createSignedHdrRestore(firstSrHdrRestore_,desc_.firstSrWidth,desc_.firstSrHeight))return false;
     }
     if (!createComputePasses()) return false;
+    (void)initStreamChange();   // PushFPS experiment VEYRA_EXP_RP_STREAM_DEDUP; nothing unless the switch is set
 
     initialized_ = true;
     failedBackend_=engine::FailedBackend::None;
@@ -1014,7 +1094,15 @@ bool EnhanceGraph::createResources()
         if(!upFsrSrDepth_||!upFsrSrZeroMotion_)return false;
     }
     const bool directBase=!srEnabled_&&srcW_==workW_&&srcH_==workH_&&!desc_.splitNrAcrossSr()&&!desc_.sourcePostActive();
-    workRgba_=directBase?srcRgba_:makeTexture(context_.device(),workW_,workH_,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
+    // Stream "s13-lat": a source-size pass (anti-aliasing, a colour or beauty node) used to force a separate work texture
+    // and one full-size 1:1 copy of its result per real frame (the owner's 3840x2160 SMAA: 66 MB read and written). With
+    // no upscaler, the same size and the plain order the work picture is that pass's result itself, decided below once
+    // the passes exist. Readers get the very same values (ScaleBlit at equal sizes is `value = source[pixel]`), so the
+    // picture is bit-identical. VEYRA_TEST_RP_LEGACY_BASE_COPY = 1 (or PACKAGE17 = 1) keeps the copy.
+    workAliasesSourcePost_=false;
+    const bool aliasWanted=!directBase&&!srEnabled_&&srcW_==workW_&&srcH_==workH_&&!desc_.splitNrAcrossSr()&&!desc_.nrBeforeSr&&desc_.sourcePostActive()&&
+        !engine::pushLegacyRestored(engine::PushLegacyPart::BaseCopy18,engine::pushEnvironment());
+    workRgba_=directBase?srcRgba_:aliasWanted?ComPtr<ID3D12Resource>():makeTexture(context_.device(),workW_,workH_,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
     const bool anyColor=desc_.color.enabled||std::any_of(desc_.additionalColors.begin(),desc_.additionalColors.begin()+desc_.additionalColorCount,[](const auto& s){return s.enabled;});
     for(unsigned i=0;i<2;++i){sourceReferences_[i]=makeTexture(context_.device(),srcW_,srcH_,DXGI_FORMAT_R16G16B16A16_FLOAT,false);baseReferences_[i]=(directBase&&!anyColor)?sourceReferences_[i]:makeTexture(context_.device(),workW_,workH_,DXGI_FORMAT_R16G16B16A16_FLOAT,false);if(!sourceReferences_[i]||!baseReferences_[i])return false;}
     // The residual composite runs once, after the last NR layer, at the working
@@ -1095,9 +1183,39 @@ bool EnhanceGraph::createResources()
     }
     if(!createAdditionalColorResources())return false;
     if(!createNodeColorResources())return false;
+    if(aliasWanted){
+        // Only the simple case: the source-size slot's last result feeds the (absent) upscaler directly, and it is a
+        // full-size FP16 texture that may be bound for writing like the work texture was (the blit's UAV table).
+        bool workIsPost=sourcePostOutput_!=nullptr&&preSrPasses_.empty()&&srStageInput()==sourcePostOutput_;
+        if(workIsPost){
+            const auto postDesc=sourcePostOutput_->GetDesc();
+            workIsPost=postDesc.Width==workW_&&postDesc.Height==workH_&&postDesc.Format==DXGI_FORMAT_R16G16B16A16_FLOAT&&(postDesc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)!=0;
+        }
+        if(workIsPost){workRgba_=sourcePostOutput_;workAliasesSourcePost_=true;}
+        else workRgba_=makeTexture(context_.device(),workW_,workH_,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
+    }
+    // The work-size motion field has three kinds of reader: a temporal upscaler, DLAA, and a frame generator that takes
+    // our motion. Without one of them its adaptation (a full-size pass per real frame once the enhancement turns the
+    // optical flow on) wrote a texture nobody read. VEYRA_TEST_RP_LEGACY_WORK_FLOW = 1 (or PACKAGE17 = 1): always, as before.
+    // Review 1 S1: the readers are named in ONE rule (engine::pipeWorkFlowRead, unit-tested); whoever adds a reader of
+    // baseFlow_ must add it there, or it reads a texture that is never written.
+    workFlowRead_=engine::pipeWorkFlowRead(desc_.enableSr,srEnabled_,desc_.fgUsesFlow(),dlaaRequested(),
+        engine::pushLegacyRestored(engine::PushLegacyPart::WorkFlow18,engine::pushEnvironment()));
+    stageCost_=!engine::pushLegacyRestored(engine::PushLegacyPart::StageCost18,engine::pushEnvironment());
+    sceneFlash_=!engine::pushLegacyRestored(engine::PushLegacyPart::SceneFlash19,engine::pushEnvironment());
+    veyra::log::info("scene",std::format("flashRule={} (stream s14-present: a cut-like change that returns within one or two pictures to the picture "
+        "before a cut-like change is the end of a flash, not a cut; never with noise reduction or Lower delay; VEYRA_TEST_RP_LEGACY_SCENE_FLASH or "
+        "PACKAGE18 = 1 restore Package 18)",sceneFlash_?"on":"off (Package 18)"));
+    veyra::log::info("base-path",std::format("workCopy={} workFlow={} stageCost={} (stream s13-lat: workCopy = the 1:1 copy of the source-size result into the work texture, "
+        "removed when that result can be read where it is; workFlow = the motion field adapted to the full picture size, skipped when nothing reads it; "
+        "stageCost = the [base-cost] / [enhance-cost] timestamps; VEYRA_TEST_RP_LEGACY_BASE_COPY / _WORK_FLOW / _STAGE_COST or PACKAGE17 = 1 restore Package 17)",
+        workAliasesSourcePost_?"removed":directBase?"none":desc_.sourcePostActive()?"kept":"needed",workFlowRead_?"adapted":"skipped",stageCost_?"on":"off"));
     if(!createBeautyShared())return false;
     videoFrame_[0] = makeTexture(context_.device(), workW_, workH_, outputFormat(), true);
     videoFrame_[1] = makeTexture(context_.device(), workW_, workH_, outputFormat(), true);
+    // Debug names (stream "s12-hud", D3D12_1047.md): the debug layer and DRED name the resource in their messages.
+    if(videoFrame_[0])videoFrame_[0]->SetName(L"Veyra real frame 0");
+    if(videoFrame_[1])videoFrame_[1]->SetName(L"Veyra real frame 1");
     if(desc_.exclusion.enabled){
         for(auto& texture:exclusionVideo_){
             texture=makeTexture(context_.device(),workW_,workH_,outputFormat(),true);
@@ -1122,6 +1240,7 @@ bool EnhanceGraph::createResources()
         const bool used=fgEnabled_&&i<usedCount;
         genFrame_[i]=makeTexture(context_.device(),used?workW_:1,used?workH_:1,outputFormat(),true);
         if(!genFrame_[i])return false;
+        genFrame_[i]->SetName((L"Veyra generated frame "+std::to_wstring(i)).c_str());
     }
     nrZeroMotion_ = makeTexture(context_.device(), workW_, workH_, DXGI_FORMAT_R16G16_FLOAT, false);
     nrZeroDepth_ = makeTexture(context_.device(), workW_, workH_, DXGI_FORMAT_R32_FLOAT, false);
@@ -1551,10 +1670,205 @@ bool EnhanceGraph::initNis() {
     return true;
 }
 
+// PushFPS: restoration of the compressed stream (PushCleanPass, engine/PushClean.h, docs/RESTORATION.md).
+// The stage and its one texture exist only when EnhancementSettings::clean is above 0; a pass that cannot
+// be created leaves the picture as decoded rather than failing the graph. Unverified on Windows.
+bool EnhanceGraph::initClean() {
+    cleanPass_.reset();cleanFrame_=0;cleanKeptReference_=false;cleanRanLast_=false;
+    if(!desc_.clean)return true;
+    auto pass=std::make_unique<PushCleanPass>();
+    if(!pass->initialize(context_.device(),srcW_,srcH_,desc_.hdrWorking())){
+        veyra::log::error("clean",std::format("restoration unavailable at {}x{}; the picture stays as decoded",srcW_,srcH_));
+        return true;
+    }
+    cleanPass_=std::move(pass);
+    return true;
+}
+// Runs on the converted picture (srcRgba_), in place, before anything reads it: every upscaler, neural
+// layer and frame generator sees the cleaned picture. Strength, HUD protection and parts are read live
+// (engine::pushCleanLive); at strength 0 nothing is dispatched. The comparison reference (the console's
+// own picture) is taken first when this frame keeps one.
+void EnhanceGraph::runClean(ID3D12GraphicsCommandList* list,unsigned parity,bool retainReferences){
+    cleanKeptReference_=false;cleanRanLast_=false;
+    const auto live=engine::pushCleanLive();
+    engine::PushCleanSettings settings;
+    settings.strength=live.strength;settings.hudProtect=live.hudProtect;settings.parts=live.parts;
+    settings.seed=engine::pushCleanFrameSeed(live.parts,cleanFrame_++);
+    if(!cleanPass_||settings.strength<=0||(settings.parts&engine::kPushCleanAllParts)==0)return;
+    if(retainReferences&&!colorGradeActive()&&!desc_.exclusion.enabled){
+        tracker_.transition(list,srcRgba_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
+        tracker_.transition(list,sourceReferences_[parity].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyResource(sourceReferences_[parity].Get(),srcRgba_.Get());
+        tracker_.transition(list,sourceReferences_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+        cleanKeptReference_=true;
+    }
+    gpuTimer_.mark(list,GpuStage::Clean);
+    cleanRanLast_=cleanPass_->dispatch(list,tracker_,settings);
+    gpuTimer_.mark(list,GpuStage::Clean,true);
+    tracker_.transition(list,srcRgba_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
 // PushFPS: Live HUD Lock (PushHudLock). Graph frame generation only (XeSS generates
 // inside its presenter); a pass that cannot be created leaves frame generation as it was.
+// Stream "predict" (PushPredict.h, PushPredictPass.h): the predicted-frame pass and its flow, created only when the
+// "Lower delay" row is on (desc_.lowDelay: switching it with VFG at 3X rebuilds the graph, requiresGraphRebuild) or
+// VEYRA_EXP_RP_FG_SCHEDULE=onepredicted (environment, read once per process: the test kit), and VFG generates at 3X in a
+// format its buffers carry. Neither: returns at once, creates and logs nothing. A pass that cannot be created never
+// fails the graph: every pair then runs today's schedule (refusal pass-unavailable).
+bool EnhanceGraph::initPredict() {
+    predict_.reset();
+    predictDeclined_=PushPredictRefusal::Ok;
+    predictCheck_.reset();
+    static const PushPairSchedule fromSwitch=[]{
+        wchar_t value[32]{};const DWORD n=GetEnvironmentVariableW(L"VEYRA_EXP_RP_FG_SCHEDULE",value,32);
+        return n>0&&n<32?pushFgScheduleFromSwitch(std::wstring_view(value,n)):PushPairSchedule::Interpolate;
+    }();
+    const PushPairSchedule asked=pushPredictAsked(fromSwitch,desc_.lowDelay);
+    predictAsked_=asked==PushPairSchedule::OnePredicted;
+    predictFromSwitch_=fromSwitch==PushPairSchedule::OnePredicted;
+    predictBuiltAtMs_=steadyMs();earlyRetryUsed_=false;earlyRetryAtMs_=-1;
+    seenRetryEpoch_=engine::pushLowDelayShared().retryEpoch.load(std::memory_order_relaxed);
+    if(asked!=PushPairSchedule::OnePredicted)return true;
+    const auto format=outputFormat();
+    const bool formatOk=format==DXGI_FORMAT_R8G8B8A8_UNORM||format==DXGI_FORMAT_R10G10B10A2_UNORM;
+    predictDeclined_=pushPredictCreateRefusal(asked,fgEnabled_,vfgBackend_!=nullptr,pushFlow_||amfFrc_,presentSinkFg(),desc_.fgMultiplier,formatOk);
+    if(!pushPredictCreate(asked,fgEnabled_,vfgBackend_!=nullptr,pushFlow_||amfFrc_,presentSinkFg(),desc_.fgMultiplier,formatOk)){
+        veyra::log::info("push-predict",std::format("not created: vfg={} multiplier={} format={} presentSink={} (the Lower delay row or VEYRA_EXP_RP_FG_SCHEDULE=onepredicted needs VFG at 3X in RGBA8 or RGB10A2)",
+            vfgBackend_!=nullptr,desc_.fgMultiplier,unsigned(format),presentSinkFg()));
+        return true;
+    }
+    auto pass=std::make_unique<PushPredictPass>();
+    const auto flow=pushPredictFlowExtent(workW_,workH_);
+    // The motion source's self-check runs inside initializeFlow (once per run for this device and size): the row says so.
+    engine::pushLowDelayShared().checking.store(true,std::memory_order_relaxed);
+    const bool passMade=pass->initialize(context_.device(),workW_,workH_,format)&&pass->initializeFlow(context_.device(),flow.width,flow.height);
+    engine::pushLowDelayShared().checking.store(false,std::memory_order_relaxed);
+    if(!passMade){
+        // REL16 delta MUST 2: a self-check frame may still be on the GPU using the pass's own objects: kept, never destroyed.
+        if(pass->gpuMayStillUse()){(void)pass.release();veyra::log::warn("push-predict","the predicted-frame pass is kept for the rest of this run (a self-check frame may still be on the GPU)");}
+        veyra::log::warn("push-predict","pass or flow not created; every pair keeps today's schedule");
+        return true;
+    }
+    // Package 16, item 2: with Live HUD Lock, P's locked pixels come from a copy of B (PushHudLock::kPredictedHeld), so
+    // P's lists never touch the real frame's own texture: one more working-size texture (about 33 MB at 3840x2160 in
+    // RGBA8 or RGB10A2), only with HUD Lock and the pass.
+    if(hudLock_&&!hudLock_->enablePredictedHeld(context_.device())){
+        veyra::log::warn("push-predict","the Live HUD Lock copy for predicted frames could not be created; every pair keeps today's schedule");
+        return true;
+    }
+    predict_=std::move(pass);
+    {   // Package 16, item 7: what keeping the pass costs in memory (arithmetic on its own allocations; GPU DIS's internal
+        // pyramids and buffers are not counted). Kept for the rest of the run once created (pushLowDelayKeepPass).
+        const double flowBytes=double(flow.width)*double(flow.height)*(2.0*2.0*4.0+2.0*4.0+2.0*1.0);   // per slot: 2 BGRA8 pictures, RG16F flow, R8 trust
+        const double heldBytes=hudLock_&&hudLock_->predictedHeld()?double(workW_)*double(workH_)*4.0:0.0;
+        veyra::log::info("push-predict",std::format("kept: about {:.1f} MB of textures (flow {:.1f} MB at {}x{}, HUD Lock copy {:.1f} MB; GPU DIS internals not counted); no GPU work while the row is off",
+            (flowBytes+heldBytes)/1048576.0,flowBytes/1048576.0,flow.width,flow.height,heldBytes/1048576.0));
+    }
+    // Package 16, item 2: the test-only check (PushPredictCheck.h), never created without its switch.
+    static const bool checkSwitch=GetEnvironmentVariableW(L"VEYRA_TEST_PREDICT_CHECK",nullptr,0)>0||GetEnvironmentVariableW(L"VEYRA_TEST_FAKE_VFG",nullptr,0)>0;
+    if(checkSwitch){
+        auto check=std::make_unique<PredictCheck>();
+        auto* device=context_.device();
+        const auto readback=[&](UINT64 bytes){
+            ComPtr<ID3D12Resource> r;
+            D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=bytes;bd.Height=1;bd.DepthOrArraySize=1;bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_READBACK;
+            if(FAILED(device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&r))))r.Reset();
+            return r;
+        };
+        D3D12_RESOURCE_DESC td{};td.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;td.Width=workW_;td.Height=workH_;td.DepthOrArraySize=1;td.MipLevels=1;td.Format=format;td.SampleDesc.Count=1;
+        UINT64 bytes=0;device->GetCopyableFootprints(&td,0,1,0,&check->colour,nullptr,nullptr,&bytes);
+        check->p=readback(bytes);check->b=readback(bytes);
+        bool ok=check->p&&check->b;
+        if(hudLock_){
+            td.Format=DXGI_FORMAT_R16G16_FLOAT;UINT64 stateBytes=0;
+            device->GetCopyableFootprints(&td,0,1,0,&check->stateFootprint,nullptr,nullptr,&stateBytes);
+            check->state=readback(stateBytes);check->hud=true;ok=ok&&check->state;
+        }
+        check->tenBit=format==DXGI_FORMAT_R10G10B10A2_UNORM;
+        check->boxes.enabled=desc_.exclusion.enabled;check->boxes.feather=desc_.exclusion.featherPixels;
+        for(unsigned i=0;i<4;++i)check->boxes.regions[i]=engine::protectionConstants(desc_.exclusion.regions[i]);
+        if(ok){predictCheck_=std::move(check);veyra::log::info("push-predict",std::format("test-only check on (VEYRA_TEST_PREDICT_CHECK / VEYRA_TEST_FAKE_VFG): one predicted frame in {} is read back with its real frame; a checked pair's real frame waits for the whole pair",kPushPredictCheckEvery));}
+        else veyra::log::warn("push-predict","test-only check: readback buffers not created");
+    }
+    return true;
+}
+
+// Package 16, item 2 (test-only): copy the final P, the presented B and the HUD Lock state into readback buffers. The
+// caller lets this pair's real frame wait for the whole pair (it reads B's texture here).
+bool EnhanceGraph::recordPredictCheck(ID3D12GraphicsCommandList* list,unsigned predictedSlot,ID3D12Resource* presentedReal){
+    if(!predictCheck_||!list||!presentedReal)return false;
+    auto& c=*predictCheck_;
+    const auto copy=[&](ID3D12Resource* texture,ID3D12Resource* readback,const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint){
+        tracker_.transition(list,texture,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=texture;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;src.SubresourceIndex=0;
+        D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=readback;dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint=footprint;
+        list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        tracker_.transition(list,texture,D3D12_RESOURCE_STATE_COMMON);
+    };
+    copy(genFrame_[predictedSlot].Get(),c.p.Get(),c.colour);
+    copy(presentedReal,c.b.Get(),c.colour);
+    if(c.hud&&hudLock_&&hudLock_->state())copy(hudLock_->state(),c.state.Get(),c.stateFootprint);
+    c.inFlight=true;
+    return true;
+}
+
+// Package 16, item 2 (test-only): compare a completed readback and log it (PushPredictCheck.h).
+void EnhanceGraph::collectPredictCheck(){
+    if(!predictCheck_||!predictCheck_->inFlight||context_.fence()->GetCompletedValue()<predictCheck_->fence)return;
+    auto& c=*predictCheck_;
+    c.inFlight=false;
+    void *p=nullptr,*b=nullptr,*state=nullptr;
+    const D3D12_RANGE none{0,0};
+    const bool mapped=SUCCEEDED(c.p->Map(0,nullptr,&p))&&p&&SUCCEEDED(c.b->Map(0,nullptr,&b))&&b&&(!c.hud||(SUCCEEDED(c.state->Map(0,nullptr,&state))&&state));
+    if(mapped){
+        PushHudLockStateView view;
+        if(c.hud&&hudLock_){view.data=static_cast<const uint8_t*>(state)+c.stateFootprint.Offset;view.rowPitch=c.stateFootprint.Footprint.RowPitch;view.width=workW_;view.height=workH_;view.outputMode=hudLock_->outputMode();}
+        const auto counts=pushPredictCheck(static_cast<const uint8_t*>(p)+c.colour.Offset,c.colour.Footprint.RowPitch,static_cast<const uint8_t*>(b)+c.colour.Offset,c.colour.Footprint.RowPitch,
+            workW_,workH_,c.tenBit,view,c.boxes);
+        ++c.checks;c.total.hudLocked+=counts.hudLocked;c.total.hudLockMismatch+=counts.hudLockMismatch;c.total.excluded+=counts.excluded;c.total.exclusionMismatch+=counts.exclusionMismatch;
+        veyra::log::info("push-predict",std::format("hudLockMismatch={} hudLocked={} exclusionMismatch={} excluded={} checks={} totalHudLockMismatch={} totalExclusionMismatch={} hudLock={} boxes={} tenBit={} (test-only: fully locked / excluded pixels of a predicted frame that differ from its real frame)",
+            counts.hudLockMismatch,counts.hudLocked,counts.exclusionMismatch,counts.excluded,c.checks,c.total.hudLockMismatch,c.total.exclusionMismatch,c.hud,c.boxes.enabled,c.tenBit));
+    }else veyra::log::warn("push-predict","test-only check: readback not mapped");
+    if(p)c.p->Unmap(0,&none);
+    if(b)c.b->Unmap(0,&none);
+    if(state)c.state->Unmap(0,&none);
+}
+
+const char* EnhanceGraph::predictAloneModeName()const{return vfgBackend_?pushVfgAloneModeName(vfgBackend_->aloneMode()):"none";}
+
+PushPredictRefusal EnhanceGraph::predictStaticRefusal(unsigned multiplier)const{
+    // e2e scenario m2: no pass because of the graph's shape (configured 2X, not VFG, format, present sink): that reason.
+    if(!predict_&&predictAsked_&&predictDeclined_!=PushPredictRefusal::Ok&&predictDeclined_!=PushPredictRefusal::SwitchOff)return predictDeclined_;
+    PushPredictEligibility pe;
+    pe.requested=predict_?PushPairSchedule::OnePredicted:PushPairSchedule::Interpolate;
+    pe.vfg=vfgBackend_&&!pushFlow_&&!amfFrc_;
+    pe.multiplier=multiplier;
+    pe.hudLock=hudLock_!=nullptr;pe.exclusion=desc_.exclusion.enabled;pe.presentSinkFg=presentSinkFg();
+    pe.formatSupported=predict_&&predict_->format()==outputFormat();
+    pe.passReady=predictAvailable();
+    pe.vfgRefused=engine::pushLowDelayShared().vfgRefused.load(std::memory_order_relaxed);
+    return pushPredictStaticRefusal(pe);
+}
+
 bool EnhanceGraph::initHudLock() {
+    hudAim_.reset();hudAimPair_=hudAimRecorded_=false;evidenceAimFrame_=0;
+    hudFast_.reset();
+    evidence_.reset();
+    hudGuard_.reset();
     hudLock_.reset();
+    hudReal_[0].Reset();hudReal_[1].Reset();
+    hudGuardLegacy_=false;hudGuardOn_=hudGuardWasOn_=hudGuardRestart_=hudGuardLastPair_=hudMarkOn_=hudCopiedEarly_=false;hudBSource_=PushHudFast::Video;hudTimerReady_=false;
+    hudTimer_.release();   // review 1 SHOULD 9: a graph without the lock keeps no query heap of the one before
+    evidenceTriesLogged_=0;
+    // Stream "s13-hud": the evidence crops belong to frame generation, with or without the lock (PushEvidence.h). Not
+    // with VEYRA_TEST_RP_LEGACY_HUD_FAST / _PACKAGE17 = 1, nor with _HUD_GUARD / _PACKAGE16 = 1, which keeps Package 17's
+    // order too (review 1 SHOULD 2: the restoring switches record none of their copies; e2e-quick 46529877162, hgLegacy).
+    if(fgEnabled_&&!presentSinkFg()&&!engine::pushLegacyRestored(engine::PushLegacyPart::HudFast18,engine::pushEnvironment())&&
+       !engine::pushLegacyRestored(engine::PushLegacyPart::HudGuard17,engine::pushEnvironment())){
+        auto crops=std::make_unique<PushEvidence>();
+        if(crops->initialize(context_.device(),workW_,workH_,outputFormat(),hdr10Output()?2u:desc_.hdrOutput?1u:0u))evidence_=std::move(crops);
+    }
     if(!desc_.hudLock||!fgEnabled_||presentSinkFg())return true;
     auto pass=std::make_unique<PushHudLock>();
     if(!pass->initialize(context_.device(),workW_,workH_,outputFormat(),hdr10Output()?2u:desc_.hdrOutput?1u:0u)){
@@ -1562,11 +1876,286 @@ bool EnhanceGraph::initHudLock() {
         return true;
     }
     hudLock_=std::move(pass);
+    // Stream "s12-hud" (D3D12_1047.md): the lock and the guard read the real frames from private copies made in each real
+    // frame's own base list. They read the PREVIOUS real frame A in the next pair's lists, while the presentation queue may
+    // still be showing A from the graph's own texture: two queues using one non-simultaneous-access texture without a
+    // fence (debug layer id=1047 in every e2e run with Live HUD Lock). The copies are used by the graph's queue only.
+    // VEYRA_TEST_RP_LEGACY_HUD_PRIVATE_COPIES = 1 (or PACKAGE16 = 1): no copies, the lock reads the real frames (Package 16).
+    const auto env=engine::pushEnvironment();
+    if(engine::pushLegacyRestored(engine::PushLegacyPart::HudPrivateCopies17,env))
+        veyra::log::info("hud-lock","no private copies of the real frames: VEYRA_TEST_RP_LEGACY_HUD_PRIVATE_COPIES (or PACKAGE16) restores Package 16");
+    else for(unsigned i=0;i<2;++i){
+        hudReal_[i]=makeTexture(context_.device(),workW_,workH_,outputFormat(),false);
+        if(hudReal_[i])hudReal_[i]->SetName((L"PushFPS HUD Lock real copy "+std::to_wstring(i)).c_str());
+    }
+    if((hudReal_[0]||hudReal_[1])&&(!hudReal_[0]||!hudReal_[1])){
+        hudReal_[0].Reset();hudReal_[1].Reset();
+        veyra::log::warn("hud-lock","the private copies of the real frames could not be created: the lock reads the real frames themselves (as Package 16)");
+    }
+    // Stream "s12-hud": HUD Guard, part of Live HUD Lock (no row of its own). VEYRA_TEST_RP_LEGACY_HUD_GUARD = 1 (or
+    // PACKAGE16 = 1): the lock alone, as Package 16; _HUD_GUARD_CLEAN = 1: compose only, no pre-clean of VFG's input.
+    hudTimerReady_=hudTimer_.initialize(context_.device(),ring_.queue());
+    const unsigned hudMode=hdr10Output()?2u:desc_.hdrOutput?1u:0u;
+    if(engine::pushLegacyRestored(engine::PushLegacyPart::HudGuard17,env)){
+        veyra::log::info("hud-guard","not created: VEYRA_TEST_RP_LEGACY_HUD_GUARD (or PACKAGE16) restores Package 16's Live HUD Lock (the lock alone, in "
+                                     "Package 16's and 17's order: this switch also keeps the fast path off)");
+        hudGuardLegacy_=true;
+    }else{
+        auto guard=std::make_unique<PushHudGuardPass>();
+        const bool preClean=!engine::pushLegacyRestored(engine::PushLegacyPart::HudGuardClean17,env);
+        if(!guard->initialize(context_.device(),workW_,workH_,outputFormat(),hudMode,preClean))
+            veyra::log::error("hud-guard",std::format("HUD Guard unavailable at {}x{}; Live HUD Lock runs as in Package 16",workW_,workH_));
+        else hudGuard_=std::move(guard);
+    }
+    // Stream "s13-hud": the fast path (PushHudFastPass.h). It needs the private copies (the pair's first real frame is
+    // read while its own texture may be presented) and typed loads of the generated frame's format; without either, or
+    // with VEYRA_TEST_RP_LEGACY_HUD_FAST = 1 (or PACKAGE17 = 1), Package 17's order runs, unchanged.
+    // Review 1 MUST 1 (c): VEYRA_TEST_RP_LEGACY_HUD_GUARD = 1 means Package 16's lock, so it keeps Package 17's order too
+    // (which, without the guard, is Package 16's).
+    if(engine::pushLegacyRestored(engine::PushLegacyPart::HudFast18,env))
+        veyra::log::info("hud-lock","Package 17's order: VEYRA_TEST_RP_LEGACY_HUD_FAST (or PACKAGE17) restores it");
+    else if(hudGuardLegacy_)veyra::log::info("hud-lock","Package 17's order: VEYRA_TEST_RP_LEGACY_HUD_GUARD (or PACKAGE16) restores Package 16's Live HUD Lock");
+    else if(!hudReal_[0]||!hudReal_[1])veyra::log::info("hud-lock","Package 17's order: the fast path needs the private copies of the real frames");
+    else{
+        auto fast=std::make_unique<PushHudFast>();
+        if(fast->initialize(context_.device(),workW_,workH_,outputFormat(),hudMode,hudGuard_?hudGuard_->params():pushHudGuardModeParams({},hudMode)))hudFast_=std::move(fast);
+        else veyra::log::warn("hud-lock","the fast path could not be created (typed loads of the output format, or a shader): Package 17's order runs");
+    }
+    // Stream "s14-xhair" (PushHudAimPass.h): the aim refill, on top of HUD Guard's fast-path pre-clean (its rules and the
+    // soft-edge rule unchanged). OFF by default since re-check 1 (N1): created only with the test line
+    // VEYRA_TEST_RP_HUD_REFILL=1 (environment or slipstream.ini); VEYRA_TEST_RP_LEGACY_HUD_REFILL = 1 (or PACKAGE18 = 1)
+    // keeps it off even with the line (pushHudAimEnabled). One line says which and why.
+    if(hudFast_&&hudGuard_&&hudGuard_->cleaned()){
+        const bool refillLine=engine::push_legacy_detail::one(env,kPushHudAimTestLine);
+        const bool refillLegacy=engine::pushLegacyRestored(engine::PushLegacyPart::HudRefill19,env);
+        if(refillLegacy)
+            veyra::log::info("hud-guard",std::format("aim refill not created: VEYRA_TEST_RP_LEGACY_HUD_REFILL (or PACKAGE18) restores Package 18's fill{}",
+                refillLine?" (it wins over the test line VEYRA_TEST_RP_HUD_REFILL=1)":""));
+        else if(!pushHudAimEnabled(refillLine,refillLegacy))
+            veyra::log::info("hud-guard","aim refill not created: off by default in Package 19 (re-check 1 N1: a scene-level change while aiming, a flash "
+                "or an exposure step, made it worse than HUD Guard alone on the synthetic replica); HUD Guard and the soft-edge rule run as they are; "
+                "the test line VEYRA_TEST_RP_HUD_REFILL=1 (environment or slipstream.ini) turns it on");
+        else if(!PushHudAimPass::formatSupported(outputFormat()))
+            veyra::log::info("hud-guard","aim refill not created: the output format is not R10G10B10A2 or R8G8B8A8 (HUD Guard's own fill runs)");
+        else if(workW_<PushHudAimPass::kMinSide||workH_<PushHudAimPass::kMinSide)
+            veyra::log::info("hud-guard",std::format("aim refill not created: the picture ({}x{}) is smaller than its motion search needs ({} px a side; HUD Guard's own fill runs)",
+                workW_,workH_,PushHudAimPass::kMinSide));
+        else{
+            auto aim=std::make_unique<PushHudAimPass>();
+            if(aim->initialize(context_.device(),workW_,workH_,outputFormat())){
+                hudAim_=std::move(aim);
+                veyra::log::info("hud-guard","aim refill on: the test line VEYRA_TEST_RP_HUD_REFILL=1 is set (off by default in Package 19, re-check 1 N1)");
+            }
+            else veyra::log::warn("hud-guard","the aim refill could not be created (a shader or a texture): HUD Guard's own fill runs");
+        }
+    }
     return true;
 }
+// PushFPS experiment VEYRA_EXP_RP_STREAM_DEDUP: the change of a hardware-decoded picture against
+// the one measured before it, read back as result words (pipeline/StreamChangePass.h). The pass
+// and its stores are created with the graph when the switch is set (initStreamChange), never on a
+// live frame. The engine thread calls measureStreamChange before EnhanceGraph::process for the
+// same frame; the wait inside ends at deadline100ns at the latest. Unverified on Windows.
+bool EnhanceGraph::initStreamChange(){
+    wchar_t value[4]{};
+    const DWORD length=GetEnvironmentVariableW(L"VEYRA_EXP_RP_STREAM_DEDUP",value,4);
+    if(length==0||length>=4||!engine::PushStreamDedup::switchedOn(std::wstring_view(value,length)))return true;   // off: nothing exists
+    if(desc_.wideYuvInput()){
+        // 10-bit and HDR pictures are refused: the classifier's thresholds were chosen on 8-bit SDR only.
+        streamChangeFailed_=true;
+        veyra::log::warn("stream-change","10-bit / HDR input is not supported by VEYRA_EXP_RP_STREAM_DEDUP; decoded pictures are not numbered");
+        return true;
+    }
+    auto runner=std::make_unique<StreamChangeRunner>();
+    if(!runner->initialize(context_.device(),ring_.queue(),desc_.sourceWidth,desc_.sourceHeight)){
+        streamChangeFailed_=true;
+        veyra::log::warn("stream-change","the measurement pass could not be created; decoded pictures are not numbered");
+        return true;   // the graph works without it
+    }
+    streamChange_=std::move(runner);
+    return true;
+}
+void EnhanceGraph::settleStreamChange(){
+    // A decoder picture held for a measurement that timed out is let go as soon as its list has
+    // finished, also when no further picture is measured.
+    if(streamChangeFrame_&&(!streamChange_||!streamChange_->reading()))streamChangeFrame_.reset();
+}
+StreamChangeOutcome EnhanceGraph::measureStreamChange(const AVFrame* frame,int64_t deadline100ns){
+    StreamChangeOutcome outcome;
+    if(!initialized_||streamChangeFailed_||!streamChange_||!frame||frame->format!=AV_PIX_FMT_D3D12||frame->width<=0||frame->height<=0)return outcome;
+    auto* d3dFrame=reinterpret_cast<AVD3D12VAFrame*>(frame->data[0]);
+    if(d3dFrame==nullptr||d3dFrame->texture==nullptr)return outcome;
+    if(!streamChange_->ready()){
+        streamChangeFailed_=true;settleStreamChange();
+        veyra::log::warn("stream-change","the measurement stopped (see the line above); decoded pictures are not numbered until the graph is rebuilt");
+        return outcome;
+    }
+    if(d3dFrame->texture->GetDesc().Format!=DXGI_FORMAT_NV12){
+        // P010 / P016: 10-bit or HDR. Refused, said once.
+        streamChangeFailed_=true;settleStreamChange();
+        veyra::log::warn("stream-change","the decoder's pictures are not 8-bit NV12 (10-bit / HDR): not supported by VEYRA_EXP_RP_STREAM_DEDUP; decoded pictures are not numbered");
+        return outcome;
+    }
+    if(streamChangeWaitLeft(deadline100ns,StreamChangeRunner::now100ns())<=0){
+        // No time (a presentation is due): nothing is cloned, recorded or dispatched for this picture.
+        outcome=streamChange_->noTime();
+        settleStreamChange();
+        return outcome;
+    }
+    // The list reads the decoder's texture until its fence, and the caller's frame only covers this
+    // call. So a reference of our own is taken on every call, before anything is submitted, and it
+    // is kept whenever a list that reads this picture may still run (a wait that timed out, or an
+    // error after the list was submitted): a decoder surface is never released or reused under a
+    // list. It replaces the reference held before only then: a new list is recorded only after the
+    // earlier one was seen to finish. Held no longer than that: a surface kept back is one the
+    // decoder cannot reuse.
+    AVFrame* cloned=av_frame_clone(frame);
+    if(!cloned)return outcome;
+    std::shared_ptr<AVFrame> held(cloned,[](AVFrame* value){av_frame_free(&value);});
+    outcome=streamChange_->measure(ring_.queue(),d3dFrame->texture,static_cast<UINT>(d3dFrame->subresource_index),
+        uint32_t(frame->width),uint32_t(frame->height),d3dFrame->sync_ctx.fence,d3dFrame->sync_ctx.fence_value,deadline100ns);
+    if(outcome.reading)streamChangeFrame_=std::move(held);
+    else settleStreamChange();
+    return outcome;
+}
+void EnhanceGraph::streamChangeCounters(uint64_t& measured,uint64_t& timeouts,uint64_t& failures,double& waitMsMax,double& waitMsMean) const{
+    measured=timeouts=failures=0;waitMsMax=waitMsMean=0;
+    if(!streamChange_)return;
+    const auto& counters=streamChange_->counters();
+    measured=counters.measured;timeouts=counters.timeouts+counters.skipped+counters.notDispatched;failures=counters.failures;waitMsMax=counters.waitMsMax;
+    const uint64_t waited=counters.measured+counters.timeouts;
+    waitMsMean=waited?counters.waitMsSum/double(waited):0.0;
+}
 void EnhanceGraph::composeHudLock(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned heldParity){
-    if(hudLock_&&!hudLock_->compose(list,tracker_,generatedSlot,heldParity))
+    if(!hudLock_)return;
+    if(!hudLock_->compose(list,tracker_,generatedSlot,heldParity))
         veyra::log::warn("hud-lock",std::format("compose skipped slot={} held={}",generatedSlot,heldParity));
+    else ++hudLockComposes_;   // stream "s12-settings": a recorded compose dispatch (CPU counter, no readback)
+}
+void EnhanceGraph::composeHudGuard(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t,unsigned source){
+    if(!hudGuard_||!(hudGuardOn_||hudGuardLastPair_))return;   // stream "s13-hud": the guard's own switch (and the pair it was switched off in)
+    if(!hudGuard_->compose(list,tracker_,generatedSlot,parity,t,source,hudGuardCleanedPair_))
+        veyra::log::warn("hud-guard",std::format("compose skipped slot={} parity={} source={}",generatedSlot,parity,source));
+    else ++hudGuardComposes_;
+}
+// Package 19 T7: a refused put-back (before the pair's first generator run: the pair ran as without Turn assist; after it:
+// its frames show B). Frame generation stays on; at the third refusal in this process Turn assist is off for the session
+// (no new pairs are offered; a rebuilt graph makes no pass) and the engine says so once (turnAssistState() == 4).
+void EnhanceGraph::turnRefused(bool afterRun,unsigned parity,uint32_t sub){
+    auto& refusals=pushTurnRefusalsInProcess();   // review 1 S4: counted across graphs, like the session switch
+    const bool stop=refusals.add(afterRun);
+    veyra::log::warn("turn-assist",std::format("put-back refused {} the generator run (pair parity={} frame={}): {}; refusals in this process before={} after={}; frame generation continues",
+        afterRun?"after":"before",parity,sub,afterRun?"this frame and the pair's later frames show the real frame":"the pair was generated without Turn assist",
+        refusals.beforeRun,refusals.afterRun));
+    if(stop&&!pushTurnAssistSessionOff().exchange(true))
+        veyra::log::warn("turn-assist",std::format("off for the rest of this session after {} refused put-backs (Package 19 T7); frame generation continues without it",refusals.total()));
+}
+void EnhanceGraph::composeHud(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t,HudCompose kind,unsigned generatedIndex){
+    const bool critical=generatedIndex<=1;
+    const bool shown=kind!=HudCompose::Reset&&generatedSlot<kGeneratedPoolSlots&&genFrame_[generatedSlot];
+    const uint32_t timeMille=uint32_t(std::lround(std::clamp(t,0.0f,1.0f)*1000.0f));
+    // Evidence crops (PushEvidence.h): the generated frame as the generator returned it, before the lock and the guard
+    // touch it (two small copies in this list, only for the one pair of a group).
+    // Review 1 SHOULD 3 (a): the copies on generated frame 1 are timed (evidenceRaw1Ms / evidenceShown1Ms, inside
+    // criticalPathMs); those on later generated frames are the same size and are not in front of the first one.
+    const bool evidenceNow=evidence_&&evidence_->phase()==PushEvidence::FrameB&&shown,evidenceTimed=evidenceNow&&generatedIndex==1;
+    if(evidenceNow){
+        if(evidenceTimed)hudTimer_.mark(list,PushHudTimer::EvidenceRaw1,false,true);
+        evidence_->record(list,tracker_,genFrame_[generatedSlot].Get(),32u+generatedIndex,timeMille);
+        if(evidenceTimed)hudTimer_.mark(list,PushHudTimer::EvidenceRaw1,true,true);
+    }
+    if(hudLock_&&hudFast_){
+        // Stream "s14-xhair" (PushHudAimPass.h): the aim refill's restore first (the region's pixels where both real
+        // frames agree), then the lock's and the guard's composes as before.
+        if(hudAim_&&hudAimPair_&&kind==HudCompose::Interpolated){
+            const auto aimPass=PushHudTimer::aimRestore(generatedIndex);
+            hudTimer_.mark(list,aimPass,false,critical);
+            if(!hudAim_->restore(list,tracker_,generatedSlot,parity,hudBSource_==PushHudFast::Private?PushHudAimPass::Private:PushHudAimPass::Video,t,generatedIndex))
+                veyra::log::warn("hud-guard",std::format("aim restore skipped slot={} parity={}",generatedSlot,parity));
+            hudTimer_.mark(list,aimPass,true,critical);
+        }
+        // The lock's sparse pass, then the guard's (its own tile list, never longer than its budget). A reset pair's frame
+        // is never shown and has no first real frame to check against; before the first plan exists nothing was learned.
+        if(kind!=HudCompose::Reset&&hudFast_->planned()){
+            const auto source=kind==HudCompose::Predicted?PushHudFast::Held:hudBSource_;
+            const auto lockPass=PushHudTimer::compose(generatedIndex,false),guardPass=PushHudTimer::compose(generatedIndex,true);
+            hudTimer_.mark(list,lockPass,false,critical);
+            if(!hudFast_->apply(list,tracker_,generatedSlot,parity,t,source,PushHudFast::Part::Lock,false))
+                veyra::log::warn("hud-lock",std::format("fast compose skipped slot={} parity={}",generatedSlot,parity));
+            else ++hudLockComposes_;
+            hudTimer_.mark(list,lockPass,true,critical);
+            // hudGuardLastPair_ (review 1 SHOULD 10): the pair in which the guard was switched off. Its first real frame
+            // went into the generator pre-cleaned, its second did not: the guard still composes it, with the plan it has.
+            if((hudGuardOn_&&!hudGuardRestart_)||hudGuardLastPair_){
+                hudTimer_.mark(list,guardPass,false,critical);
+                if(!hudFast_->apply(list,tracker_,generatedSlot,parity,t,source,PushHudFast::Part::Guard,hudGuardCleanedPair_))
+                    veyra::log::warn("hud-guard",std::format("fast compose skipped slot={} parity={}",generatedSlot,parity));
+                else{++hudGuardComposes_;hudGuard_->countFast(0,1);}
+                hudTimer_.mark(list,guardPass,true,critical);
+            }
+        }
+    }else if(hudLock_){
+        // Package 17's order: the lock's compose (from A; from B itself for a reset pair; from the held copy of B for a
+        // predicted frame), then the guard's.
+        const auto lockPass=PushHudTimer::compose(generatedIndex,false),guardPass=PushHudTimer::compose(generatedIndex,true);
+        hudTimer_.mark(list,lockPass,false,critical);
+        composeHudLock(list,generatedSlot,kind==HudCompose::Predicted?PushHudLock::kPredictedHeld:kind==HudCompose::Reset?parity:1-parity);
+        hudTimer_.mark(list,lockPass,true,critical);
+        if(kind!=HudCompose::Reset&&hudGuard_&&(hudGuardOn_||hudGuardLastPair_)){
+            hudTimer_.mark(list,guardPass,false,critical);
+            composeHudGuard(list,generatedSlot,parity,t,kind==HudCompose::Predicted?PushHudGuardPass::kHeld:0u);
+            hudTimer_.mark(list,guardPass,true,critical);
+        }
+    }
+    // ... and as it is handed on (before the exclusion boxes' compose, which is the user's own).
+    if(evidenceNow){
+        ++evidenceGenerated_;
+        if(evidenceTimed)hudTimer_.mark(list,PushHudTimer::EvidenceShown1,false,true);
+        evidence_->record(list,tracker_,genFrame_[generatedSlot].Get(),16u+generatedIndex,timeMille);
+        if(evidenceTimed)hudTimer_.mark(list,PushHudTimer::EvidenceShown1,true,true);
+    }
+}
+// Stream "s13-hud": what Package 17 recorded in front of the generated frames, after them. The private copy of the real
+// frame (unless it was made early), the lock's and the guard's learning, the plan of the next pair. Read: the private
+// copies; the real frame's own texture only for that copy, and only when its presentation waits for the pair's last list.
+bool EnhanceGraph::learnHud(uint32_t& slot,unsigned parity,bool reset){
+    if(!hudLock_||!hudFast_)return true;
+    Status st=Status::Ok;
+    auto* list=ring_.acquireNext(slot,st);if(!list)return false;
+    // Review 1 SHOULD 12: this late copy is taken after the real frame's exclusion-box compose, the early one (a pair
+    // that may be predicted) before it, so the two mix when Lower delay is switched while playing. Harmless: inside a
+    // box the generated frame is overwritten by the box's own compose after the lock and the guard, whatever they wrote.
+    if(!hudCopiedEarly_&&hudReal_[parity]){
+        hudTimer_.mark(list,PushHudTimer::Copy,false);
+        tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
+        tracker_.transition(list,hudReal_[parity].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyResource(hudReal_[parity].Get(),videoFrame_[parity].Get());
+        tracker_.transition(list,hudReal_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+        tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+        hudTimer_.mark(list,PushHudTimer::Copy,true);
+    }
+    hudTimer_.mark(list,PushHudTimer::LockUpdate,false);
+    if(!hudLock_->update(list,tracker_,parity,reset))veyra::log::warn("hud-lock","update skipped");
+    hudTimer_.mark(list,PushHudTimer::LockUpdate,true);
+    if(hudGuardOn_){
+        hudTimer_.mark(list,PushHudTimer::GuardMask,false);
+        if(!hudGuard_->update(list,tracker_,parity,reset||hudGuardRestart_))veyra::log::warn("hud-guard","update skipped");
+        hudTimer_.mark(list,PushHudTimer::GuardMask,true);
+    }
+    hudAimRecorded_=false;
+    if(hudAim_&&hudAim_->pairReady()){   // stream "s14-xhair": the refill's record of this pair (counters, evidence flags)
+        hudTimer_.mark(list,PushHudTimer::AimRecord,false);
+        hudAimRecorded_=hudAim_->record(list,tracker_);
+        hudTimer_.mark(list,PushHudTimer::AimRecord,true);
+    }
+    hudTimer_.mark(list,PushHudTimer::Plan,false);
+    if(!hudFast_->plan(list,tracker_,hudGuardOn_))veyra::log::warn("hud-lock","plan skipped");
+    hudTimer_.mark(list,PushHudTimer::Plan,true);
+    if(!submitGraph(slot))return false;
+    hudFast_->submitted(ring_.lastSignaledValue());
+    if(hudGuardOn_)hudGuard_->submitted(ring_.lastSignaledValue());
+    if(hudAimRecorded_)hudAim_->submittedRecord(ring_.lastSignaledValue());
+    return true;
 }
 
 bool EnhanceGraph::fsrActive() const { return fsrFgBackend_&&fsrFgBackend_->available(); }
@@ -1586,13 +2175,338 @@ bool EnhanceGraph::initFsrFg() {
 
 bool EnhanceGraph::initVfg()
 {
+    detailLive_=desc_.detailRestore;detailPair_=false;detailFailed_=false;detailBorn_=std::chrono::steady_clock::now();   // Package 19 "motion": the switch until the engine sets it
+    // Package 20 stream "gpu" (PushLegacy.h DetailCreate20 / DetailWords20): Detail restore's passes made beside the engine;
+    // a real frame's two words from the blur that makes its plane.
+    detailBeside_=!engine::pushLegacyRestored(engine::PushLegacyPart::DetailCreate20,engine::pushEnvironment());
+    detailWordsWithPair_=!engine::pushLegacyRestored(engine::PushLegacyPart::DetailWords20,engine::pushEnvironment());
+    // Package 20 stream "gpu", round 2 (PushLegacy.h DetailFuse20): the pair's field in three dispatches instead of six.
+    detailFuse_=!engine::pushLegacyRestored(engine::PushLegacyPart::DetailFuse20,engine::pushEnvironment());
+    // Package 20 stream "gpu", round 2 (PushLegacy.h DetailAhead20): after a Turn assist pair, the next pair's A made after it.
+    detailAheadOn_=!engine::pushLegacyRestored(engine::PushLegacyPart::DetailAhead20,engine::pushEnvironment());
+    detailAheadParity_=2;detailAheadNoSlot_=0;
+    dropDetailBuild();detailBuildPairs_=0;
+    // Package 20 stream "gpu", round 2 (PushLegacy.h TurnLive20): Turn assist's switch until the engine sets it (the engine
+    // sets it only when it is switched live: VEYRA_TEST_RP_LEGACY_TURN_LIVE=1 keeps it to the description, as Package 19).
+    turnLive_=desc_.turnAssist;turnFailed_=false;dropTurnBuild();turnBuildPairs_=0;
+    // Package 20 stream "gpu", round 2 (PushLegacy.h FeatureBudget20): the budget of Detail restore and Turn assist.
+    featureBudgetOn_=!engine::pushLegacyRestored(engine::PushLegacyPart::FeatureBudget20,engine::pushEnvironment());
+    featureBudget_=PushFeatureBudget{};budgetChoice_={true,true};budgetPairs_={};budgetTimingSource_=0;budgetLogMs_=0;
     if(!fgEnabled_||desc_.frameGenerationBackend!=engine::FrameGenerationBackend::Vfg)return true;
     failedBackend_=engine::FailedBackend::Fg;
     vfgBackend_=std::make_unique<VfgBackend>();
-    if(!vfgBackend_->initialize(context_,desc_.runtimeAbsPath,workW_,workH_,outputFormat(),desc_.fgMultiplier,desc_.vfgQuality,desc_.vfgAsyncSubmission,desc_.vfgFastFallback))return false;
+    turnAssist_.reset();turnPair_=false;detail_.reset();
+    if(!vfgBackend_->initialize(context_,desc_.runtimeAbsPath,workW_,workH_,outputFormat(),desc_.fgMultiplier,desc_.vfgQuality,desc_.vfgAsyncSubmission,desc_.vfgFastFallback,desc_.turnAssist))return false;
     fgCapsAvailable_=true;fgMultiFrameMax_=3;
+    // Stream "s13-turn": Turn assist (off by default). Any failure leaves frame generation exactly as it is without it.
+    turnOffered_=0;turnShowB_=false;turnForceEvery_=0;   // refusals are counted per process (pushTurnRefusalsInProcess)
+    if(desc_.turnAssist){
+        if(pushTurnAssistSessionOff().load(std::memory_order_relaxed))
+            veyra::log::warn("turn-assist","not created: off for this session after repeated refused put-backs (Package 19 T7); frame generation runs without it");
+        else if(!vfgBackend_->alignedBuffer())veyra::log::warn("turn-assist","not created: the generator's aligned input buffer does not exist; frame generation runs without it");
+        else if(!vfgBackend_->gpuShotChange())veyra::log::warn("turn-assist","not created: it needs the GPU shot-change test (VEYRA_TEST_VFG_AUTO_SHOT_CHANGE is set); frame generation runs without it");
+        else{
+            auto pass=std::make_unique<PushTurnAssistPass>();
+            // Package 20 stream "gpu" (PushLegacy.h TurnDecide20): the estimate's decision on its group's 64 threads.
+            pass->serialDecide(engine::pushLegacyRestored(engine::PushLegacyPart::TurnDecide20,engine::pushEnvironment()));
+            if(pass->initialize(context_.device(),workW_,workH_,outputFormat(),vfgBackend_->inputRowPitch()))turnAssist_=std::move(pass);
+            else veyra::log::error("turn-assist",std::format("Turn assist unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+            readTurnTestEnvironment();
+        }
+        turnFailed_=!turnAssist_;   // Package 20: not tried again with this graph (state 2, as before)
+    }
+    // Package 19 stream "motion": Detail restore (off by default, switched live: setDetailRestore). On when the graph is
+    // built, its passes are made right after initHudLock (review 1 S2 b: whether the HUD plan exists decides whether it
+    // may run); otherwise the first time it is switched on. Any failure leaves frame generation exactly as it is without it.
     return true;
 }
+// Package 19 stream "motion": the passes and buffers of Detail restore, made once per graph the first time it is on and
+// kept (switching it off records nothing; on again reuses them). The centre box (the crosshair) is 96 x 96 px at 3840
+// wide, scaled with the picture.
+bool EnhanceGraph::ensureDetail(){
+    if(detail_)return true;
+    if(detailFailed_||!vfgBackend_)return false;
+    // Package 20 stream "gpu": a pass being made beside the engine is taken when it is ready, never waited for; until then
+    // this pair goes through the plain copy, exactly as with the switch off.
+    if(detailBuild_.valid()){
+        if(detailBuild_.wait_for(std::chrono::seconds(0))!=std::future_status::ready){++detailBuildPairs_;return false;}
+        std::unique_ptr<PushDetailPass> pass;
+        try{pass=detailBuild_.get();}catch(...){pass.reset();}
+        if(!pass){
+            detailFailed_=true;
+            veyra::log::error("detail-restore",std::format("Detail restore unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+            return false;
+        }
+        detail_=std::move(pass);
+        veyra::log::info("detail-restore",std::format("passes ready for this graph in {:.1f} ms, made beside the engine (no pair waited; {} pair(s) went through the plain copy meanwhile); kept until the graph ends; switching off records nothing",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-detailBuildStart_).count(),detailBuildPairs_));
+        return true;
+    }
+    // Review 1 S2 (b): with Live HUD Lock on, its pixels are kept out of the transfer only through the fast path's plan. In
+    // Package 17's order (VEYRA_TEST_RP_LEGACY_HUD_FAST / _HUD_GUARD, or the fast path missing) there is none, so Detail
+    // restore stays off with this graph (state 2) rather than protect only the centre box.
+    if(hudLock_&&!hudFast_){
+        detailFailed_=true;
+        veyra::log::warn("detail-restore","not used with this graph: Live HUD Lock runs in Package 17's order, which has no HUD plan to keep its pixels out of Detail restore; frame generation runs without it");
+        return false;
+    }
+    // Review 1 NIT: scRGB (FP16) output is not supported by the passes: a warning, not an error, once per graph.
+    if(outputFormat()!=DXGI_FORMAT_R8G8B8A8_UNORM&&outputFormat()!=DXGI_FORMAT_R10G10B10A2_UNORM){
+        detailFailed_=true;
+        veyra::log::warn("detail-restore","not used with this graph: it works on SDR and HDR10 output only (this graph's output is scRGB FP16); frame generation runs without it");
+        return false;
+    }
+    // Review 1 S6: past the process's video-memory budget D3D12 pages instead of failing, so the passes are made only when
+    // what is in use plus what they take (Turn assist's aligned frame included when it exists) stays within 85 % of it.
+    {
+        uint64_t budget=0,usage=0;
+        const uint64_t need=pushDetailMemoryBytes(workW_,workH_,vfgBackend_->inputRowPitch(),turnAssist_!=nullptr||(turnLive_&&!turnFailed_));
+        if(context_.videoMemoryInfo(budget,usage)&&!pushDetailFitsVideoMemory(budget,usage,need)){
+            detailFailed_=true;
+            veyra::log::warn("detail-restore",std::format("not created: it needs {} MiB of video memory and {} of {} MiB are in use (with it more than 85 % of the budget); frame generation runs without it",
+                need>>20,usage>>20,budget>>20));
+            return false;
+        }
+    }
+    const auto start=std::chrono::steady_clock::now();
+    PushDetailParams params;
+    params.protectHalf=int32_t(std::lround(48.0*double(workW_)/3840.0));
+    if(!vfgBackend_->outputBuffer(0)){
+        detailFailed_=true;
+        veyra::log::error("detail-restore",std::format("Detail restore unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+        return false;
+    }
+    const bool words=detailWordsWithPair_,fuse=detailFuse_;
+    if(detailBeside_){
+        // Package 20 stream "gpu" (restoring part DetailCreate20): made on a thread of its own. D3D12 creation calls are
+        // free-threaded; the task touches nothing of the graph but the device, and dropDetailBuild waits for it before the
+        // graph lets the device go. With Turn assist the aligned frame's buffers are made with it (the budget above counted
+        // them already), so no 85 MB buffer is created at the first pair Turn assist aligns.
+        auto* device=context_.device();
+        const uint32_t w=workW_,h=workH_,pitch=vfgBackend_->inputRowPitch();
+        const DXGI_FORMAT format=outputFormat();
+        const bool aligned=turnAssist_!=nullptr||(turnLive_&&!turnFailed_);   // Package 20 round 2: also while Turn assist's passes are being made
+        try{
+            detailBuild_=std::async(std::launch::async,[device,w,h,format,pitch,params,words,fuse,aligned]()->std::unique_ptr<PushDetailPass>{
+                auto pass=std::make_unique<PushDetailPass>();
+                if(!pass->initialize(device,w,h,format,pitch,params))return nullptr;
+                pass->wordsWithPair(words);
+                pass->fuseField(fuse);
+                if(aligned)(void)pass->prepareAligned();   // a failure is logged by the pass: an aligned pair then uses the plain copy
+                return pass;
+            });
+            detailBuildStart_=start;detailBuildPairs_=0;
+            veyra::log::info("detail-restore",std::format("making the passes beside the engine (wordsWithPair={} fuseField={} alignedAhead={}); until they are ready each pair goes through the plain copy",
+                words?1:0,fuse?1:0,aligned?1:0));
+            return false;
+        }catch(...){
+            veyra::log::warn("detail-restore","no thread for making the passes beside the engine: made on the engine thread (Package 19)");
+        }
+    }
+    auto pass=std::make_unique<PushDetailPass>();
+    if(pass->initialize(context_.device(),workW_,workH_,outputFormat(),vfgBackend_->inputRowPitch(),params)){
+        pass->wordsWithPair(words);
+        pass->fuseField(fuse);
+        detail_=std::move(pass);
+        veyra::log::info("detail-restore",std::format("passes ready for this graph in {:.1f} ms on the engine thread (wordsWithPair={} fuseField={}; kept until the graph ends; switching off records nothing)",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),words?1:0,fuse?1:0));
+        return true;
+    }
+    detailFailed_=true;
+    veyra::log::error("detail-restore",std::format("Detail restore unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+    return false;
+}
+// Package 20 stream "gpu", round 2: the newest completed pair's GPU times to the budget, once per pair.
+void EnhanceGraph::noteBudgetTimings(){
+    const auto& t=gpuTimer_.last();
+    const uint64_t source=t.identity.sourceFrameId;
+    if(!source||source==budgetTimingSource_)return;
+    budgetTimingSource_=source;
+    const uint64_t serial=budgetSerialOf(source);
+    if(!serial)return;
+    const auto ms=[&](GpuStage stage)->double{
+        const auto& g=t.gpu[size_t(stage)];
+        return g.state==diagnostics::SampleState::Measured&&g.milliseconds?*g.milliseconds:-1.0;
+    };
+    const double fg1=ms(GpuStage::Fg1),batch=ms(GpuStage::FgBatch),tail=fg1>=0&&batch>=fg1?batch-fg1:-1.0;
+    const double detailFirst=ms(GpuStage::DetailFirst),detailSecond=ms(GpuStage::Detail2),capture=ms(GpuStage::VfgCapture);
+    featureBudget_.notePair(serial,tail,batch,{detailFirst>=0?detailFirst+std::max(0.0,detailSecond):-1.0,capture},{detailSecond,-1.0});
+}
+void EnhanceGraph::noteGeneratedReady(uint64_t sourceFrameId,double marginMs){
+    if(!featureBudgetOn_)return;
+    if(const uint64_t serial=budgetSerialOf(sourceFrameId))featureBudget_.noteMargin(serial,marginMs);
+}
+void EnhanceGraph::dropDetailBuild(){
+    if(!detailBuild_.valid())return;
+    try{detailBuild_.wait();(void)detailBuild_.get();}catch(...){}   // the pass (if made) is released here, on this thread
+}
+void EnhanceGraph::setDetailRestore(bool on){
+    if(on==detailLive_)return;
+    detailLive_=on;
+    const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-detailBorn_).count();
+    veyra::log::info("detail-restore",std::format("switched {} live at {:.3f} s of this graph (no rebuild): {} pairs={} frames={} (recorded so far)",on?"on":"off",seconds,
+        !on?"the next pair records nothing; the passes stay;":!vfgBackend_?"no effect: frame generation here is not NVIDIA VFG;":
+        detail_?"the next pair uses the passes made before (both real frames' layers made again);":detailFailed_?"no effect: its passes are not made with this graph (an earlier [detail-restore] line says why);":
+        detailBuild_.valid()?"its passes are being made beside the engine (the pairs until then go through the plain copy);":
+        detailBeside_?"the next pair starts making its passes beside the engine;":"the next pair creates its passes;",detail_?detail_->pairs():0,detail_?detail_->frames():0));
+    if(on&&detail_)detail_->forget();
+}
+// TEST ONLY (Package 19 T7): force refused put-backs on every Nth offered pair (e2e "taRefuse"), read when the pass is made.
+void EnhanceGraph::readTurnTestEnvironment(){
+    wchar_t every[8]{};const DWORD n=GetEnvironmentVariableW(L"VEYRA_TEST_TURN_FORCE_REFUSE",every,8);
+    if(turnAssist_&&n>0&&n<8){turnForceEvery_=unsigned(std::max(0,_wtoi(every)));
+        if(turnForceEvery_)veyra::log::warn("turn-assist",std::format("TEST-ONLY VEYRA_TEST_TURN_FORCE_REFUSE={}: every {}th offered pair refuses its put-back, alternately before and after its generator run",turnForceEvery_,turnForceEvery_));}
+}
+// Package 20 stream "gpu", round 2 (restoring part TurnLive20): Turn assist switched live. Off: no pair is offered (the
+// generator reads its plain input; the passes, the aligned input and their counters stay). On: the next pair is offered
+// when the passes exist, else they are made beside the engine and the pairs until then are generated without it.
+void EnhanceGraph::setTurnAssist(bool on){
+    if(on==turnLive_)return;
+    turnLive_=on;
+    const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-detailBorn_).count();
+    veyra::log::info("turn-assist",std::format("switched {} live at {:.3f} s of this graph (no rebuild): {} offered={} written={} (recorded so far)",on?"on":"off",seconds,
+        !on?"no pair is offered from the next one; the passes and the aligned input stay;":!vfgBackend_?"no effect: frame generation here is not NVIDIA VFG;":
+        turnAssist_?"the next pair is offered to the passes made before;":turnFailed_?"no effect: its passes are not made with this graph (an earlier [turn-assist] line says why);":
+        turnBuild_.valid()?"its passes are being made beside the engine (the pairs until then are generated without it);":"the next pair starts making its passes beside the engine;",
+        turnAssist_?turnAssist_->prepared():0,turnAssist_?turnAssist_->written():0));
+}
+void EnhanceGraph::dropTurnBuild(){
+    if(!turnBuild_.valid())return;
+    try{turnBuild_.wait();(void)turnBuild_.get();}catch(...){}   // the pass (if made) is released here, on this thread
+}
+bool EnhanceGraph::ensureTurnAssist(){
+    if(turnAssist_)return true;
+    if(turnFailed_||!vfgBackend_)return false;
+    if(turnBuild_.valid()){
+        if(turnBuild_.wait_for(std::chrono::seconds(0))!=std::future_status::ready){++turnBuildPairs_;return false;}
+        TurnBuild built;
+        try{built=turnBuild_.get();}catch(...){built.pass.reset();}
+        if(!built.pass){
+            turnFailed_=true;
+            veyra::log::error("turn-assist",std::format("Turn assist unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+            return false;
+        }
+        // Round 3 (review 1 D3): the generator's aligned input was made on the build thread; taken here (a pointer swap: the
+        // generator's worker reads it only for a pair that asks for it, queued after this). A failure leaves frame
+        // generation exactly as it is without it.
+        const auto takeStart=std::chrono::steady_clock::now();
+        if(!built.alignedMade||!vfgBackend_->adoptAlignedInput()||!vfgBackend_->alignedBuffer()){
+            turnFailed_=true;
+            veyra::log::warn("turn-assist","not created: the generator's aligned input buffer could not be made or shared with CUDA; frame generation runs without it");
+            return false;
+        }
+        if(detail_&&(built.detailSlot.pyramid||built.detailSlot.layer))(void)detail_->adoptAlignedSlot(std::move(built.detailSlot));
+        std::array<ID3D12Resource*,kGeneratedPoolSlots> generated{};
+        for(size_t i=0;i<kGeneratedPoolSlots;++i)generated[i]=genFrame_[i].Get();
+        built.pass->createViews(context_.device(),generated.data(),unsigned(generated.size()));
+        turnAssist_=std::move(built.pass);
+        readTurnTestEnvironment();
+        veyra::log::info("turn-assist",std::format("passes ready for this graph in {:.1f} ms, made beside the engine with the generator's aligned input{} ({} pair(s) generated without it meanwhile); taken in {:.2f} ms on the engine thread; kept until the graph ends; switching off offers no pair",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-turnBuildStart_).count(),
+            detail_&&detail_->hasAlignedSlot()?" and Detail restore's aligned frame":"",turnBuildPairs_,
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-takeStart).count()));
+        return true;
+    }
+    if(pushTurnAssistSessionOff().load(std::memory_order_relaxed)){
+        turnFailed_=true;
+        veyra::log::warn("turn-assist","not created: off for this session after repeated refused put-backs (Package 19 T7); frame generation runs without it");
+        return false;
+    }
+    if(!vfgBackend_->gpuShotChange()){
+        turnFailed_=true;
+        veyra::log::warn("turn-assist","not created: it needs the GPU shot-change test (VEYRA_TEST_VFG_AUTO_SHOT_CHANGE is set); frame generation runs without it");
+        return false;
+    }
+    auto* device=context_.device();
+    const uint32_t w=workW_,h=workH_,pitch=vfgBackend_->inputRowPitch();
+    const DXGI_FORMAT format=outputFormat();
+    const bool serial=engine::pushLegacyRestored(engine::PushLegacyPart::TurnDecide20,engine::pushEnvironment());
+    // Detail restore's pass running without its aligned frame's buffers gets them with this build.
+    const PushDetailPass* slotFor=detail_&&!detail_->hasAlignedSlot()?detail_.get():nullptr;
+    // Round 3 (review 1 D4): what a rebuild with Turn assist on would have checked (EnhanceGraph::init, ensureDetail): the
+    // aligned input (and Detail restore's aligned frame) only while in-use memory stays within 85 % of the budget; past it
+    // D3D12 pages instead of failing. Otherwise it stays off with this graph (state 2), as Package 19's rebuild would.
+    {
+        uint64_t budget=0,usage=0;
+        const uint64_t need=uint64_t(pitch)*h+(slotFor?pushDetailMemoryBytes(w,h,pitch,true)-pushDetailMemoryBytes(w,h,pitch,false):0);
+        if(context_.videoMemoryInfo(budget,usage)&&!pushDetailFitsVideoMemory(budget,usage,need)){
+            turnFailed_=true;
+            veyra::log::warn("turn-assist",std::format("not created: it needs {} MiB of video memory and {} of {} MiB are in use (with it more than 85 % of the budget); frame generation runs without it",
+                need>>20,usage>>20,budget>>20));
+            return false;
+        }
+    }
+    // Made on a thread of its own: the pass's pipelines and buffers, the generator's aligned input and Detail restore's
+    // aligned frame (D3D12 creation is free-threaded; the task writes only what it makes: the pass, the backend's pending
+    // aligned input, the slot's buffers; dropTurnBuild waits for it before the graph lets the device or the backend go).
+    auto* backend=vfgBackend_.get();
+    try{
+        turnBuild_=std::async(std::launch::async,[device,w,h,format,pitch,serial,backend,slotFor]()->TurnBuild{
+            TurnBuild out;
+            auto pass=std::make_unique<PushTurnAssistPass>();
+            pass->serialDecide(serial);
+            if(!pass->initialize(device,w,h,format,pitch))return out;
+            out.alignedMade=backend->prepareAlignedInput();
+            if(slotFor)out.detailSlot=slotFor->makeAlignedSlot();
+            out.pass=std::move(pass);
+            return out;
+        });
+        turnBuildStart_=std::chrono::steady_clock::now();turnBuildPairs_=0;
+        veyra::log::info("turn-assist",std::format("making its passes and the generator's aligned input{} beside the engine (switched on while running); until they are ready each pair is generated without it",
+            slotFor?" (and Detail restore's aligned frame)":""));
+        return false;
+    }catch(...){
+        veyra::log::warn("turn-assist","no thread for making its passes beside the engine: made on the engine thread");
+    }
+    auto pass=std::make_unique<PushTurnAssistPass>();
+    pass->serialDecide(serial);
+    if(!pass->initialize(device,w,h,format,pitch)||!vfgBackend_->ensureAlignedInput()||!vfgBackend_->alignedBuffer()){
+        turnFailed_=true;
+        veyra::log::error("turn-assist",std::format("Turn assist unavailable at {}x{}; frame generation runs without it",workW_,workH_));
+        return false;
+    }
+    std::array<ID3D12Resource*,kGeneratedPoolSlots> generated{};
+    for(size_t i=0;i<kGeneratedPoolSlots;++i)generated[i]=genFrame_[i].Get();
+    pass->createViews(device,generated.data(),unsigned(generated.size()));
+    turnAssist_=std::move(pass);
+    readTurnTestEnvironment();
+    return true;
+}
+// Package 19 stream "motion" (PushDetailPass.h): the pair's motion (with the pair's first generated frame), then this
+// frame's shifts and the transfer into the pass's own buffer, all in the list that copies the frame back. There is one
+// queue, and every list submitted before a generator run is waited for by it: work in a list of its own would delay the
+// generator by as much, so it lands on the generated frames only (fgOut in [base-cost]; detailPair / detail1 / detail2
+// in [fg-health]). B is what the generator read (Turn assist's aligned copy for an assisted pair), so the transfer works
+// in the generator's space and Turn assist's put-back moves the restored frame. False: nothing usable was recorded.
+bool EnhanceGraph::restoreDetail(ID3D12GraphicsCommandList* list,unsigned parity,uint32_t sub,uint32_t multiplier,bool turnFrame){
+    if(!detail_||!vfgBackend_)return false;
+    auto* a=vfgBackend_->inputBuffer(1-parity);
+    auto* b=turnFrame?vfgBackend_->alignedBuffer():vfgBackend_->inputBuffer(parity);
+    auto* generated=vfgBackend_->outputBuffer(parity+(sub-1)*2);
+    if(!a||!b||!generated){detail_->pairNotOffered();return false;}
+    // Never from or into a pixel Live HUD Lock or HUD Guard plans to touch (the plan of this pair's compose, kPushHudPlan*
+    // bits and the lock's weight), nor the centre box: a real frame's layer takes nothing from near such a pixel (made with
+    // the plan in force when that frame arrived), and no generated pixel there changes.
+    ID3D12Resource* plan=hudFast_&&hudFast_->planned()?hudFast_->planTexture():nullptr;
+    if(plan)tracker_.transition(list,plan,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    // Review 1 M1: DetailFirst spans everything this adds in front of the first generated frame (the pair's preparation and
+    // frame 1), so its P95 is that frame's cost; the parts keep their own stages.
+    if(sub==1){
+        gpuTimer_.mark(list,GpuStage::DetailFirst);
+        gpuTimer_.mark(list,GpuStage::DetailPair);
+        const bool prepared=detail_->preparePair(list,a,b,parity,turnFrame,plan);
+        gpuTimer_.mark(list,GpuStage::DetailPair,true);
+        if(!prepared){gpuTimer_.mark(list,GpuStage::DetailFirst,true);return false;}
+        if(turnFrame&&detailAheadOn_)detailAheadParity_=parity;   // Package 20: the plain B's layer after the pair (process)
+    }else if(!detail_->pairReady())return false;
+    const bool timed=sub<=2;
+    if(timed)gpuTimer_.mark(list,sub==1?GpuStage::Detail1:GpuStage::Detail2);
+    const bool applied=detail_->apply(list,a,b,generated,sub,multiplier,plan);
+    if(timed)gpuTimer_.mark(list,sub==1?GpuStage::Detail1:GpuStage::Detail2,true);
+    if(sub==1)gpuTimer_.mark(list,GpuStage::DetailFirst,true);
+    return applied;
+}
+uint64_t EnhanceGraph::vfgGpuShotChangeCuts() const { return vfgBackend_?vfgBackend_->gpuShotChangeCuts():0; }
 
 bool EnhanceGraph::amfFrcActive() const { return amfFrc_&&amfFrc_->ready(); }
 bool EnhanceGraph::pushFlowActive() const { return pushFlow_&&pushFlow_->status().ready; }
@@ -1809,6 +2723,7 @@ bool EnhanceGraph::initNgxFeatures()
         veyra::log::error("graph", std::format("NR snippet init failed 0x{:X}", nrResult_));
         return false;
     }
+    nrSnippetInitialized_ = true;
     }
     failedBackend_=engine::FailedBackend::NgxCore;
     ngxParams_ = coreHost_->allocateParameters(st);
@@ -2093,7 +3008,7 @@ bool EnhanceGraph::createAutoNrPool() {
     const bool admitted=nrEnabled_&&!srEnabled_&&!fgEnabled_&&!lmxxfNr_&&!desc_.hdrWorking()&&!desc_.stillImage&&
         !desc_.noFeatures&&!desc_.noNgx&&!desc_.runtimeNodeOrder&&!desc_.nrTemporal&&desc_.nrHoldStrength==0&&
         engine::currentNrRuntime(desc_.nrRuntime)==engine::NrRuntime::Ampere&&desc_.opticalFlowBackend==engine::OpticalFlowBackend::Nvidia&&
-        context_.adapter().deviceId==0x2f04&&context_.adapter().isNvidia&&index<nrInstances_.size()&&nrInstances_.size()+4<=8&&
+        (context_.adapter().deviceId==0x2f04||[]{wchar_t v[4]{};return GetEnvironmentVariableW(L"VEYRA_EXP_NR_AUTO_CAPABILITY",v,4)==1&&v[0]==L'1';}())&&context_.adapter().isNvidia&&index<nrInstances_.size()&&nrInstances_.size()+4<=8&&   // PushFPS: other cards only with the experiment switch =1 exactly (as the bridge); the measured headroom check below still decides
         workW_==1920&&workH_==1080&&desc_.nrLayersExtent[index]==Extent{1920,1080}&&
         std::none_of(nrInstances_.begin(),nrInstances_.end(),[](const auto& layer){return layer->temporalEnabled;});
     if(!admitted){failedBackend_=engine::FailedBackend::Nr;log::error("nr-auto-pool","experimental admission refused; product entry points do not request this pool");return false;}
@@ -2307,6 +3222,14 @@ bool EnhanceGraph::createComputePasses()
     return true;
 }
 
+void EnhanceGraph::notePredictSessionEnd(bool deviceRemoved,bool engineError){
+    const bool rowOn=predictFromSwitch_||engine::pushLowDelayShared().wanted.load(std::memory_order_relaxed);
+    if(!predict_||!rowOn)return;
+    const std::int64_t age=lastPredictWorkMs_<0?-1:steadyMs()-lastPredictWorkMs_;
+    const auto action=engine::pushPlayFaultAction(deviceRemoved,engineError,true,rowOn,age,PushPredictPass::priorSuspect());
+    PushPredictPass::noteSessionEnd(int(action),deviceRemoved?"graphics device removed":"normal end");
+}
+
 bool EnhanceGraph::submitGraph(uint32_t slot) {
     if(!ring_.submitAndSignal(slot))return false;
     for(auto& layer:nrInstances_)if(layer->amd && !layer->amd->retireSubmitted()) { failedBackend_=engine::FailedBackend::Nr; return false; }
@@ -2318,11 +3241,35 @@ bool EnhanceGraph::createViews()
     bindSignedHdrRestore(firstSrHdrRestore_,srStageInput(),firstSrLinear_.Get());
     bindSignedHdrRestore(srHdrRestore_,desc_.dualSr?srPrescaled_.Get():srStageInput(),workRgba_.Get());
     if(nisPass_)nisPass_->createViews(context_.device(),stager_,srStageInput(),workRgba_.Get());
+    if(cleanPass_)cleanPass_->createViews(context_.device(),stager_,srcRgba_.Get());
     if(hudLock_){
-        ID3D12Resource* const real[2]={videoFrame_[0].Get(),videoFrame_[1].Get()};
+        ID3D12Resource* const real[2]={hudReal_[0]?hudReal_[0].Get():videoFrame_[0].Get(),hudReal_[1]?hudReal_[1].Get():videoFrame_[1].Get()};
         std::array<ID3D12Resource*,kGeneratedPoolSlots> generated{};
         for(size_t i=0;i<kGeneratedPoolSlots;++i)generated[i]=genFrame_[i].Get();
         hudLock_->createViews(context_.device(),stager_,real,generated.data(),unsigned(generated.size()));
+        if(hudGuard_)hudGuard_->createViews(context_.device(),stager_,real,generated.data(),unsigned(generated.size()),hudLock_->predictedHeld());
+        if(hudFast_){
+            PushHudFast::Views v;
+            v.lockState=hudLock_->state();
+            if(hudGuard_){
+                v.guardMask=hudGuard_->mask();v.guardState=hudGuard_->state();v.guardAcc=hudGuard_->accumulated();v.cleaned=hudGuard_->cleaned();
+                v.winX=hudGuard_->windowX();v.winY=hudGuard_->windowY();v.winW=hudGuard_->windowWidth();v.winH=hudGuard_->windowHeight();
+            }
+            v.real[0]=hudReal_[0].Get();v.real[1]=hudReal_[1].Get();v.video[0]=videoFrame_[0].Get();v.video[1]=videoFrame_[1].Get();
+            v.held=hudLock_->predictedHeld();v.generated=generated.data();v.generatedCount=unsigned(generated.size());
+            hudFast_->createViews(context_.device(),stager_,v);
+            if(hudAim_&&hudGuard_){
+                PushHudAimPass::Views av;
+                av.real[0]=hudReal_[0].Get();av.real[1]=hudReal_[1].Get();av.video[0]=videoFrame_[0].Get();av.video[1]=videoFrame_[1].Get();
+                av.cleaned=hudGuard_->cleaned();av.plan=hudFast_->planTexture();av.generated=generated.data();av.generatedCount=unsigned(generated.size());
+                hudAim_->createViews(context_.device(),stager_,av);
+            }
+        }
+    }
+    if(turnAssist_){   // stream "s13-turn": UAVs of the generated-frame textures (VFG's output slots)
+        std::array<ID3D12Resource*,kGeneratedPoolSlots> generated{};
+        for(size_t i=0;i<kGeneratedPoolSlots;++i)generated[i]=genFrame_[i].Get();
+        turnAssist_->createViews(context_.device(),generated.data(),unsigned(generated.size()));
     }
     // Descriptor initialization is DEFAULT ON since the RAW-upload-SRV removal
     // (2026-09-06): texture SRV/UAV views keep the device alive and NVOF
@@ -2724,6 +3671,10 @@ bool EnhanceGraph::composeExclusion(ID3D12GraphicsCommandList* list,unsigned out
 
 bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, FrameOutputs& out, uint64_t sourceFrameId, const ColorDescription* color, const HardwareSurfaceInput* hardwareSurface, bool retainReferences, const FgAdmission& admitFg, unsigned previewMultiplier, bool pausedResidualRefresh, const std::function<void()>& previewCheckpoint)
 {
+    settleStreamChange();   // PushFPS experiment: a decoder picture held for a finished measurement is let go
+    pairSlackMs_=std::numeric_limits<double>::quiet_NaN();   // Package 20 stream "gpu": set by the admission of this pair, if any
+    detailAheadParity_=2;   // Package 20 round 2: set by this pair's Detail restore when its B is Turn assist's aligned copy
+    budgetChosePair_=false;   // Package 20 round 3: the budget chose for this pair (notRun when it is run predicted)
     retainReferences=retainReferences||desc_.exclusion.enabled;
     reset=reset||nrAutoResetPending_;nrAutoResetPending_=false;
     frameFlowValid_=false;
@@ -2800,6 +3751,13 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         reset=true;veyra::log::info("timeline","non-monotonic or discontinuous PTS; atomic history reset");
     }
     if (reset) { prevValid_ = false; scene_.reset(); sceneLastSourceId_=0; previousLuma_.clear();cadence_.reset(); }
+    // Stream "s14-present" (T8): a history break from outside (or a PTS discontinuity) ends the pictures' run for the flash
+    // rule; the rule acts only without noise reduction and without a possible "Lower delay" pair (their temporal state is
+    // reset at a flash's end as before).
+    sceneChainBreak_=reset;
+    sceneFlashNow_=sceneFlash_&&!nrEnabled_&&!(predict_&&(requestedSchedule_==PushPairSchedule::OnePredicted||predictFromSwitch_||
+                                                          engine::pushLowDelayShared().wanted.load(std::memory_order_relaxed)));
+    scene_.setFlashRule(sceneFlashNow_);
 
     const uint32_t parity = static_cast<uint32_t>(realFrameIndex_ % 2);
     if(!realLeases_[parity].expired()||!generatedLeases_[parity].expired()){
@@ -2861,12 +3819,29 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         // engine skipped or the capture mailbox replaced; normalise by that step.
         const uint64_t sourceStep=sceneLastSourceId_&&sourceFrameId>sceneLastSourceId_?sourceFrameId-sceneLastSourceId_:1;
         sceneLastSourceId_=sourceFrameId;
-        const auto analysis=scene_.analyze(realFrameIndex_,hist,sad,static_cast<uint64_t>(std::max(0.0,ptsMs)*1000),sourceStep);
+        const auto analysis=scene_.analyze(realFrameIndex_,hist,sad,static_cast<uint64_t>(std::max(0.0,ptsMs)*1000),sourceStep,&sample);
+        if(analysis.isCadenceBreak)sceneChainBreak_=true;
         if(analysis.isSceneCut||analysis.isCadenceBreak){
             if(out.detectedReset==ResetReason::None)out.detectedReset=analysis.isSceneCut?ResetReason::SceneCut:ResetReason::CadenceBreak;
             reset=true;prevValid_=false;if(analysis.isSceneCut)++metrics_.sceneCutCount;
-            veyra::log::info("scene",std::format("history boundary frame={} ptsMs={} cutCandidate={} cadenceBreak={} sad={} histogramDistance={}",
-                realFrameIndex_,ptsMs,analysis.isSceneCut,analysis.isCadenceBreak,analysis.sadScore,analysis.histogramDistance));
+            // Stream "s14-present" (T8): rankSad / spread* are evidence of what the change was (core/SceneFlash.h): rankSad
+            // near 0 = the same picture under another brightness (a flash or a lighting change), about 0.33 = unrelated pictures;
+            // spread near 0 = a flat picture (white-out, black frame).
+            veyra::log::info("scene",std::format("history boundary frame={} ptsMs={} cutCandidate={} cadenceBreak={} sad={} histogramDistance={} "
+                "rankSad={:.3f} spreadBefore={:.3f} spreadAfter={:.3f} flashRule={}",
+                realFrameIndex_,ptsMs,analysis.isSceneCut,analysis.isCadenceBreak,analysis.sadScore,analysis.histogramDistance,
+                analysis.rankSad,analysis.spreadBefore,analysis.spreadAfter,sceneFlashNow_?"on":sceneFlash_?"held":"off"));
+        }else if(analysis.isFlashEnd){
+            // At most one line a second (a strobe can end a flash on every picture); flashEnds counts every one.
+            const double nowMs=double(steadyMs());
+            if(nowMs-sceneFlashLogMs_>=1000.0){
+                veyra::log::info("scene",std::format("flash end frame={} length={} sad={:.3f} histogramDistance={:.3f} returnSad={:.3f} returnHistogram={:.3f} "
+                    "flashRankSad={:.3f} flashEnds={} sinceLastLine={} (stream s14-present: not a cut; the picture returned to the one before a cut-like "
+                    "change {} picture(s) earlier, so the pair is generated and no history is reset)",
+                    realFrameIndex_,analysis.flashLength,analysis.sadScore,analysis.histogramDistance,analysis.returnSad,analysis.returnHistogram,
+                    analysis.flashRankSad,scene_.flashEndCount(),scene_.flashEndCount()-sceneFlashEndsLogged_,analysis.flashLength));
+                sceneFlashLogMs_=nowMs;sceneFlashEndsLogged_=scene_.flashEndCount();
+            }
         }
         std::swap(previousLuma_,sample);
     };
@@ -2892,6 +3867,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         if(auto* upload=(packed||desc_.yuy2Input)?captureUploadFrame(frame):nullptr;upload&&upload->direct&&upload->proxyValid&&upload->planes==1&&
            upload->device.Get()==context_.device()&&frame->data[0]==upload->mapped&&upload->width==srcW_&&upload->height==srcH_&&
            upload->pitch>=ingressTexels*4&&upload->pixelBytes==(packed&&desc_.packedInput>=6?4u:packed&&desc_.packedInput==1?3u:2u))gpuDirectFrame=upload;
+        if(!gpuDirectFrame)if(const auto* fallback=captureUploadFrame(frame);fallback&&!fallback->direct)++metrics_.captureUploadCpuCopies;   // stream "delay90"
         if(!gpuDirectFrame)for(uint32_t y=0;y<srcH_;++y){
             auto* dst=mappedRgb_[parity]+y*rgbPitch_;const auto* src=frame->data[0]+ptrdiff_t(y)*frame->linesize[0];
             if(packed||desc_.yuy2Input||frame->format==AV_PIX_FMT_RGBA)std::memcpy(dst,src,size_t(ingressRowBytes));
@@ -3012,6 +3988,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         // CPU copy at all, the GPU copies from the frame's own buffer.
         if(auto* upload=sameLayout?captureUploadFrame(frame):nullptr;upload&&upload->direct&&upload->proxyValid&&upload->device.Get()==context_.device()&&
            frame->data[0]==upload->mapped&&upload->width==srcW_&&upload->height==srcH_&&upload->planes==2&&upload->pixelBytes==sampleBytes)gpuDirectFrame=upload;
+        if(!gpuDirectFrame)if(const auto* fallback=sameLayout?captureUploadFrame(frame):nullptr;fallback&&!fallback->direct)++metrics_.captureUploadCpuCopies;   // stream "delay90"
         if(gpuDirectFrame){
         }else if(sameLayout){
             // Native semiplanar capture already matches the upload textures.
@@ -3151,6 +4128,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(list, nv12Texture, D3D12_RESOURCE_STATE_COMMON);
     }
     gpuTimer_.mark(list,GpuStage::Color,true);
+    gpuTimer_.mark(list,GpuStage::BaseTail);   // Package 16: the base passes after Color, up to the hand-over to generation
+    if(cleanPass_)runClean(list,parity,retainReferences);
     if (desc_.stageMark) desc_.stageMark("yuv");
     cpuTrace.mark("color");
     if(previewCheckpoint&&!reset)previewCheckpoint();
@@ -3247,7 +4226,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         blitPass_.bind(list,enc,gpuHandleOf(blitPass_,prescaled?21:desc_.nrBeforeSr||sourcePostOutput_?18:0).ptr,gpuHandleOf(blitPass_,16).ptr);list->Dispatch((srInW_+15)/16,(srInH_+15)/16,1);tracker_.uavBarrier(list,videoSrInput_.Get());
         tracker_.transition(list,videoSrInput_.Get(),D3D12_RESOURCE_STATE_COMMON);tracker_.transition(list,videoSrOutput_.Get(),D3D12_RESOURCE_STATE_COMMON);
         if(vfxSrBackend_){if(!runVfx(*vfxSrBackend_,videoSrInput_.Get(),videoSrOutput_.Get()))return false;}
-        else if(!videoSrBackend_->evaluate(list,videoSrInput_.Get(),videoSrOutput_.Get(),desc_.dualSr?desc_.dualSrQuality:desc_.videoSrQuality)){failedBackend_=engine::FailedBackend::Sr;return false;}
+        else if(!videoSrBackend_->evaluate(list,videoSrInput_.Get(),videoSrOutput_.Get(),desc_.dualSr?desc_.dualSrQuality:srLevelFor(desc_.videoSrQuality).level)){failedBackend_=engine::FailedBackend::Sr;return false;}
         tracker_.uavBarrier(list,videoSrOutput_.Get());tracker_.transition(list,videoSrOutput_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);tracker_.transition(list,workRgba_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         // HDR restore and the resolve take the base that was encoded.
         const UINT restoreSet=prescaled?7:desc_.nrBeforeSr||sourcePostOutput_?4:0;
@@ -3277,6 +4256,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     // Guidance from original source-space color before SR/NR. Queue waits are GPU-side.
     bool haveFlow = false;
     const bool runMotion = nvofStandalone_ || (presentSinkFg()&&desc_.fgUsesFlow()) || (fgEnabled_&&desc_.fgUsesFlow()) || (srEnabled_&&desc_.srUsesFlow()&&temporalSrPass(desc_)) || dlaaRequested();
+    // Stream "s13-lat": the whole of the motion work in one span (input reduction, the estimate, its adaptations below).
+    const bool motionStage=stageCost_&&runMotion&&(gpuDis_||amdOf_||(nvof_&&nvof_->initialized()));
+    if(motionStage)gpuTimer_.mark(list,GpuStage::EnhMotion);
     if (runMotion && (gpuDis_ || amdOf_ || (nvof_ && nvof_->initialized()))) {
         const float dims[8] = {uintBits(nvofW_),uintBits(nvofH_),uintBits(nvofW_),uintBits(nvofH_),0,0,0,0};
         if (prevValid_) {
@@ -3404,7 +4386,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             flowAdaptPass_.bind(list,c,gpuHandleOf(flowAdaptPass_,0).ptr,gpuHandleOf(flowAdaptPass_,descriptor).ptr);
             list->Dispatch((w+15)/16,(h+15)/16,1);tracker_.uavBarrier(list,output);tracker_.transition(list,output,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         };
-        adapt(nrFlow_.Get(),nrW_,nrH_,1);adapt(baseFlow_.Get(),workW_,workH_,2);
+        if(!engine::pipeIdleNrFlowSkippable(pipeIdleNrFlowSwitch(),nrInstances_.size(),nrReusePass_!=nullptr))adapt(nrFlow_.Get(),nrW_,nrH_,1);
+        if(workFlowRead_)adapt(baseFlow_.Get(),workW_,workH_,2);   // stream "s13-lat": only when something reads it (createResources)
         // Double SR temporal passes: a first DLSS SR pass in first-result pixels,
         // a second FSR pass in SR-input (render) pixels.
         if(firstSrFlow_)adapt(firstSrFlow_.Get(),desc_.firstSrWidth,desc_.firstSrHeight,firstSrFlowSet());
@@ -3428,6 +4411,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         }
     }
     frameFlowValid_=haveFlow;
+    if(motionStage)gpuTimer_.mark(list,GpuStage::EnhMotion,true);
     // A source-size slot with DLAA runs here, with this frame's motion. Nothing
     // above reads its output: the optical flow encodes the converted input.
     if(!sourcePostPasses_.empty()&&sourcePostAfterFlow()){
@@ -3596,7 +4580,11 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             return false;
         }
         ++metrics_.srEvaluateCount;gpuTimer_.mark(list,GpuStage::Sr,true);
+    } else if(workAliasesSourcePost_) {
+        // Stream "s13-lat": the work picture is the source-size result itself; it only has to be readable.
+        tracker_.transition(list,workRgba_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     } else if(workRgba_.Get()!=srcRgba_.Get()) {
+        if(stageCost_)gpuTimer_.mark(list,GpuStage::BaseCopy);
         tracker_.transition(list,srStageInput(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         tracker_.transition(list, workRgba_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         const float constants[8] = {
@@ -3606,6 +4594,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         list->Dispatch((workW_ + 15) / 16, (workH_ + 15) / 16, 1);
         tracker_.uavBarrier(list, workRgba_.Get());
         tracker_.transition(list, workRgba_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if(stageCost_)gpuTimer_.mark(list,GpuStage::BaseCopy,true);
     }
     if (desc_.stageMark) desc_.stageMark("sr");
     cpuTrace.mark("sr");
@@ -3631,7 +4620,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         // Comparison references belong to this real-frame lease. Avoid the two
         // full-frame copies when comparison is disabled.
         auto retain=[&](ID3D12Resource* src,ID3D12Resource* dst){tracker_.transition(list,src,D3D12_RESOURCE_STATE_COPY_SOURCE);tracker_.transition(list,dst,D3D12_RESOURCE_STATE_COPY_DEST);list->CopyResource(dst,src);tracker_.transition(list,dst,D3D12_RESOURCE_STATE_COMMON);tracker_.transition(list,src,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);};
-        if(!colorGradeActive()&&!desc_.exclusion.enabled)retain(srcRgba_.Get(),sourceReferences_[parity].Get());
+        if(!colorGradeActive()&&!desc_.exclusion.enabled&&!cleanKeptReference_)retain(srcRgba_.Get(),sourceReferences_[parity].Get());
         if(baseReferences_[parity].Get()!=sourceReferences_[parity].Get())retain(workRgba_.Get(),baseReferences_[parity].Get());
     }
 
@@ -3719,6 +4708,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             // 4a. Downsample (unless the layer borrows the graph's input) and
             // the parity encode, on one list.
             {
+                // Stream "s13-lat": this layer's reduction + encode; the span ends with this list, so the next list's
+                // first timestamp (the evaluate) shows how long the GPU waited between the two ([enhance-cost] listGap).
+                if(stageCost_)gpuTimer_.mark(list,diagnostics::nrReduceStage(unsigned(layerIndex)));
                 if (layer->inputIsBorrowed()) {
                     tracker_.transition(list, layer->input(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 } else {
@@ -3745,6 +4737,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                 tracker_.transition(list, layer->proxy(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 }
                 (void)stageInput;
+                if(stageCost_)gpuTimer_.mark(list,diagnostics::nrReduceStage(unsigned(layerIndex)),true);
                 if (layerIndex == 0 && desc_.stageMark) desc_.stageMark("encode");
                 cpuTrace.mark("nrPrepare");
             }
@@ -3984,6 +4977,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         gpuTimer_.mark(list,GpuStage::VideoHdr,true);
     }
     // 5. Working frame -> SDR RGBA8 videoFrame[parity] + NVOF chain.
+    if(stageCost_)gpuTimer_.mark(list,GpuStage::FinalWrite);
     {
         const UINT srcSlot = videoHdrBackend_?20:2;
         const UINT uavSlot = 3 + parity;
@@ -3992,13 +4986,14 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(list, videoFrame_[parity].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         const float constants[8] = {
             uintBits(workW_), uintBits(workH_),
-            uintBits(workW_), uintBits(workH_), hdr10Output()?2.0f:desc_.hdrOutput?0.0f:1.0f, outputDitherStep(), 0, 0 };
+            uintBits(workW_), uintBits(workH_), hdr10Output()?2.0f:desc_.hdrOutput?0.0f:1.0f, outputDitherStep(), cleanDitherSteps(), 0 };
         blitPass_.bind(list, constants, gpuHandleOf(blitPass_, srcSlot).ptr, gpuHandleOf(blitPass_, uavSlot).ptr);
         list->Dispatch((workW_ + 15) / 16, (workH_ + 15) / 16, 1);
         tracker_.uavBarrier(list, videoFrame_[parity].Get());
         tracker_.transition(list, videoFrame_[parity].Get(), D3D12_RESOURCE_STATE_COMMON);
 
     }
+    if(stageCost_)gpuTimer_.mark(list,GpuStage::FinalWrite,true);
     if(presentSinkFg()){
         // Test-only: fgMotionProbe (never set by the product) also feeds the XeSS
         // present path, held in COMMON, same current->previous pixel convention.
@@ -4061,17 +5056,209 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     // evaluation after it was the lone over-budget probe described at FgCostSettling.
     const bool pushFlowKeepsHistory=pushFlow_&&fgBackendAvailable&&!runFg&&historyValid;
     if(fgBackendAvailable&&!runFg){out.fgSkippedBeforeEval=out.fgCandidates;fgHistorySkipped_=!vfgRecordOnly&&!pushFlowKeepsHistory;}
+    gpuTimer_.mark(list,GpuStage::BaseTail,true);
+    // Stream "s12-hud": HUD Guard learns from this real frame (past frames only) BEFORE VFG's input copy, and with VFG
+    // cleans the copy VFG reads (the crosshair replaced by its background estimate): VFG then draws no copies of it; every
+    // generated frame gets the console's own pixels back in composeHudGuard. Not with "Lower delay" (its predicted frame
+    // and the HUD Lock copy are read from VFG's input buffers) and not for other generators (compose only).
+    ID3D12Resource* vfgSource=videoFrame_[parity].Get();
+    hudGuardCleanedPair_=false;
+    // Stream "s13-hud" (PushHudFastPass.h). The guard's own switch (preference pushHudGuard, live): off = the lock alone,
+    // nothing of the guard is recorded; switched on again it starts over (its state is from before). The mark rule
+    // (preference pushHudGuardMark) only with the guard and the fast path. With the fast path nothing is learned here:
+    // only the sparse pre-clean stays in front of the generated frames (and the private copy when a predicted pair is
+    // possible, whose real frame is presented before the pair's later lists).
+    const bool vfgPair=(runFg||vfgRecordOnly)&&vfgBackend_&&!pushFlow_&&!amfFrc_;
+    // Review SHOULD 5: off only while a predicted pair is possible (the row is on, or the schedule asked), not for the
+    // whole run once the pass exists (it is kept after the first switch-on).
+    const bool lowerDelayNow=predict_&&(requestedSchedule_==PushPairSchedule::OnePredicted||predictFromSwitch_||
+                                        engine::pushLowDelayShared().wanted.load(std::memory_order_relaxed));
+    hudGuardOn_=hudGuard_&&pushHudSwitches().guard.load(std::memory_order_relaxed);
+    hudGuardRestart_=hudGuardOn_&&!hudGuardWasOn_&&realFrameIndex_>0;
+    // Review 1 SHOULD 10: switched off in this pair. Its first real frame reached the generator pre-cleaned and this one
+    // does not: the guard composes this one pair still (Package 17's order: after one more update, so its mask and change
+    // are this pair's; fast path: with the plan it has, every pixel checked against the pair), without a pre-clean.
+    hudGuardLastPair_=hudGuard_&&!hudGuardOn_&&hudGuardWasOn_&&!resetFg&&(hudFast_?hudFast_->planned():prevValid_);
+    hudGuardWasOn_=hudGuardOn_;
+    {
+        const bool mark=hudGuardOn_&&hudFast_&&pushHudSwitches().mark.load(std::memory_order_relaxed);
+        if(mark!=hudMarkOn_&&hudGuard_){hudMarkOn_=mark;hudGuard_->setMark(mark);if(hudFast_)hudFast_->setMark(mark);}
+    }
+    if(hudLock_&&hudTimerReady_)hudTimer_.frame(list);
+    // Review 3 SHOULD 1: the HudGuard GPU stage holds the private copy too, so [gpu] gpuHudGuardMs shows the whole cost.
+    const bool hudStage=hudLock_&&(hudReal_[parity]||hudGuard_);
+    if(hudStage)gpuTimer_.mark(list,GpuStage::HudGuard);
+    hudCopiedEarly_=hudLock_&&hudReal_[parity]&&(!hudFast_||lowerDelayNow);
+    hudBSource_=hudCopiedEarly_?PushHudFast::Private:PushHudFast::Video;
+    if(hudCopiedEarly_){
+        // The private copy of this real frame (see initHudLock): B is final here and not yet handed to the presenter.
+        hudTimer_.mark(list,PushHudTimer::Copy,false,true);
+        tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
+        tracker_.transition(list,hudReal_[parity].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyResource(hudReal_[parity].Get(),videoFrame_[parity].Get());
+        tracker_.transition(list,hudReal_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+        tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+        hudTimer_.mark(list,PushHudTimer::Copy,true,true);
+    }
+    if(hudFast_&&hudGuard_){
+        // The soft-edge rule's mark test of this pair, once (PushHudVote; nothing unless the rule is on and a plan exists).
+        const bool timed=((hudGuardOn_&&hudMarkOn_)||hudFast_->restoresZone())&&hudFast_->planned();
+        if(timed)hudTimer_.mark(list,PushHudTimer::GuardVote,false,true);
+        if(!hudFast_->vote(list,tracker_,parity,hudBSource_))veyra::log::warn("hud-guard","mark vote skipped");
+        if(timed)hudTimer_.mark(list,PushHudTimer::GuardVote,true,true);
+    }
+    if(hudGuardLastPair_&&!hudFast_){
+        hudTimer_.mark(list,PushHudTimer::GuardMask,false,true);
+        if(!hudGuard_->update(list,tracker_,parity,false))veyra::log::warn("hud-guard","update skipped");
+        hudTimer_.mark(list,PushHudTimer::GuardMask,true,true);
+    }
+    if(hudGuardOn_){
+        if(!hudFast_){
+            hudTimer_.mark(list,PushHudTimer::GuardMask,false,true);
+            if(!hudGuard_->update(list,tracker_,parity,!prevValid_||hudGuardRestart_))veyra::log::warn("hud-guard","update skipped");
+            hudTimer_.mark(list,PushHudTimer::GuardMask,true,true);
+        }
+        hudGuardPreClean_=!hudGuard_->preClean()?"off-switch":!vfgPair?(vfgBackend_?"off-no-pair":"off-not-vfg"):lowerDelayNow?"off-lower-delay":"on";
+        if(vfgPair&&hudGuard_->preClean()&&!lowerDelayNow){
+            hudTimer_.mark(list,PushHudTimer::GuardClean,false,true);
+            if(!hudFast_){
+                if(hudGuard_->clean(list,tracker_,parity)){vfgSource=hudGuard_->cleaned();hudGuardCleanedPair_=true;}
+                else hudGuardPreClean_="off-failed";
+            }else if(resetFg||hudGuardRestart_||!hudFast_->planned())hudGuardPreClean_="off-no-history";   // nothing learned that this pair could be checked against
+            else if(hudFast_->clean(list,tracker_,parity,hudBSource_)){vfgSource=hudGuard_->cleaned();hudGuardCleanedPair_=true;hudGuard_->countFast(1,0);}
+            else hudGuardPreClean_="off-failed";
+            hudTimer_.mark(list,PushHudTimer::GuardClean,true,true);
+        }
+    }else if(hudGuard_)hudGuardPreClean_="off-guard-switch";
+    // Stream "s14-xhair" (PushHudAimPass.h): the aim refill, right after HUD Guard's pre-clean of this pair and only when
+    // it ran: what the pre-clean rebuilt in the aim window, the mark pixels it encloses or that do not move with the
+    // background, are refilled in the same copy (VFG's source) with the scenery moved from A. Timed: aimFindMs, aimFillMs.
+    hudAimPair_=false;
+    if(hudAim_){
+        hudAim_->beginFrame();
+        if(hudGuardCleanedPair_&&hudAim_->ready()){
+            const auto aimSource=hudBSource_==PushHudFast::Private?PushHudAimPass::Private:PushHudAimPass::Video;
+            hudTimer_.mark(list,PushHudTimer::AimFind,false,true);
+            const bool found=hudAim_->find(list,tracker_,parity,aimSource,resetFg||!prevValid_);
+            hudTimer_.mark(list,PushHudTimer::AimFind,true,true);
+            if(found){
+                hudTimer_.mark(list,PushHudTimer::AimFill,false,true);
+                hudAimPair_=hudAim_->fill(list,tracker_,parity,aimSource);
+                hudTimer_.mark(list,PushHudTimer::AimFill,true,true);
+            }
+            if(!hudAimPair_)veyra::log::warn("hud-guard","aim refill skipped");
+        }
+    }
+    if(hudStage)gpuTimer_.mark(list,GpuStage::HudGuard,true);
+    // Evidence crops (PushEvidence.h): this real frame and the generator's input of it, as A of a new group or B of the one begun.
+    evidenceGenerated_=0;detailEvidence_=0;detailPair_=false;
+    if(evidence_){
+        // Review 1 SHOULD 3 (c): only for a capture card or a console stream (the engine says which source plays); never
+        // a piece of the desktop, a window or a file.
+        const bool wanted=pushHudSwitches().evidence.load(std::memory_order_relaxed)&&pushHudSwitches().evidenceSource.load(std::memory_order_relaxed);
+        const auto phase=evidence_->beginFrame(steadyMs(),wanted,runFg&&!resetFg);
+        if(phase==PushEvidence::FrameB)evidenceAimFrame_=hudAim_&&hudAimPair_?hudAim_->frameNumber():0;
+        if(phase!=PushEvidence::None){
+            // Timed (review 1 SHOULD 3 a): evidenceRealMs, inside criticalPathMs for the pairs of a try.
+            hudTimer_.mark(list,PushHudTimer::EvidenceReal,false,true);
+            evidence_->record(list,tracker_,videoFrame_[parity].Get(),phase==PushEvidence::FrameA?0u:2u);
+            evidence_->record(list,tracker_,vfgSource,phase==PushEvidence::FrameA?1u:3u);
+            hudTimer_.mark(list,PushHudTimer::EvidenceReal,true,true);
+        }
+    }
+    bool vfgCapturedNow=false;   // stream "s14-present" (T8): this real frame reached the GPU pair test
     if((runFg||vfgRecordOnly)&&vfgBackend_){
         // First timestamp precedes the producer signal/CUDA dependency wait;
         // the matching end follows the consumer copy. The direct-queue span
         // therefore includes actual cross-queue work, not CPU wall time.
         if(runFg){gpuTimer_.mark(list,GpuStage::FgBatch);gpuTimer_.mark(list,GpuStage::Fg1);}
-        tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
+        tracker_.transition(list,vfgSource,D3D12_RESOURCE_STATE_COPY_SOURCE);
         // The same list tests A/B for a shot change on the GPU (VfgBackend);
-        // a reset pair has no valid A and is bypassed by ShotChange instead.
-        if(!vfgBackend_->capture(list,videoFrame_[parity].Get(),parity,!resetFg)){failedBackend_=engine::FailedBackend::Fg;return false;}
-        tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+        // a reset pair has no valid A and is bypassed by the shot-change test instead.
+        // Package 16: the copy into VFG's input and the cut test have their own stage; Fg1 still starts before them
+        // (unchanged, so gpu_fg1 stays comparable with earlier logs: VfgCapture is a part of it).
+        gpuTimer_.mark(list,GpuStage::VfgCapture);
+        // Stream "s14-present" (T8): the GPU pair test applies the CPU's flash rule to its own ring of pictures; the run of
+        // pictures holds while every real frame reaches it, one source picture apart, without a history break.
+        const bool sceneConsecutive=vfgCapturedLast_&&vfgFlashLast_&&!sceneChainBreak_&&sourceFrameId==vfgLastSource_+1;
+        const unsigned sceneFlags=sceneFlashNow_?(VfgBackend::kShotChangeFlashRule|(sceneConsecutive?VfgBackend::kShotChangeConsecutive:0u)):0u;
+        // Re-check 1 S5: the shot-change pass alone gets its own GPU stage (inside VfgCapture): [capture-timing] pictureShotChangeMs.
+        const VfgBackend::PassMark shotChangeMark{[](void* timer,ID3D12GraphicsCommandList* l,bool end){static_cast<diagnostics::GpuTimer*>(timer)->mark(l,GpuStage::ShotChange,end);},&gpuTimer_};
+        if(!vfgBackend_->capture(list,vfgSource,parity,!resetFg,sceneFlags,shotChangeMark)){failedBackend_=engine::FailedBackend::Fg;return false;}
+        vfgCapturedNow=true;vfgFlashLast_=sceneFlashNow_;
+        // Package 19 stream "motion": the switch read once for the pair (passes made the first time it is on); a layer of
+        // what this buffer held is no longer valid.
+        const bool detailReady=detailLive_&&runFg&&ensureDetail();
+        if(detail_)detail_->captured(parity);
+        // Stream "s13-turn" (off by default): the dominant shift between A and B as VFG's input buffers hold them (after
+        // HUD Guard's pre-clean), and the aligned copy of B the generator reads for this pair. Both inside the VfgCapture
+        // stage: gpu_vfgCapture shows their cost. Not for a pair that only records B, a reset pair (no valid A) or while
+        // "Lower delay" may run the pair predicted (its passes read the unshifted buffers and ask for one frame alone).
+        turnPair_=false;
+        const char* turnKept=nullptr;
+        // Package 20 stream "gpu", round 2: the live switch read once for the pair (its passes made beside the engine the
+        // first time it is on; until they are ready, and while it is off, the pair is generated exactly as without it).
+        const bool turnOn=turnLive_&&ensureTurnAssist();
+        if(turnAssist_&&turnOn){
+            const bool lowerDelayPossible=predict_&&(requestedSchedule_==PushPairSchedule::OnePredicted||predictFromSwitch_||
+                                                     engine::pushLowDelayShared().wanted.load(std::memory_order_relaxed));
+            // Review 1 M1: a pair is offered only when every generated-frame texture has the pass's view, so each of its
+            // frames can be put back (prepare checks the same; copyOutput fails loudly if a put-back is still refused).
+            std::array<ID3D12Resource*,kGeneratedPoolSlots> views{};
+            for(size_t i=0;i<kGeneratedPoolSlots;++i)views[i]=genFrame_[i].Get();
+            turnKept=!runFg?"record-only":resetFg?"reset":lowerDelayPossible?"lower-delay":
+                     pushTurnAssistSessionOff().load(std::memory_order_relaxed)?"session-off":
+                     !turnAssist_->covers(views.data(),unsigned(views.size()))?"no-views":nullptr;
+        }
+        // Package 20 stream "gpu", round 2 (pipeline/PushFeatureBudget.h): of what this pair could run, what it may run while
+        // the pairs keep their deadlines. A feature that sits the pair out records nothing of it: the pair is generated as
+        // with that feature switched off. Restoring part FeatureBudget20 (VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET): every pair.
+        budgetChoice_={true,true};
+        const bool turnWanted=turnOn&&!turnKept;
+        if(featureBudgetOn_&&runFg&&!resetFg&&(detailReady||turnWanted)){
+            noteBudgetTimings();
+            const double outputInterval=prevValid_&&ptsMs>prevPtsMs_?(ptsMs-prevPtsMs_)/double(std::max(2u,outputMultiplier)):0.0;
+            budgetChoice_=featureBudget_.choose(detailReady,turnWanted,pairSlackMs_,fgCalls,outputInterval);
+            budgetChosePair_=true;
+            budgetPairs_[size_t(featureBudget_.serial()%budgetPairs_.size())]={sourceFrameId,featureBudget_.serial()};
+            const std::int64_t budgetNowMs=steadyMs();
+            if(!budgetLogMs_||budgetNowMs-budgetLogMs_>=10000){
+                const bool firstLine=budgetLogMs_==0;budgetLogMs_=budgetNowMs;
+                const auto& counts=featureBudget_.counters();
+                veyra::log::info("feature-budget",std::format("detailRan={} detailAside={} turnRan={} turnAside={} steppedAside={} cameBack={} tightMargins={} tightTails={} tightSlacks={} aside={} hold={} holdScale={} detailCostMs={:.2f} detailTailCostMs={:.2f} turnCostMs={:.2f} detailAhead={} detailAheadDropped={} detailAheadNoSlot={}{}",
+                    counts.ran[0],counts.aside[0],counts.ran[1],counts.aside[1],counts.steppedAside,counts.cameBack,counts.tightMargins,counts.tightTails,counts.tightSlacks,
+                    featureBudget_.aside(),featureBudget_.hold(),featureBudget_.holdScale(),
+                    featureBudget_.cost(PushFeature::Detail),featureBudget_.tailCost(PushFeature::Detail),featureBudget_.cost(PushFeature::Turn),
+                    detail_?detail_->aheadMade():0,detail_?detail_->aheadDropped():0,detailAheadNoSlot_,
+                    firstLine?" (Package 20: Detail restore, then Turn assist, sit a pair out while its frames would not keep their deadlines: ready < 1 ms before "
+                          "the deadline, the tail from the first to the last generated frame within 1 ms of their spacing, or no slack left in admission's model; "
+                          "back one at a time after at least 60 pairs (doubled after a quick failure) with room for its measured cost; Ran / Aside: pairs that "
+                          "wanted it and ran it / sat it out, session totals; VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET = 1: every pair runs them; detailAhead: "
+                          "real frames whose Detail restore layer was made after a Turn assist pair instead of in front of the next pair's first frame, "
+                          "Dropped: not used (another HUD plan by then), NoSlot: not made (no free command list; made by the next pair))":""));
+            }
+        }
+        detailPair_=detailReady&&budgetChoice_.detail;
+        if(turnAssist_){
+            const char* kept=!turnOn?"switched-off":turnKept?turnKept:!budgetChoice_.turn?"budget":nullptr;
+            if(kept)turnAssist_->notOffered(parity,kept);
+            else if(turnAssist_->prepare(list,parity,vfgBackend_->inputBuffer(1-parity),vfgBackend_->inputBuffer(parity),vfgBackend_->alignedBuffer(),true))turnPair_=true;
+            else turnAssist_->notOffered(parity,"failed");
+            // Package 19 T7: before the pair's first generator run, every frame of the pair must be writable by the pass;
+            // if one is not, the pair is generated exactly as without Turn assist (its plain input). Frame generation stays on.
+            turnShowB_=false;
+            if(turnPair_){
+                const int forced=pushTurnForcedRefusal(++turnOffered_,turnForceEvery_);   // TEST ONLY, 0 normally
+                bool writable=forced!=1;
+                for(uint32_t turnSub=1;turnSub<=fgCalls&&writable;++turnSub)writable=turnAssist_->canWrite(parity+(turnSub-1)*2);
+                if(!writable){turnPair_=false;turnRefused(false,parity,1);}
+                else if(forced==2)turnAssist_->refuseNextWrite();
+            }
+        }
+        gpuTimer_.mark(list,GpuStage::VfgCapture,true);
+        tracker_.transition(list,vfgSource,D3D12_RESOURCE_STATE_COMMON);
     }
+    vfgCapturedLast_=vfgCapturedNow;vfgLastSource_=sourceFrameId;
     if(runFg&&amfFrc_){
         // As for VFG, the span from here to the copy back brackets AMF's own queue work.
         gpuTimer_.mark(list,GpuStage::FgBatch);gpuTimer_.mark(list,GpuStage::Fg1);
@@ -4079,17 +5266,228 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         if(!amfFrc_->capture(list,videoFrame_[parity].Get())){failedBackend_=engine::FailedBackend::Fg;return false;}
         tracker_.transition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
     }
+    gpuTimer_.mark(list,GpuStage::RealCompose);   // Package 16
     if(!composeExclusion(list,parity,parity,presentSinkFg()))return false;
     // Live HUD Lock learns from this real frame against the previous one (enhanced colours).
-    if(hudLock_&&!hudLock_->update(list,tracker_,parity,!prevValid_))veyra::log::warn("hud-lock","update skipped");
+    if(hudLock_&&!hudFast_){   // stream "s13-hud": with the fast path the lock learns after the generated frames (learnHud)
+        hudTimer_.mark(list,PushHudTimer::LockUpdate,false,true);
+        if(!hudLock_->update(list,tracker_,parity,!prevValid_))veyra::log::warn("hud-lock","update skipped");
+        hudTimer_.mark(list,PushHudTimer::LockUpdate,true,true);
+    }
+    gpuTimer_.mark(list,GpuStage::RealCompose,true);
+    // Stream "s13-lat": from the last command of this list to the first of the list that copies the first generated
+    // frame back = the hand-over to VFG and the generator's own run ([base-cost] fgRun1); the rest of Fg1 is ours.
+    const bool fgRunStage=stageCost_&&runFg&&vfgBackend_&&!pushFlow_&&!amfFrc_;
+    if(fgRunStage)gpuTimer_.mark(list,GpuStage::FgRun1);
     if(!runFg)gpuTimer_.resolve(list);
+    noteBaseSubmit(sourceFrameId);   // Package 16: CPU submit time of the base list, against its GPU start (submitToGpuStartMs)
     if (!submitGraph(slot)) return false;
+    if(hudLock_){
+        // Stream "s13-hud": the per-pass GPU times of finished frames, the tile counts, and what is in force.
+        const uint64_t done=context_.fence()->GetCompletedValue();
+        if(hudTimerReady_){hudTimer_.submitted(ring_.lastSignaledValue());hudTimer_.collect(done);}
+        if(hudFast_)hudFast_->collect(done);
+        if(hudGuard_&&(hudGuardOn_||hudGuardLastPair_)&&!hudFast_)hudGuard_->submitted(ring_.lastSignaledValue());   // Package 17's order: this list holds the update
+        const std::int64_t nowMs=steadyMs();
+        const bool guardRuns=hudGuard_&&hudGuardOn_;
+        // One line a second: the guard's own (its clock decides), or this one while the guard does not run.
+        const bool due=guardRuns?hudGuard_->reportDue():(!hudCostLogMs_||nowMs-hudCostLogMs_>=1000);
+        std::string cost;
+        if(due){
+            const uint64_t tries=evidence_?evidence_->tries():0;
+            cost=std::format("path={} lock=1 guardSwitch={} guardApplied={} mark={} {}{} evidenceTries={} evidenceSaved={}",hudFast_?"fast":"package17",
+                pushHudSwitches().guard.load(std::memory_order_relaxed)?1:0,hudGuardOn_?1:0,hudMarkOn_?1:0,PushHudTimer::describe(hudTimer_.take()),
+                hudFast_?std::format(" guardTiles={} cleanTiles={} cleanTilesAll={} planCleanPx={} cleanPxBudget={} centreOnly={} zoneTiles={} lockTiles={} tiles={} refill={}{}",
+                    hudFast_->guardTiles(),hudFast_->cleanTiles(),hudFast_->cleanTilesAll(),hudFast_->cleanWanted(),hudFast_->guardBudget(),hudFast_->restricted()?1:0,
+                    hudFast_->zoneTiles(),hudFast_->lockTiles(),hudFast_->tiles(),hudAim_?1:0,hudAim_?PushHudAimPass::describe(hudAim_->take()):std::string()):std::string(),
+                tries-evidenceTriesLogged_,evidence_?evidence_->savedInProcess():0);
+            evidenceTriesLogged_=tries;
+        }
+        if(guardRuns){
+            const auto& g=gpuTimer_.last().gpu[size_t(GpuStage::HudGuard)];
+            hudGuard_->report(done,g.milliseconds?*g.milliseconds:-1.0,hudGuardPreClean_,cost);
+        }else if(due){
+            const bool first=hudCostLogMs_==0;
+            hudCostLogMs_=nowMs;
+            if(!first)veyra::log::info("hud-guard",std::format("state={} {} (HUD Guard is not running: Live HUD Lock alone; the ...Ms pairs are mean/max GPU time per pass over "
+                "this second, criticalPathMs = the passes the first generated frame waits for; centreOnly=1: more pixels wanted a pre-clean than its budget, "
+                "so only the centre square is pre-cleaned and the guard restores without a pre-clean elsewhere)",hudGuard_?"off-switch":hudGuardLegacy_?"off-legacy":"unavailable",cost));
+        }
+    }
+    const uint64_t evidenceDone=context_.fence()->GetCompletedValue();
+    if(hudAim_){
+        // Stream "s14-xhair": the refill's records (counted from the next [hud-guard] line on); the evidence group's B frame
+        // gets its result as flags 32 and up, and its motion d as the file's shift when the refill ran and d passed the
+        // local check (r.trusted is the verdict after the check; else the shift stays unknown). Its record is in the same
+        // list as the group's copies (one fence), and both are collected with one completed value, so the flags and the
+        // shift are added before the group is written.
+        hudAim_->collect(evidenceDone);
+        PushHudAimPass::Result r;
+        if(evidence_&&evidenceAimFrame_&&hudAim_->result(evidenceAimFrame_,r)){
+            evidence_->addFlags((r.seed?32u:0u)|(r.regionPx>r.seedPx?64u:0u)|(r.trusted?128u:0u)|(r.filled?256u:0u)|(r.restored?512u:0u)|(r.coreLost?4096u:0u));
+            if(r.seed&&r.trusted)evidence_->setShift(r.dx,r.dy);
+            evidenceAimFrame_=0;
+        }
+    }
+    if(evidence_)evidence_->collect(evidenceDone);
+    if(turnAssist_){   // stream "s13-turn": this pair's header is readable once this list's fence completes; one line per 10 s
+        turnAssist_->submitted(ring_.lastSignaledValue());
+        const auto& g=gpuTimer_.last().gpu[size_t(GpuStage::VfgCapture)];
+        turnAssist_->report(context_.fence()->GetCompletedValue(),g.milliseconds?*g.milliseconds:-1.0);
+    }
+    // Review 1 MUST 2 / release review REL16 SHOULD 9: the clock calibration (at most once a second) runs when this
+    // function returns, after the pair's LAST submitGraph (the I and P lists are not delayed by it).
+    struct CalibrateOnReturn { EnhanceGraph* graph; ~CalibrateOnReturn() { graph->calibrateAfterSubmit(); } } calibrateOnReturn{this};
     if(!runFg)gpuTimer_.submitted(ring_.lastSignaledValue());
     out.videoFenceValue = ring_.lastSignaledValue();
     out.videoFenceObject = context_.fence();
+    // P's motion (FidelityFX, 25 Nov 2026): a real frame VFG captured goes into the flow in a list of its own after the
+    // base list (VFG's input buffer is read in COMMON there) while the schedule is active or within its last calm pairs
+    // before it may enter (below), whether or not this pair is predicted: FidelityFX keeps history and needs 7 frames
+    // after a reset, so it is warm when the schedule enters. Nothing while the row is off.
+    // Release review REL16 SHOULD 3: only while the schedule is active or about to enter (PushLowDelayShared::flowWanted,
+    // pushLowDelayFlowWanted), or for a pair asked to run predicted; a frame after one that was not fed restarts the
+    // flow's history (its warm-up is inside the lead of calm pairs before an entry).
+    const bool flowThisFrame=runFg&&predict_&&predict_->fidelityFlow()&&vfgBackend_&&vfgBackend_->inputBuffer(parity)&&
+       (requestedSchedule_==PushPairSchedule::OnePredicted||((predictFromSwitch_||engine::pushLowDelayShared().wanted.load(std::memory_order_relaxed))&&
+                                                             engine::pushLowDelayShared().flowWanted.load(std::memory_order_relaxed)));
+    const bool flowResume=engine::pushFlowResume(flowThisFrame,runFg,flowFedLastFrame_);   // REL16 delta MUST 1: a skipped pair is a gap
+    if(flowThisFrame){
+        lastPredictWorkMs_=steadyMs();
+        auto* flist=ring_.acquireNext(slot,st);if(!flist)return false;
+        gpuTimer_.mark(flist,GpuStage::Flow);
+        if(!predict_->recordFlowFrame(flist,parity,vfgBackend_->inputBuffer(parity),vfgBackend_->inputRowPitch(),realFrameIndex_+1,reset||!prevValid_||flowResume)&&!predictFailLogged_){
+            predictFailLogged_=true;veyra::log::warn("push-predict","the flow of a real frame was not recorded; pairs without it keep today's schedule (logged once per graph)");
+        }
+        gpuTimer_.mark(flist,GpuStage::Flow,true);
+        if(!submitGraph(slot))return false;
+    }
 
     // FG reads enhanced SDR color, not the pre-NR guidance input.
-    if (runFg && fgCreated()) {
+    // Stream "predict": decided before anything of the pair's generation is recorded (PushPredict.h). Without the
+    // switch predict_ is null, the request reads as Interpolate and this pair is exactly today's.
+    std::optional<BatchFrame> predictedFrame;
+    bool predictPair=false,predictCheckThisPair=false;
+    {
+        // Review 2, SHOULD 9: VFG refused or failed an earlier FrameIndex-2-only request (VfgBackend: the backend itself
+        // stays usable). Unavailable for the session: one log line, no retries until the row is switched again.
+        collectPredictCheck();   // Package 16: test-only, nothing without its switch
+        auto& ldShared=engine::pushLowDelayShared();
+        if(predict_&&vfgBackend_){
+            const std::int64_t nowMs=steadyMs();
+            // Review 1 SHOULD 6 (a): a real off -> on of the row lets the ladder start over (at most once in 10 s).
+            const auto epoch=ldShared.retryEpoch.load(std::memory_order_relaxed);
+            if(epoch!=seenRetryEpoch_){
+                seenRetryEpoch_=epoch;
+                ladderResetPending_=true;
+                if(!pushVfgLadderResetDue(nowMs,lastLadderResetMs_))
+                    veyra::log::info("push-predict","the row was switched on again within 10 s of the last retry: VFG's FrameIndex-2-only ladder is reset when those 10 s have passed");
+            }
+            // REL16 NOTES: a switch-on within the 10 s is not lost: the reset waits until it is due.
+            // REL16 delta SHOULD 2: the reset also clears the refusal, so the next pair asks the fresh ladder.
+            if(ladderResetPending_&&pushVfgLadderResetDue(nowMs,lastLadderResetMs_)){vfgBackend_->resetAloneLadder();lastLadderResetMs_=nowMs;ladderResetPending_=false;ldShared.vfgRefused.store(false,std::memory_order_relaxed);}
+            // (b) the one retry after an early refusal.
+            if(earlyRetryAtMs_>=0&&nowMs>=earlyRetryAtMs_){
+                earlyRetryAtMs_=-1;vfgBackend_->resetAloneLadder();lastLadderResetMs_=nowMs;ldShared.vfgRefused.store(false,std::memory_order_relaxed);
+                veyra::log::info("push-predict","retrying VFG's FrameIndex-2-only request once, 2 s after a refusal right after the rebuild");
+            }
+            if(vfgBackend_->takePredictRefused()){
+                if(pushVfgEarlyRefusal(nowMs-predictBuiltAtMs_,earlyRetryUsed_)){
+                    earlyRetryUsed_=true;earlyRetryAtMs_=nowMs+kPushVfgEarlyRetryMs;ldShared.vfgRefused.store(true,std::memory_order_relaxed);
+                    veyra::log::warn("push-predict","VFG refused a FrameIndex-2-only request within 1 s of the rebuild: not taken as final, one retry in 2 s; frame generation goes on as before");
+                }else if(!ldShared.vfgRefused.exchange(true))
+                    veyra::log::warn("push-predict","VFG refused or failed a FrameIndex-2-only request: Lower delay is unavailable for this session and frame generation goes on as before (switch the row off and on to try once more)");
+            }
+        }
+        PushPredictEligibility pe;
+        pe.requested=predict_?requestedSchedule_:PushPairSchedule::Interpolate;
+        pe.vfg=vfgBackend_&&!pushFlow_&&!amfFrc_;
+        pe.multiplier=runFg&&!reduced?outputMultiplier:0;
+        pe.historyValid=!resetFg;
+        pe.hudLock=hudLock_!=nullptr;pe.exclusion=desc_.exclusion.enabled;pe.presentSinkFg=presentSinkFg();
+        pe.formatSupported=predict_&&predict_->format()==outputFormat();
+        pe.passReady=predictAvailable()&&vfgBackend_&&vfgBackend_->inputBuffer(parity)&&vfgBackend_->inputBuffer(1-parity);
+        pe.motionReady=predict_&&predict_->motionReady(parity,realFrameIndex_+1);   // FidelityFX: this frame's motion recorded and usable
+        // REL16 delta SHOULD 2: a ladder still refused while its reset waits for the 10 s gap is not asked meanwhile.
+        pe.vfgRefused=engine::pushLowDelayShared().vfgRefused.load(std::memory_order_relaxed)||
+                      (ladderResetPending_&&vfgBackend_&&vfgBackend_->aloneMode()==PushVfgAloneMode::Refused);
+        lastPredictRefusal_=pushPredictPairRefusal(pe);
+        // Stream "s12-hud": a pair whose VFG input was cleaned is never predicted (P and its HUD Lock copy read that input).
+        predictPair=lastPredictRefusal_==PushPredictRefusal::Ok&&runFg&&fgCalls==2&&fgCreated()&&!hudGuardCleanedPair_;
+        if(predictPair)lastPredictWorkMs_=steadyMs();
+        // Package 20 round 3 (review 1 D8): a predicted pair runs neither Detail restore nor Turn assist: its margins and
+        // times are not theirs.
+        if(predictPair&&budgetChosePair_)featureBudget_.notRun(featureBudget_.serial());
+    }
+    if(predictPair){
+        // I(2/3), B, P (docs/drafts/PREDICT_GPU.md section 3). I: VFG FrameIndex 2 of FrameMultiplier 3, exactly the
+        // call today's second subframe makes (same effect, same multiplier: no rebuild), into its usual slot.
+        const auto plan=pushOnePredictedPlan(parity);
+        if(!vfgBackend_->generate(parity,plan.vfgFrameIndex,plan.vfgMultiplier,false,out.fgFast,true)){failedBackend_=engine::FailedBackend::Fg;return false;}
+        auto* ilist=ring_.acquireNext(slot,st);if(!ilist)return false;
+        tracker_.transition(ilist,genFrame_[plan.interpolatedSlot].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+        if(!vfgBackend_->copyOutput(ilist,genFrame_[plan.interpolatedSlot].Get(),plan.interpolatedSlot)){failedBackend_=engine::FailedBackend::Fg;return false;}
+        // Package 16, item 2: I is an interpolated frame of a valid pair: HUD Lock and boxes from A, as today's frames
+        // (the lock's state was updated with B in the base list, as for today's I(1/3) and I(2/3)).
+        const auto fromI=pushPredictComposeSources(false,parity),fromP=pushPredictComposeSources(true,parity);
+        composeHud(ilist,plan.interpolatedSlot,parity,float(plan.vfgFrameIndex)/float(plan.vfgMultiplier),HudCompose::Interpolated,1);
+        if(!composeExclusion(ilist,plan.interpolatedSlot+2,fromI.exclusionRaw,false))return false;
+        tracker_.transition(ilist,genFrame_[plan.interpolatedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
+        gpuTimer_.mark(ilist,GpuStage::Fg1,true);gpuTimer_.mark(ilist,GpuStage::Fg2);   // Fg2 = the predicted frame
+        if(!submitGraph(slot))return false;
+        if(previewCheckpoint&&!reset)previewCheckpoint();
+        ++out.fgEvaluated;out.hasGenerated=true;out.genSlot=parity;
+        out.genFenceValue=ring_.lastSignaledValue();out.genFenceObject=context_.fence();out.generatedPtsMs=(prevPtsMs_+ptsMs)*0.5;
+        ++metrics_.fgSubmittedCandidates;
+        {
+            BatchFrame f;f.identity=out.batch.identity;f.kind=FrameKind::Generated;f.validity=GenerationValidity::Pending;f.subframe=plan.interpolatedSubframe;
+            f.pts100ns=FrameBatch::interpolate(out.batch.a100ns,out.batch.b100ns,plan.vfgFrameIndex,plan.vfgMultiplier);
+            f.lease=std::make_shared<FrameLease>();f.lease->texture=genFrame_[plan.interpolatedSlot];f.lease->slot=plan.interpolatedSlot;
+            f.lease->readyFence=out.genFenceValue;f.lease->readyFenceObject=out.genFenceObject;generatedLeases_[plan.interpolatedSlot]=f.lease;out.batch.append(std::move(f));
+        }
+        // P: flow A -> B on the enhanced real frames as VFG holds them (CUDA has finished with this pair: the list
+        // above waited for its completion), then the warp into the slot FrameIndex 1 would have used. Reads only VFG's
+        // buffers and writes only genFrame_: the real frame's texture is not touched (its presentation wait stays its own).
+        auto* plist=ring_.acquireNext(slot,st);if(!plist)return false;
+        auto* previousBuffer=vfgBackend_->inputBuffer(1-parity);auto* currentBuffer=vfgBackend_->inputBuffer(parity);
+        const uint32_t pitch=vfgBackend_->inputRowPitch();
+        const bool predictRecorded=
+            predict_->recordMotion(plist,ring_.queue(),context_.fence(),ring_.lastSignaledValue()+1,parity,previousBuffer,currentBuffer,pitch,realFrameIndex_,realFrameIndex_+1)&&
+            predict_->recordPredict(plist,parity,previousBuffer,currentBuffer,pitch,predict_->motion(parity),predict_->trust(parity),genFrame_[plan.predictedSlot].Get(),pushPredictStep(plan.vfgMultiplier));
+        // Package 15 review: P is B where the pass gives nothing better. A cut seen by VFG's GPU test: B, predicated on
+        // that result (the warp across a cut is meaningless). P not recorded after I was submitted: B unconditionally,
+        // logged once, and the pair counts as unusable; frame generation goes on (the real frame is never touched).
+        tracker_.transition(plist,genFrame_[plan.predictedSlot].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+        if(!predictRecorded&&!predictFailLogged_){predictFailLogged_=true;veyra::log::warn("push-predict","predicted frame not recorded; this pair shows the real frame in its place (logged once per graph)");}
+        if(!vfgBackend_->copyInput(plist,genFrame_[plan.predictedSlot].Get(),parity,predictRecorded)){failedBackend_=engine::FailedBackend::Fg;return false;}
+        tracker_.transition(plist,genFrame_[plan.predictedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
+        // Package 16, item 2: P follows B, so its HUD-locked pixels come from B (a copy taken from VFG's input buffer, the
+        // same bytes as B's texture: P's list never touches the texture B is presented from) and its boxes from raw B.
+        // The lock's state is not updated here (only real frames update it, in their base list).
+        if(hudLock_&&hudLock_->predictedHeld()){
+            tracker_.transition(plist,hudLock_->predictedHeld(),D3D12_RESOURCE_STATE_COPY_DEST);
+            if(!vfgBackend_->copyInput(plist,hudLock_->predictedHeld(),parity,false)){failedBackend_=engine::FailedBackend::Fg;return false;}
+            tracker_.transition(plist,hudLock_->predictedHeld(),D3D12_RESOURCE_STATE_COMMON);
+            composeHud(plist,plan.predictedSlot,parity,1.0f,HudCompose::Predicted,2);   // P follows B: from the copy of B
+        }else if(!hudLock_)composeHud(plist,plan.predictedSlot,parity,1.0f,HudCompose::Predicted,2);   // stream "s13-hud": the evidence crop only
+        if(!composeExclusion(plist,plan.predictedSlot+2,fromP.exclusionRaw,false))return false;
+        tracker_.transition(plist,genFrame_[plan.predictedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
+        predictCheckThisPair=predictCheck_&&pushPredictCheckDue(true,true,predictCheck_->inFlight,metrics_.predictedPairs+1)&&
+            recordPredictCheck(plist,plan.predictedSlot,exclusionVideo_[parity]?exclusionVideo_[parity].Get():videoFrame_[parity].Get());
+        gpuTimer_.mark(plist,GpuStage::Fg2,true);gpuTimer_.mark(plist,GpuStage::FgBatch,true);gpuTimer_.resolve(plist);
+        if(!submitGraph(slot))return false;
+        gpuTimer_.submitted(ring_.lastSignaledValue());
+        if(previewCheckpoint&&!reset)previewCheckpoint();
+        ++out.fgEvaluated;out.genFenceValue=ring_.lastSignaledValue();
+        if(predictCheckThisPair)predictCheck_->fence=out.genFenceValue;
+        ++metrics_.fgSubmittedCandidates;++metrics_.predictedPairs;out.predictedPair=true;out.predictSequence=predictRecorded?predict_->lastSequence():0;out.predictFailed=!predictRecorded;
+        BatchFrame p;p.identity=out.batch.identity;p.kind=FrameKind::Generated;p.validity=GenerationValidity::Pending;p.subframe=plan.predictedSubframe;
+        p.pts100ns=pushPredictedPts(out.batch.a100ns,out.batch.b100ns,plan.vfgMultiplier);
+        p.lease=std::make_shared<FrameLease>();p.lease->texture=genFrame_[plan.predictedSlot];p.lease->slot=plan.predictedSlot;p.lease->predicted=true;
+        p.lease->readyFence=out.genFenceValue;p.lease->readyFenceObject=out.genFenceObject;generatedLeases_[plan.predictedSlot]=p.lease;
+        predictedFrame=std::move(p);   // appended after the real frame: display order I, B, P
+    }
+    if (runFg && fgCreated() && !predictPair) {
       for(uint32_t sub=1;sub<=fgCalls;++sub){
         const uint32_t generatedSlot=parity+(sub-1)*2;
         if(pushFlow_){
@@ -4120,7 +5518,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             if(!pushFlow_->resolve(flist,videoFrame_[1-parity].Get(),videoFrame_[parity].Get(),genFrame_[generatedSlot].Get())){failedBackend_=engine::FailedBackend::Fg;return false;}
             tracker_.transition(flist,videoFrame_[1-parity].Get(),D3D12_RESOURCE_STATE_COMMON);
             tracker_.transition(flist,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
-            composeHudLock(flist,generatedSlot,1-parity);
+            composeHud(flist,generatedSlot,parity,float(sub)/float(outputMultiplier),HudCompose::Interpolated,sub);
             if(!composeExclusion(flist,generatedSlot+2,1-parity,false))return false;
             tracker_.transition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
             if(sub==fgCalls){gpuTimer_.mark(flist,GpuStage::Fg1,true);gpuTimer_.mark(flist,GpuStage::FgBatch,true);gpuTimer_.resolve(flist);}
@@ -4144,7 +5542,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             tracker_.transition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
             const bool copied=amfFrc_->copyOutput(flist,genFrame_[generatedSlot].Get());
             if(!copied&&!resetFg){veyra::log::error("amf-frc","AMF returned no interpolated frame for this pair");failedBackend_=engine::FailedBackend::Fg;return false;}
-            composeHudLock(flist,generatedSlot,resetFg?parity:1-parity);
+            composeHud(flist,generatedSlot,parity,float(sub)/float(outputMultiplier),resetFg?HudCompose::Reset:HudCompose::Interpolated,sub);
             if(!composeExclusion(flist,generatedSlot+2,resetFg?parity:1-parity,false))return false;
             tracker_.transition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
             gpuTimer_.mark(flist,GpuStage::Fg1,true);gpuTimer_.mark(flist,GpuStage::FgBatch,true);gpuTimer_.resolve(flist);
@@ -4166,14 +5564,46 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         if(vfgBackend_){
             // GPU producer -> CUDA interpolation -> GPU consumer. No per-frame
             // CPU fence waits/readback; the bounded command ring owns reuse.
-            if(!vfgBackend_->generate(parity,sub,resetFg?2u:outputMultiplier,resetFg,out.fgFast)){failedBackend_=engine::FailedBackend::Fg;return false;}
+            // Stream "s13-turn": an assisted pair's second input is the aligned copy, and its frames are written by the
+            // pass (each put back by its share of the shift) in place of the plain copy. HUD Lock, HUD Guard and the
+            // exclusion compose below then work on the frame where it really is, as always.
+            const bool turnFrame=turnPair_&&turnAssist_&&!resetFg;
+            if(!vfgBackend_->generate(parity,sub,resetFg?2u:outputMultiplier,resetFg,out.fgFast,false,turnFrame)){failedBackend_=engine::FailedBackend::Fg;return false;}
             auto* flist=ring_.acquireNext(slot,st);if(!flist)return false;
+            if(fgRunStage&&sub<=2)gpuTimer_.mark(flist,sub==1?GpuStage::FgRun1:GpuStage::FgRun2,true);   // stream "s13-lat": the generator's result is there
             tracker_.transition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
-            if(!vfgBackend_->copyOutput(flist,genFrame_[generatedSlot].Get(),generatedSlot)){failedBackend_=engine::FailedBackend::Fg;return false;}
-            composeHudLock(flist,generatedSlot,resetFg?parity:1-parity);
+            if(turnFrame)turnAssist_->setFrame(sub,outputMultiplier);
+            // Package 19 stream "motion": Detail restore (restoreDetail). Not for a reset pair or a frame that shows B after
+            // a refused put-back; on a frame VFG's test calls a cut the copy of B below replaces it, as it replaces the
+            // generator's own frame. Evidence: rawN stays the generator's own frame (copied first, only in the pair of a
+            // group; with Turn assist the raw crop is taken after both passes, as composeHud does: flags 1024 / 2048).
+            ID3D12Resource* restored=nullptr;
+            const bool detailFrame=detailPair_&&detail_&&!resetFg&&!(turnFrame&&turnShowB_);
+            if(detail_&&sub==1&&!detailFrame)detail_->pairNotOffered();
+            if(detailFrame){
+                if(evidence_&&evidence_->phase()==PushEvidence::FrameB&&!turnFrame){
+                    if(!vfgBackend_->copyOutput(flist,genFrame_[generatedSlot].Get(),generatedSlot)){failedBackend_=engine::FailedBackend::Fg;return false;}
+                    evidence_->record(flist,tracker_,genFrame_[generatedSlot].Get(),32u+sub,uint32_t(std::lround(std::clamp(float(sub)/float(outputMultiplier),0.0f,1.0f)*1000.0f)));
+                    tracker_.transition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+                }
+                if(restoreDetail(flist,parity,sub,outputMultiplier,turnFrame)){restored=detail_->output();detailEvidence_=turnFrame?2048u:1024u;}
+            }
+            {
+                const uint64_t refusedBefore=turnAssist_?turnAssist_->refused():0;
+                if(!vfgBackend_->copyOutput(flist,genFrame_[generatedSlot].Get(),generatedSlot,turnFrame&&!turnShowB_?turnAssist_.get():nullptr,restored)){
+                    // Package 19 T7: only the pass's own refusal is recovered here (any other copy failure is frame
+                    // generation's, as before). The frame left in the aligned position is replaced by B.
+                    if(!turnFrame||!turnAssist_||turnAssist_->refused()==refusedBefore){failedBackend_=engine::FailedBackend::Fg;return false;}
+                    turnShowB_=true;turnRefused(true,parity,sub);
+                }
+                // This frame and the pair's later frames after a refusal: the real frame B (never the aligned position).
+                if(turnFrame&&turnShowB_&&!vfgBackend_->copyInput(flist,genFrame_[generatedSlot].Get(),parity,false)){failedBackend_=engine::FailedBackend::Fg;return false;}
+            }
+            composeHud(flist,generatedSlot,parity,float(sub)/float(outputMultiplier),resetFg?HudCompose::Reset:HudCompose::Interpolated,sub);
             if(!composeExclusion(flist,generatedSlot+2,resetFg?parity:1-parity,false))return false;
             tracker_.transition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
             const auto timingStage=GpuStage(unsigned(GpuStage::Fg1)+sub-1);gpuTimer_.mark(flist,timingStage,true);
+            if(fgRunStage&&sub==1&&sub<fgCalls)gpuTimer_.mark(flist,GpuStage::FgRun2);   // stream "s13-lat": the second run starts where the first frame ends
             if(sub<fgCalls)gpuTimer_.mark(flist,GpuStage(unsigned(GpuStage::Fg1)+sub));
             else{gpuTimer_.mark(flist,GpuStage::FgBatch,true);gpuTimer_.resolve(flist);}
             if(!submitGraph(slot))return false;
@@ -4253,7 +5683,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(flist,fgDisable_[parity].Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
         flist->CopyBufferRegion(fgDisableReadback_[generatedSlot].Get(),0,fgDisable_[parity].Get(),0,4);
         }
-        composeHudLock(flist,generatedSlot,resetFg?parity:1-parity);
+        composeHud(flist,generatedSlot,parity,float(sub)/float(fgCalls+1),resetFg?HudCompose::Reset:HudCompose::Interpolated,sub);
         if(!composeExclusion(flist,generatedSlot+2,resetFg?parity:1-parity,false))return false;
         tracker_.transition(flist,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
         tracker_.transition(flist,genFrame_[generatedSlot].Get(),D3D12_RESOURCE_STATE_COMMON);
@@ -4273,6 +5703,15 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         }
       }
     }
+    // Stream "s13-hud": the lock and the guard learn from this real frame here, after its generated frames were submitted
+    // (PushHudFastPass.h): nothing shown waits for it. Before uploadFences_ below, so the pair's fence covers the copy
+    // of the real frame's own texture (its presentation waits for that fence while the lock runs, PushGpuPath.h; a
+    // predicted pair's real frame does not, and was copied in its own list).
+    if(!learnHud(slot,parity,!prevValid_))return false;
+    if(evidence_&&evidence_->phase()!=PushEvidence::None){
+        const uint32_t flags=(hudGuardCleanedPair_?1u:0u)|(hudFast_?2u:0u)|(hudGuardOn_?4u:0u)|(hudMarkOn_?8u:0u)|(hudAimPair_?16u:0u)|detailEvidence_;
+        evidence_->endFrame(ring_.lastSignaledValue(),evidenceGenerated_+1u,flags);
+    }
     failedBackend_=engine::FailedBackend::None;
     if(runFg)fgHistorySkipped_=false;
     // uploadFences_ doubles as the DLSS presentation-queue handoff fence for
@@ -4282,7 +5721,64 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     uploadFences_[parity]=ring_.lastSignaledValue();
     // The capture callback must not rewrite this frame's buffer before the
     // lists submitted above have read it.
-    if(gpuDirectFrame)gpuDirectFrame->gpuRead(context_.fence(),uploadFences_[parity]);
+    // PushFPS stream "delay90": VEYRA_EXP_RP_UPLOAD_EARLY_RELEASE=1 (exactly 1, read once) releases the buffer at the
+    // fence of the base list that copied from it (out.videoFenceValue, signalled before any generated frame's list),
+    // not at the last list of the pair: every read of the upload buffer is the base list's CopyTextureRegion at its
+    // start, so the callback may write it once that list is done instead of falling back to its CPU planes (and this
+    // graph copying 12-25 MB again on the engine thread, counted in metrics_.captureUploadCpuCopies). Unset: as before.
+    // Stream "gpupath" (PushGpuPath.h, 24 Nov 2026): this is now the default; VEYRA_TEST_UPLOAD_LATE_RELEASE=1 (exactly
+    // 1, read once) restores the release at the pair's last list; the experiment switch above is only logged.
+    // - Unfinished work: the base list's CopyTextureRegion (above, at its start) is the buffer's only GPU reader and
+    //   out.videoFenceValue follows it; the callback writes the buffer only after that fence (gpuBusy).
+    // - Order and picture: nothing is presented or composed differently; the callback writes the same bytes into the
+    //   upload buffer instead of its CPU planes, which this graph would otherwise copy into its own upload buffer.
+    // With the capture mailbox's three frames and the pickup gate the buffer is normally free by then anyway
+    // (GPU_PATH_MAP.md C3): expected effect 0 in steady state, never a cost.
+    if(gpuDirectFrame)gpuDirectFrame->gpuRead(context_.fence(),pushUploadReleaseFence(out.videoFenceValue,uploadFences_[parity],pushGpuPathRestore().uploadLate));
+    // Stream "gpupath" (PushGpuPath.h, on by default; VEYRA_TEST_GPU_REAL_WAITS_GROUP=1 restores the group wait): the
+    // presentation queue waits for the real frame's own lists (out.videoFenceValue) instead of the pair's last list,
+    // only where no later list of the pair touches its texture: VFG, no HUD Lock, no exclusion, no present-sink FG.
+    // - Unfinished work: every list that writes or transitions videoFrame_[parity] (and the references the comparison
+    //   view and PresentCapture read) is at or before out.videoFenceValue; the VFG lists above only write genFrame_ and
+    //   read CUDA's buffers.
+    // - Order: the CPU presents in the engine's order and the presentation queue is FIFO, so a real frame's blit still
+    //   follows the blits of its generated frames when they are shown; the value only ever goes down (never above
+    //   uploadFences_[parity]).
+    // - Picture: the same texture with the same contents; nothing is copied or composed differently.
+    {
+        PushRealPresentFenceInputs realWait;
+        realWait.backend=pushFgPathKindOf(vfgBackend_!=nullptr,pushFlow_!=nullptr,amfFrc_!=nullptr,fgCreated());
+        realWait.hudLock=hudLock_!=nullptr;realWait.exclusion=desc_.exclusion.enabled;realWait.presentSinkFg=presentSinkFg();
+        realWait.realFence=out.videoFenceValue;realWait.pairFence=uploadFences_[parity];realWait.restore=pushGpuPathRestore().realWaitsGroup;
+        realWait.predictedPair=predictPair&&!predictCheckThisPair;   // Package 16: B never waits for P (a test-only checked pair excepted)
+        realPresentFences_[parity]=pushRealPresentFence(realWait);
+        if(realPresentFences_[parity]!=uploadFences_[parity])++metrics_.realPresentOwnFence;
+    }
+    // Package 20 stream "gpu", round 2 (PushLegacy.h DetailAhead20, PushDetailPass::prepareAhead): after a pair whose B was
+    // Turn assist's aligned copy, the plain B's pyramid and layer (the next pair's A) in a list of their own, after every
+    // fence what this pair shows waits for (above): the next pair reuses them instead of making them in front of its first
+    // generated frame. The plan is the one the next pair will read (learnHud wrote it above; nothing else writes it before
+    // the next pair), and preparePair uses them only with that plan, so every output word is Package 19's. Only when the
+    // ring's next slot is free (never a CPU wait); otherwise the next pair makes them as before.
+    if(detailAheadParity_<2){
+        const unsigned aheadParity=detailAheadParity_;detailAheadParity_=2;
+        ID3D12Resource* aheadB=vfgBackend_?vfgBackend_->inputBuffer(aheadParity):nullptr;
+        if(detail_&&aheadB&&detail_->needsAhead(aheadParity)){
+            if(!ring_.nextSlotFree())++detailAheadNoSlot_;
+            else{
+                uint32_t aheadSlot=0;Status aheadStatus=Status::Ok;
+                // Round 3 (review 1 D10): optional work after every fence the pair's frames wait for: a list that cannot be had is
+                // counted and the next pair makes the layer, as Package 19 (a submission that fails is a device fault and fails
+                // the pair, as every other submission does).
+                if(auto* aheadList=ring_.acquireNext(aheadSlot,aheadStatus)){
+                    ID3D12Resource* aheadPlan=hudFast_&&hudFast_->planned()?hudFast_->planTexture():nullptr;
+                    if(aheadPlan)tracker_.transition(aheadList,aheadPlan,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    (void)detail_->prepareAhead(aheadList,aheadB,aheadParity,aheadPlan);
+                    if(!submitGraph(aheadSlot))return false;
+                }else ++detailAheadNoSlot_;
+            }
+        }
+    }
 
     prevPtsMs_ = ptsMs;
     prevValid_ = true;
@@ -4290,6 +5786,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     out.realFrameIndex = realFrameIndex_;
     out.videoSlot = parity;
     BatchFrame real;real.identity=out.batch.identity;real.pts100ns=out.batch.b100ns;real.lease=std::make_shared<FrameLease>();real.lease->texture=exclusionVideo_[parity]?exclusionVideo_[parity]:videoFrame_[parity];real.lease->sourceReference=sourceReferences_[parity];real.lease->baseReference=baseReferences_[parity];real.lease->slot=parity;real.lease->readyFence=out.videoFenceValue;real.lease->readyFenceObject=out.videoFenceObject;real.lease->referencesValid=retainReferences;realLeases_[parity]=real.lease;out.batch.append(std::move(real));
+    if(predictedFrame)out.batch.append(std::move(*predictedFrame));   // stream "predict": P after B
     if(veyra::log::verboseFrameLogs())veyra::log::info("frame-batch",std::format("batch={} epoch={} revision={} source={} a={} b={} count={} realSlot={} realFence={} genSlot={} genFence={}",out.batch.batchId,epoch_,out.batch.identity.settingsRevision,out.batch.identity.sourceFrameId,out.batch.a100ns,out.batch.b100ns,out.batch.count,parity,out.videoFenceValue,out.genSlot,out.genFenceValue));
     if(pausedEligible&&lastAppliedSettings_){
         pausedNrCacheValid_=true;pausedNrFrame_=frame;pausedNrSourceId_=sourceFrameId;pausedNrPts_=ptsMs;
@@ -4310,11 +5807,13 @@ bool EnhanceGraph::resolveFrame(FrameOutputs& out,uint32_t index)
     auto& frame=out.batch.frames[index];
     if(!frame.lease||!frame.lease->ready())return false;
     if(frame.kind!=FrameKind::Generated||frame.validity!=GenerationValidity::Pending)return true;
-    if(vfgBackend_){
+    if(vfgBackend_&&!frame.lease->predicted){   // a predicted frame is our own pass, not a VFG submission
         const auto state=vfgBackend_->submissionState(frame.lease->slot);
         if(state==VfgBackend::SubmissionState::Pending)return false;
         if(state==VfgBackend::SubmissionState::Failed){
-            frame.validity=GenerationValidity::Failed;failedBackend_=engine::FailedBackend::Fg;
+            // A predicted pair's I is VFG's FrameIndex 2 alone (review 2, SHOULD 9): its failure is the experiment's, the
+            // backend stays usable, so it does not mark frame generation as failed.
+            frame.validity=GenerationValidity::Failed;if(!out.predictedPair)failedBackend_=engine::FailedBackend::Fg;
             return true;
         }
     }
@@ -4388,7 +5887,7 @@ bool EnhanceGraph::applySettings(const engine::EnhancementSettings& s){
     // but has this NGX-only stage explicitly disabled in the graph. Do not
     // reject unrelated live settings in that degraded, playable state.
     if(s.nr&&desc_.enableNr&&!nrCreated())return false;
-    const auto requestedFlow=context_.adapter().vendorId==0x1002&&s.opticalFlowBackend==engine::OpticalFlowBackend::Nvidia
+    const auto requestedFlow=!context_.adapter().isNvidia&&s.opticalFlowBackend==engine::OpticalFlowBackend::Nvidia
         ?engine::OpticalFlowBackend::AmdFidelityFx:s.opticalFlowBackend;
     const bool usesSharedFlow=dlaaRequested()||nvofStandalone_||(desc_.enableFg&&desc_.fgUsesFlow())||
         (srEnabled_&&desc_.srUsesFlow()&&temporalSrPass(desc_));
@@ -4543,10 +6042,68 @@ void EnhanceGraph::setNrEnabled(bool on)
 
 ID3D12Fence* EnhanceGraph::contextFence()const{return context_.fence();}
 uint32_t EnhanceGraph::actualFlowPerf()const{return nvof_?nvof_->caps().actualPerfLevel:0;}
+// PushFPS sprint 4 (stream "sr"): the SR stage's own GPU time from the timestamps the graph already takes
+// (GpuStage::Sr), one window per 5 s or per configuration, as [slipstream-sr] (VEYRA_EXP_RP_STATS=1), and the
+// same windows feed VEYRA_EXP_SR_BUDGET_MS. Called from takeGpuTimings (EngineController's collectTimings, the
+// engine thread). SR runs once per real frame (runSr), never on generated frames: generatedToo=0. Unverified
+// on Windows.
+void EnhanceGraph::noteSrTimings(const std::vector<diagnostics::GpuFrameTiming>& timings){
+    const bool stats=srStatsSwitch();
+    const double budgetMs=srBudgetMs();
+    if((!stats&&budgetMs<=0.0)||!srEnabled_)return;
+    struct SrStatsState{
+        std::mutex mutex;engine::PushSrWindow window;engine::PushSrStatsInfo info;bool haveInfo=false;
+        std::chrono::steady_clock::time_point start{};engine::PushSrBudget budget;
+    };
+    static SrStatsState state;
+    const bool dual=desc_.dualSr;
+    const uint32_t configured=dual?desc_.dualSrQuality:desc_.videoSrQuality;
+    const bool ngxSingle=!dual&&engine::ngxVideoSr(desc_.videoSrQuality);
+    const engine::PushSrLevel level=ngxSingle?srLevelFor(desc_.videoSrQuality):engine::PushSrLevel{configured,engine::PushSrLevelSource::User};
+    engine::PushSrStatsInfo info;
+    info.choice=int(desc_.videoSrQuality);
+    info.quality=ngxSingle?int(level.level):engine::rtxVideoSr(configured)?int(engine::videoSrTier(configured)):-1;
+    info.inW=srInW_;info.inH=srInH_;info.outW=srOutW_;info.outH=srOutH_;info.workW=workW_;info.workH=workH_;
+    info.generatedToo=false;info.hdr=desc_.hdrWorking();info.dual=dual;info.levelSource=level.source;info.budgetMs=budgetMs;
+    const auto now=std::chrono::steady_clock::now();
+    std::lock_guard lock(state.mutex);
+    if(state.budget.config().budgetMs!=budgetMs){engine::PushSrBudgetConfig c;c.budgetMs=budgetMs;state.budget=engine::PushSrBudget(c);}
+    if(!state.haveInfo){state.info=info;state.haveInfo=true;state.start=now;}
+    const auto flush=[&]{
+        const auto& w=state.window;
+        if(w.frames()){
+            if(stats)veyra::log::info("slipstream-sr",engine::pushSrStatsLine(w,state.info));
+            // The budget only steers the user's own standard RTX Video SR level, never an autorun hold or the fixed switch.
+            const bool steerable=budgetMs>0.0&&!state.info.dual&&state.info.choice>=1&&state.info.choice<=4&&
+                (state.info.levelSource==engine::PushSrLevelSource::User||state.info.levelSource==engine::PushSrLevelSource::Budget);
+            if(steerable){
+                const auto now100ns=std::chrono::duration_cast<std::chrono::duration<int64_t,std::ratio<1,10000000>>>(now.time_since_epoch()).count();
+                const double p95=w.percentile(95.0);
+                // The shared level follows the budget after every window (also when the user chose another level).
+                if(engine::pushSrBudgetObserve(state.budget,srBudgetLevel(),p95,w.frames(),uint32_t(state.info.choice),now100ns)){
+                    veyra::log::info("slipstream-sr",std::format("event=budget level={} user={} gpuP95={:.3f} budgetMs={:.2f} changes={}",
+                        state.budget.level()?state.budget.level():uint32_t(state.info.choice),state.info.choice,p95,budgetMs,state.budget.changes()));
+                }else if(state.budget.overAtFloor()&&stats){
+                    veyra::log::info("slipstream-sr",std::format("event=budget-floor level=1 gpuP95={:.3f} budgetMs={:.2f}",p95,budgetMs));
+                }
+            }
+        }
+        state.window.clear();state.start=now;
+    };
+    if(!state.info.equals(info)){flush();state.info=info;}
+    for(const auto& sample:timings){
+        const auto& sr=sample.gpu[size_t(GpuStage::Sr)];
+        if(sr.state==diagnostics::SampleState::Measured&&sr.milliseconds)state.window.add(*sr.milliseconds);
+    }
+    if(now-state.start>=std::chrono::seconds(5))flush();
+}
 bool EnhanceGraph::vfgFastReady() const { return vfgBackend_&&vfgBackend_->fastReady(); }
 bool EnhanceGraph::fgCreated() const
 {
-    return (vfgBackend_&&vfgBackend_->created()) || fsrActive() || amfFrcActive() || (fgBackend_ && fgBackend_->created());
+    // PushFlow too: at f306f570 it was missing here, so fgCandidates stayed 0 and a live PushFlow session
+    // presented no generated frame (PS Remote Play window, RTX 4090, 2026-11-18; the GPU tests drive
+    // PushFlowBackend directly, not through the graph).
+    return (vfgBackend_&&vfgBackend_->created()) || fsrActive() || amfFrcActive() || pushFlowActive() || (fgBackend_ && fgBackend_->created());
 }
 
 uint64_t EnhanceGraph::lastNvofSignal() const
@@ -4583,6 +6140,13 @@ ID3D12Resource* EnhanceGraph::generatedFrameResource(uint32_t slot) const
 // ---------------------------------------------------------------------------
 void EnhanceGraph::shutdown()
 {
+    dropDetailBuild();   // Package 20 stream "gpu": a Detail restore pass being made beside the engine is finished and dropped first
+    dropTurnBuild();     // Package 20 stream "gpu", round 2: as a Turn assist pass being made
+    // Its own list and fence: wait for it (bounded) before the decoder picture it reads is let go.
+    // A list still running after that wait keeps its GPU objects and its picture: both are left
+    // alone (leaked) instead of released under it.
+    if(streamChange_&&!streamChange_->shutdown()&&streamChangeFrame_)(void)new std::shared_ptr<AVFrame>(std::move(streamChangeFrame_));
+    streamChange_.reset();streamChangeFrame_.reset();streamChangeFailed_=false;
     pausedNrCacheValid_=pausedNrResidualOnly_=false;pausedNrFrame_=nullptr;
     lastAppliedSettings_.reset();pausedNrSettings_.reset();
     if (!initialized_ && !coreHost_ && !nrAdapter_ && !nvof_ && !srcRgba_) return;
@@ -4621,6 +6185,7 @@ void EnhanceGraph::shutdown()
     fsrSrZeroMotion_.Reset();upFsrSrZeroMotion_.Reset();
     upFsrSrDepth_.Reset();
     fsrFgBackend_.reset();
+    turnAssist_.reset();turnPair_=false;detail_.reset();
     vfgBackend_.reset();
     amfFrc_.reset();
     pushFlow_.reset();
@@ -4675,6 +6240,16 @@ void EnhanceGraph::shutdown()
         ngxParams_ = nullptr;
     }
     if (nrAdapter_) {
+        // Veyra f68c72dd, same order as nr_harness: features and parameter blocks are gone, so the
+        // snippet shuts down before its IAT shim is restored and the DLL is freed.
+        // VEYRA_TEST_RP_LEGACY_NR_TEARDOWN=1 keeps the earlier order (no Shutdown1).
+        if (nrSnippetInitialized_ && GetEnvironmentVariableW(L"VEYRA_TEST_RP_LEGACY_NR_TEARDOWN", nullptr, 0) == 0) {
+            uint64_t result = 0;
+            uint32_t seh = 0;
+            if (!nrAdapter_->snippetShutdown1(context_.device(), result, seh) || result != uint64_t(NVSDK_NGX_Result_Success))
+                veyra::log::error("graph", std::format("NR snippet Shutdown1 failed result=0x{:X} seh=0x{:X}", result, seh));
+        }
+        nrSnippetInitialized_ = false;
         nrAdapter_->restoreCallerCompatibility();
         nrAdapter_->unload();
     }
@@ -4756,7 +6331,9 @@ void EnhanceGraph::shutdown()
     neuralTex_.Reset();
     proxyTex_.Reset();
     exclusionPass_={};exclusionScratch_.Reset();
-    hudLock_.reset();
+    evidence_.reset();hudAim_.reset();hudFast_.reset();hudGuard_.reset();hudLock_.reset();hudReal_[0].Reset();hudReal_[1].Reset();
+    hudTimer_.release();hudTimerReady_=false;   // review 1 SHOULD 9
+    cleanPass_.reset();
     for(auto& r:exclusionVideo_)r.Reset();
     for(auto& r:exclusionUi_)r.Reset();
     for(auto& r:sourceReferences_)r.Reset();for(auto& r:baseReferences_)r.Reset();workRgba_.Reset();
@@ -4783,6 +6360,38 @@ void EnhanceGraph::shutdown()
     gpuTimer_.close();initialized_ = false;
     veyra::log::info("graph", "shutdown complete (ordered)");
     (void)st;
+}
+
+// Package 16: the CPU time (QPC) the real frame's base list is submitted, with a GPU / CPU clock calibration taken at the
+// same moment (ID3D12CommandQueue::GetClockCalibration), so that its first GPU timestamp can be placed on the CPU clock.
+void EnhanceGraph::noteBaseSubmit(uint64_t sourceFrameId){
+    LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+    baseSubmits_[sourceFrameId%baseSubmits_.size()]={sourceFrameId,uint64_t(now.QuadPart)};
+}
+void EnhanceGraph::calibrateAfterSubmit(){
+    LARGE_INTEGER now{},frequency{};QueryPerformanceCounter(&now);QueryPerformanceFrequency(&frequency);
+    if(!engine::pushClockCalibrationDue(now.QuadPart,int64_t(calibrationQpc_),frequency.QuadPart))return;
+    UINT64 gpu=0,cpu=0;
+    if(FAILED(ring_.queue()->GetClockCalibration(&gpu,&cpu)))gpu=cpu=0;
+    calibrationQpc_=uint64_t(now.QuadPart);gpuCalibration_=gpu;cpuCalibration_=cpu;
+}
+std::optional<double> EnhanceGraph::submitToGpuStartMs(const diagnostics::GpuFrameTiming& timing)const{
+    const auto& m=baseSubmits_[timing.identity.sourceFrameId%baseSubmits_.size()];
+    if(m.sourceFrameId!=timing.identity.sourceFrameId||!m.qpc||!gpuCalibration_||!cpuCalibration_)return {};
+    uint64_t begin=UINT64_MAX,frequency=0;   // the record's first GPU timestamp (as graphExecutionSpanMs)
+    for(size_t i=0;i<size_t(GpuStage::Blit);++i){
+        const auto& s=timing.gpu[i];
+        if(s.state!=diagnostics::SampleState::Measured||!s.frequency)continue;
+        frequency=s.frequency;begin=std::min(begin,s.begin);
+    }
+    LARGE_INTEGER qpcFrequency{};QueryPerformanceFrequency(&qpcFrequency);
+    if(!frequency||begin==UINT64_MAX||qpcFrequency.QuadPart<=0)return {};
+    // The latest calibration (taken after a submission, at most once a second: calibrateAfterSubmit).
+    const double gpuMsFromCalibration=(double(begin)-double(gpuCalibration_))*1000.0/double(frequency);
+    const double submitMsFromCalibration=(double(m.qpc)-double(cpuCalibration_))*1000.0/double(qpcFrequency.QuadPart);
+    const double ms=gpuMsFromCalibration-submitMsFromCalibration;
+    if(!std::isfinite(ms)||ms<-50.0||ms>1000.0)return {};
+    return ms;
 }
 
 } // namespace veyra::pipeline

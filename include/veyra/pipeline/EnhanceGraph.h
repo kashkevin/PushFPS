@@ -6,8 +6,16 @@
 #include "veyra/pipeline/ColorGradeInstance.h"
 #include "veyra/pipeline/AntiAliasPass.h"
 #include "veyra/pipeline/NisPass.h"
+#include "veyra/pipeline/PushCleanPass.h"
 #include "veyra/pipeline/PushHudLock.h"
-#include "veyra/pipeline/PushHudLock.h"
+#include "veyra/pipeline/PushHudGuardPass.h"
+#include "veyra/pipeline/PushHudFastPass.h"
+#include "veyra/pipeline/PushHudAimPass.h"
+#include "veyra/pipeline/PushHudSwitches.h"
+#include "veyra/pipeline/PushEvidence.h"
+#include "veyra/pipeline/PushTurnAssistPass.h"
+#include "veyra/pipeline/PushDetailPass.h"
+#include "veyra/pipeline/PushFeatureBudget.h"   // Package 20 stream "gpu", round 2
 #include "veyra/pipeline/BeautyPass.h"
 #include "veyra/beauty/FaceTracker.h"
 #include "veyra/pipeline/NrInstance.h"
@@ -32,10 +40,13 @@
 // system (injected-layer era evidence, 2026-09-04): all committed resources
 // and NGX/NVOF objects are created BEFORE any descriptor view; the FG
 // warm-up evaluate runs before views exist; static views are created last.
+#include <chrono>
 #include <cstdint>
 #include "veyra/pipeline/ResetCoordinator.h"
 #include "veyra/diagnostics/DiagnosticEvent.h"
 #include <functional>
+#include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +56,8 @@
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/core/SceneCadenceAnalyzer.h"
 #include "veyra/pipeline/FrameBatch.h"
+#include "veyra/pipeline/PushPredictPass.h"
+#include "veyra/pipeline/PushPredictCheck.h"   // Package 16: a test-only check (VEYRA_TEST_PREDICT_CHECK)   // stream "predict"; nothing is created unless VEYRA_EXP_RP_FG_SCHEDULE=onepredicted
 #include "veyra/engine/EnhancementSettings.h"
 #include "veyra/engine/ContentCadence.h"
 #include "veyra/diagnostics/GpuTimer.h"
@@ -54,7 +67,7 @@ struct SwsContext;
 struct NVSDK_NGX_Parameter;
 struct NVSDK_NGX_Handle;
 namespace veyra::guidance { class AmdOpticalFlow; class GpuDisOpticalFlow; }
-namespace veyra::pipeline { class VfgBackend; class VfxSrBackend; }
+namespace veyra::pipeline { class VfgBackend; class VfxSrBackend; class StreamChangeRunner; struct StreamChangeOutcome; }
 
 namespace veyra::gfx {
 class D3D12DeviceContext;
@@ -162,6 +175,10 @@ struct EnhanceGraphDesc {
     // DLSS-G performance mode (ngx/DlssgLite.h): DLSS frame generation only.
     bool dlssgLite=false;
     bool hudLock=false; // PushFPS Live HUD Lock (PushHudLock.h), graph frame generation only
+    bool turnAssist=false; // stream "s13-turn": dominant-motion pre-compensation around NVIDIA VFG (PushTurnAssistPass.h); off by default
+    bool detailRestore=false; // Package 19 stream "motion": Detail restore after NVIDIA VFG (PushDetailPass.h); off by default
+    bool lowDelay=false; // Package 15 "Lower delay" row (EnhancementSettings::lowDelay): create the predicted-frame pass (initPredict)
+    uint8_t clean=0; // PushFPS restoration (PushCleanPass.h): above 0 the stage exists; its strength is read live
     engine::ContentRate contentRate=engine::ContentRate::Transport;
     engine::NrSettings model;
     engine::ResidualSettings residual;
@@ -609,6 +626,10 @@ public:
         }
         uint64_t realFrameIndex = 0;
         bool passthrough = false;          // VEYRA_GRAPH_OFF: metadata only, no GPU work
+        // Stream "predict": this pair ran I(2/3), B, P (PushPredict.h); the batch holds them in that display order.
+        bool predictedPair = false;
+        uint64_t predictSequence = 0;      // the pass's number of this pair's P (predictCountersOf); 0: none
+        bool predictFailed = false;        // P could not be recorded: its slot holds B (the pair counts as unusable)
     };
 
     // Processes one decoded frame. `ptsMs` is the frame PTS in the source
@@ -642,9 +663,38 @@ public:
     }
     uint64_t presentationReadyFence(unsigned slot,bool generated)const {
         if(generated&&slot<kGeneratedPoolSlots){if(auto lease=generatedLeases_[slot].lock())return lease->readyFence;}
-        return uploadFences_[slot%2];
+        // Stream "gpupath" (PushGpuPath.h): the real frame's own lists' fence where no later list of its pair touches it.
+        return realPresentFences_[slot%2]?realPresentFences_[slot%2]:uploadFences_[slot%2];
     }
     ID3D12Fence* presentationReadyFenceObject(unsigned slot,bool generated)const;
+    // Stream "predict" (PushPredict.h, docs/drafts/PREDICT_GPU.md). The scheduler asks for the next pair's schedule
+    // BEFORE process(); the graph runs it only when every condition holds (lastPredictRefusal() says why not) and
+    // otherwise runs today's pair. Without the "Lower delay" row (desc lowDelay) or VEYRA_EXP_RP_FG_SCHEDULE=onepredicted
+    // nothing is created and the request is ignored (SwitchOff).
+    void setPairSchedule(PushPairSchedule schedule){requestedSchedule_=schedule;}
+    bool predictAvailable()const{return predict_&&predict_->ready()&&predict_->flowReady();}
+    // REL16 SHOULD 2 / delta SHOULD 1: the session's end (engine teardown): a real device removal while P did recent GPU
+    // work is a strike (pushPlayFaultAction; PushPredictPass::noteSessionEnd). Defined in EnhanceGraph.cpp.
+    void notePredictSessionEnd(bool deviceRemoved,bool engineError);
+    bool predictFloatFlow()const{return predict_&&predict_->floatFlow();}
+    const char* predictAloneModeName()const;
+    double predictCheckCostMs()const{return predict_?predict_->checkCostMs():-1.0;}   // review 1 SHOULD 4   // review 1 SHOULD 7: VFG's FrameIndex-2-only mode now   // Package 16, item 4 (d)
+    const char* predictFlowName()const{return predict_?predict_->flowName():"none";}   // P's motion source (PushPredictPass::flowName)
+    // Package 16 (the delay's "picture" itemised): the CPU submit of this record's base list -> the GPU starting its first
+    // timed stage, in ms (QPC and the queue's GetClockCalibration); empty when the record is not this graph's or unknown.
+    std::optional<double> submitToGpuStartMs(const diagnostics::GpuFrameTiming& timing)const;
+    // Package 15: this graph was built wanting the pass (the row or the kit's switch), whether or not it could be created.
+    bool predictAsked()const{return predictAsked_;}
+    // Package 15: what a predicted pair would be refused for before any per-pair reason (no pass, not VFG, not 3X at
+    // `multiplier`, format, HUD Lock or exclusion boxes, present-sink FG): the scheduler does not ask while one holds.
+    PushPredictRefusal predictStaticRefusal(unsigned multiplier)const;
+    PushPredictRefusal lastPredictRefusal()const{return lastPredictRefusal_;}
+    // The counters of the predicted frame of parity `parity`; only after that pair's genFenceValue has completed.
+    bool predictCounters(unsigned parity,PushPredictCounters& out)const{return predict_&&predict_->counters(parity%2,out);}
+    // The counters of the P numbered `sequence` (FrameOutputs::predictSequence): false if its readback was reused since.
+    bool predictCountersOf(uint64_t sequence,PushPredictCounters& out)const{return predict_&&predict_->countersOf(sequence,out);}
+    // Package 16, item 4: P number `sequence`'s GPU time by stage (PushPredictPass::stageTimesOf).
+    bool predictStageTimesOf(uint64_t sequence,PushPredictStageMs& out)const{out.fill(-1.0);return predict_&&predict_->stageTimesOf(sequence,out);}
     void presentationSubmitted(unsigned slot,ID3D12Fence* fence,uint64_t value){
         presentationFences_[slot%2]=fence;presentationValues_[slot%2]=value;
     }
@@ -690,6 +740,13 @@ public:
         uint64_t fgProviderDisabled = 0;
         uint64_t nrMotionFrames = 0, sceneCutCount = 0, resetCount = 0;
         uint64_t nrReuseFrames = 0, nrReuseChainedMotion = 0;
+        // PushFPS stream "delay90": live capture frames that came in an upload buffer the GPU still read when the
+        // callback wrote it, so the callback wrote its CPU planes and this graph copied them again on the engine thread.
+        uint64_t captureUploadCpuCopies = 0;
+        // PushFPS stream "gpupath": real frames whose presentation-queue wait is their own lists' fence instead of the
+        // pair's last list (PushGpuPath.h). Counts frames, not time saved: only frames shown before that list mattered.
+        uint64_t realPresentOwnFence = 0;
+        uint64_t predictedPairs = 0;   // stream "predict": pairs that ran I(2/3), B, P
     };
     const Metrics& metrics() const { return metrics_; }
     const std::string& mvecSource() const { return mvecSource_; }
@@ -702,14 +759,17 @@ public:
     uint32_t nrWidth() const {return nrW_;}
     uint32_t nrLayerCount() const {return uint32_t(nrInstances_.size());}
     uint32_t nrHeight() const {return nrH_;}
+    bool nrBeforeSr() const {return desc_.nrBeforeSr;} // PushFPS: read by the [slipstream-nr] statistics (engine/PushNrStatsHook.h)
     uint32_t flowWidth() const {return nvofW_;}
     uint32_t flowHeight() const {return nvofH_;}
     uint32_t actualFlowPerf() const;
     diagnostics::FrameMetrics gpuMetrics(){gpuTimer_.collect(contextFence());return gpuTimer_.last();}
-    std::vector<diagnostics::GpuFrameTiming> takeGpuTimings(){gpuTimer_.collect(contextFence());return gpuTimer_.takeCompleted();}
+    std::vector<diagnostics::GpuFrameTiming> takeGpuTimings(){gpuTimer_.collect(contextFence());auto timings=gpuTimer_.takeCompleted();noteSrTimings(timings);if(cleanPass_)cleanPass_->noteTimings(timings);return timings;}
     void recordGpuTimings(){gpuTimer_.recordCompleted();}
     ID3D12Fence* contextFence() const;
     ID3D12Resource* baseReference(unsigned slot=0)const{return baseReferences_[slot%2].Get();}
+    // Stream "s13-lat": this graph reads the source-size pass's result as its work picture (no 1:1 copy); the [base-path] line says the same.
+    bool workCopyRemoved()const{return workAliasesSourcePost_;}
     ID3D12Resource* sourceReference(unsigned slot=0)const{return sourceReferences_[slot%2].Get();}
     ID3D12Resource* exclusionUi(unsigned slot)const{return exclusionUi_[slot%2].Get();}
     ID3D12Resource* unmaskedVideo(unsigned slot)const{return videoFrame_[slot%2].Get();}
@@ -751,6 +811,84 @@ public:
     // could not be created (frame generation runs without it), 3 asked for but this frame generation
     // has no graph frames to lock (off, or XeSS generating inside its presenter).
     int hudLockState() const { if(!desc_.hudLock)return 0; if(hudLock_)return 1; if(!fgEnabled_||presentSinkFg())return 3; return 2; }
+    // Stream "s12-settings": HUD lock compose dispatches recorded since the graph was built (engine thread only).
+    uint64_t hudLockComposes() const { return hudLockComposes_; }
+    // Stream "s12-hud" (review 2 SHOULD 4), beside hudLockState (whose values stay as they are): HUD Guard while the lock
+    // runs: 0 the lock does not run, 1 running, 2 its pass could not be created (the lock runs as in Package 16),
+    // 3 restored to Package 16 by VEYRA_TEST_RP_LEGACY_HUD_GUARD (or PACKAGE16).
+    // Stream "s13-hud": 4 = switched off (preference pushHudGuard): the lock runs alone.
+    int hudGuardState() const { if(!desc_.hudLock||!hudLock_)return 0; if(hudGuard_)return hudGuardOn_||realFrameIndex_==0?1:4; return hudGuardLegacy_?3:2; }
+    // Stream "s13-hud": the guard's compose dispatches recorded since the graph was built (as hudLockComposes), whether
+    // the fast path runs (PushHudFastPass.h; false: Package 17's order), whether the mark rule is in force.
+    uint64_t hudGuardComposes() const { return hudGuardComposes_; }
+    bool hudFastPath() const { return hudFast_!=nullptr; }
+    // Review 1 MUST 4 / SHOULD 4 (c): what the interface's hints follow. The last pair's generator input was pre-cleaned;
+    // the newest plan was restricted to the centre square (more pixels wanted a pre-clean than its budget).
+    bool hudPreCleaned() const { return hudGuardCleanedPair_; }
+    bool hudCentreOnly() const { return hudFast_&&hudGuardOn_&&hudFast_->restricted(); }
+    bool hudMarkApplied() const { return hudMarkOn_; }
+    // Stream "s13-turn": Turn assist as it actually runs: 0 not asked for, 1 its passes exist (pairs are offered to the
+    // estimate), 2 asked for but it could not be created on this PC (frame generation runs without it), 3 asked for but
+    // this frame generation is not NVIDIA VFG in the graph (nothing to assist), 4 (Package 19 T7) off for the rest of this
+    // session after repeated refused put-backs (frame generation runs without it).
+    // Package 20 stream "gpu", round 2: from the live switch (setTurnAssist); 1 also while its passes are being made beside
+    // the engine after it was switched on.
+    int turnAssistState() const {
+        if(!turnLive_)return 0;
+        if(desc_.frameGenerationBackend==engine::FrameGenerationBackend::Vfg&&pushTurnAssistSessionOff().load(std::memory_order_relaxed))return 4;
+        if(turnAssist_)return 1; if(!vfgBackend_)return 3; return turnFailed_?2:1;
+    }
+    // Package 19 T7: refused put-backs in this process (before / after the pair's first generator run; review 1 S4).
+    const PushTurnRefusals& turnAssistRefusals() const { return pushTurnRefusalsInProcess(); }
+    // Pairs offered to the estimate and generated frames written by its pass since the graph was built (CPU counters),
+    // and the pairs the estimate assisted (read back from the GPU some frames later).
+    uint64_t turnAssistPrepared() const { return turnAssist_?turnAssist_->prepared():0; }
+    uint64_t turnAssistWritten() const { return turnAssist_?turnAssist_->written():0; }
+    uint64_t turnAssistAssisted() const { return turnAssist_?turnAssist_->assisted():0; }
+    // Evidence (30 Nov 2026): pairs VFG's GPU shot-change test called a cut since the graph was built (their generated
+    // frames are copies of B); 0 for other generators.
+    uint64_t vfgGpuShotChangeCuts() const;
+    // Package 19 stream "motion": Detail restore is switched live, no rebuild (EnhancementSettings::detailRestore is left
+    // out of the configuration comparisons). The engine sets it before every pair; the graph reads it once per pair, creates
+    // the passes and buffers the first time it is on (with VFG) and keeps them; while it is off nothing is recorded and
+    // the generator's frames are copied exactly as without it. Every switch is logged with its time.
+    void setDetailRestore(bool on);
+    // Package 20 stream "gpu", round 2: Turn assist is switched live too (EnhancementSettings::turnAssist out of the
+    // configuration comparisons unless VEYRA_TEST_RP_LEGACY_TURN_LIVE=1). Set by the engine before every pair; read once per
+    // pair. Its passes are made beside the engine the first time it is on (with VFG), the generator's aligned input when
+    // they are taken, and both are kept; while it is off no pair is offered and the generator reads its plain input, as
+    // without it. Every switch is logged with its time ([turn-assist]).
+    void setTurnAssist(bool on);
+    // Package 20 stream "gpu", round 2 (pipeline/PushFeatureBudget.h): Detail restore and Turn assist run on a pair only while
+    // the pairs keep their deadlines with a margin. The engine tells the graph, for the pair being processed, the
+    // admission's slack (its model without the 10 ms grace; called from the admission callback inside process()), and,
+    // for each generated frame of a capture pair, how long before its presentation deadline it was seen ready (negative:
+    // late). Engine thread only (process and the presentation loop share it). Restoring part FeatureBudget20.
+    void notePairSlack(double slackMs){pairSlackMs_=slackMs;}
+    void noteGeneratedReady(uint64_t sourceFrameId,double marginMs);
+    // As it actually runs: 0 off, 1 on (its passes exist, or are made with the next VFG pair), 2 on but they could not be
+    // created on this PC (frame generation runs without it), 3 on but this frame generation is not NVIDIA VFG in the
+    // graph. Pairs prepared and generated frames restored since the graph was built (CPU counters of recorded dispatches).
+    int detailRestoreState() const {
+        if(!detailLive_)return 0;
+        if(!vfgBackend_)return 3;
+        return detailFailed_?2:1;
+    }
+    uint64_t detailRestorePairs() const { return detail_?detail_->pairs():0; }
+    uint64_t detailRestoreFrames() const { return detail_?detail_->frames():0; }
+    // PushFPS experiment VEYRA_EXP_RP_STREAM_DEDUP (pipeline/StreamChangePass.h): how much a
+    // hardware-decoded (D3D12VA, 8-bit NV12) picture differs from the one measured before it.
+    // Called by the engine before it decides whether to keep the frame; waits for the GPU until
+    // deadline100ns at the latest (pipeline::streamChangeDeadline on the engine's clock: 4 ms, and
+    // never past its next presentation; a deadline already passed: nothing is dispatched). The pass
+    // exists only when the switch was set at graph creation. An outcome without a valid `now`
+    // means: no number for this picture, keep the frame.
+    StreamChangeOutcome measureStreamChange(const AVFrame* frame,int64_t deadline100ns);
+    // Lets go of a decoder picture held for a measurement that has finished meanwhile. Called by
+    // the engine for frames it does not measure, so the picture is not held while measuring rests.
+    void settleStreamChange();
+    // measured / timed out / failed since this graph was created (for the engine's log line).
+    void streamChangeCounters(uint64_t& measured,uint64_t& timeouts,uint64_t& failures,double& waitMsMax,double& waitMsMean) const;
     // AMD FSR upscaling replaces the SR stage; it is a FidelityFX effect, not
     // an NGX feature, so it also works on non-NVIDIA adapters.
     // Double SR may run FSR in either pass; each pass is its own FidelityFX context.
@@ -762,6 +900,8 @@ public:
     // Without its pass (shader failure) the stage falls back to the ordinary resize.
     bool nisRequested() const { return desc_.enableSr && !desc_.dualSr && desc_.videoSrQuality==engine::kVideoSrNis; }
     bool nisEnabled() const { return nisPass_ != nullptr; }
+    // PushFPS restoration: the stage exists in this graph (it runs while the live strength is above 0).
+    bool cleanEnabled() const { return cleanPass_ != nullptr; }
     // Requested output multiplier (2 = one generated frame). Consumed by the
     // present sink so the XeSS provider knows how many frames to generate.
     uint32_t fgMultiplier() const { return desc_.fgMultiplier; }
@@ -826,6 +966,7 @@ public:
     bool colorGradeActive() const { return colorActive_||additionalColorActiveCount_!=0||tailColorActiveCount_!=0||preNrColorActiveCount_!=0||preSrColorActiveCount_!=0||interNrColorActiveCount_!=0||sourcePostColorActiveCount_!=0; }
     // Effective dither step for the 8/10-bit output paths (0 = no dither).
     float outputDitherStep() const;
+    float cleanDitherSteps() const;
     // Isolated diagnostics only: existing constant guidance, borrowed lifetime.
     // A caller writing before the first real frame must restore COMMON state.
     ID3D12Resource* diagnosticDepthResource(bool frameGeneration) const { return frameGeneration?depthTex_.Get():nrZeroDepth_.Get(); }
@@ -859,6 +1000,9 @@ public:
     engine::FailedBackend failedBackend() const { return failedBackend_; }
 
 private:
+    // PushFPS sprint 4: [slipstream-sr] statistics and VEYRA_EXP_SR_BUDGET_MS (EnhanceGraph.cpp; returns at once
+    // without VEYRA_EXP_RP_STATS=1 or the budget switch).
+    void noteSrTimings(const std::vector<diagnostics::GpuFrameTiming>& timings);
     engine::FailedBackend failedBackend_=engine::FailedBackend::None;
     bool createResources();
     bool initZeroAndDepthTextures();
@@ -866,6 +1010,8 @@ private:
     bool initNgxFeatures();
     bool initFsrSr();
     bool initNis();
+    bool initClean();
+    void runClean(ID3D12GraphicsCommandList* list,unsigned parity,bool retainReferences);
     bool initFsrFg();
     bool initVfg();
     bool initAmfFrc();
@@ -913,6 +1059,10 @@ private:
     uint8_t* mappedRgb_[2]={};
     size_t rgbPitch_=0;
     ComPtr<ID3D12Resource> workRgba_;
+    // Stream "s13-lat" (Package 18; EnhanceGraph::createResources and engine/PushStageCost.h): with a source-size pass and no upscaler the work picture IS
+    // that pass's result (no 1:1 copy per real frame); the work-size motion field is adapted only when something reads
+    // it; the extra GPU timestamps of [base-cost] / [enhance-cost]. Each has its PushLegacy.h part.
+    bool workAliasesSourcePost_=false,workFlowRead_=true,stageCost_=true;
     ComPtr<ID3D12Resource> videoSrInput_,videoSrOutput_;
     ComPtr<ID3D12Resource> srPrescaled_; // linear second-SR input: the double SR reduction of the first result
     ComPtr<ID3D12Resource> firstSrInput_,firstSrOutput_,firstSrLinear_;
@@ -923,6 +1073,8 @@ private:
     UINT secondSrFlowSet()const{return 4+UINT(nrInstances_.size());}
     UINT dlaaFlowSet(UINT index)const{return secondSrFlowSet()+1+index;}
     ComPtr<ID3D12Resource> videoHdrInput_,videoHdrOutput_;
+    // baseFlow_ (the motion adapted to the work size) is WRITTEN ONLY while workFlowRead_ is true: its readers are named
+    // in engine::pipeWorkFlowRead (PushPipelinePlan.h). Add a new reader there first (stream "s13-lat", review 1 S1).
     ComPtr<ID3D12Resource> residualRgba_,nrFlow_,baseFlow_;
     ComPtr<ID3D12Resource> preSrProtectionRgba_;
     ComPtr<ID3D12Resource> interNrProtectionRgba_;
@@ -1164,9 +1316,150 @@ private:
     std::unique_ptr<pushflow::PushFlowBackend> pushFlow_;
     std::unique_ptr<gfx::FsrSrBackend> fsrSrBackend_;
     std::unique_ptr<NisPass> nisPass_;  // PushFPS: NVIDIA Image Scaling SR
+    std::unique_ptr<PushCleanPass> cleanPass_;  // PushFPS: restoration before every upscaler and neural layer
+    uint64_t cleanFrame_=0;            // seed of the debanding noise (engine::pushCleanFrameSeed)
+    bool cleanKeptReference_=false;    // this frame's comparison reference was taken before the clean-up
+    bool cleanRanLast_=false;          // the stage changed the last picture (final-write dither)
     std::unique_ptr<PushHudLock> hudLock_;  // PushFPS: Live HUD Lock
+    ComPtr<ID3D12Resource> hudReal_[2];   // stream "s12-hud": private copies of the real frames for HUD Lock / Guard (D3D12_1047.md)
+    std::unique_ptr<PushHudGuardPass> hudGuard_;   // stream "s12-hud": HUD Guard, part of Live HUD Lock (PushHudGuardPass.h)
+    const char* hudGuardPreClean_="off-no-pair";  // why the last pair's generator input was or was not cleaned ([hud-guard])
+    std::unique_ptr<PushTurnAssistPass> turnAssist_;   // stream "s13-turn": only with VFG and EnhanceGraphDesc::turnAssist
+    bool turnPair_=false;                              // this pair's generator input is the aligned copy; its frames are written by the pass
+    // Package 20 stream "gpu", round 2: Turn assist switched live (setTurnAssist), as Detail restore. turnLive_: the switch as
+    // the engine set it (the description until then); turnFailed_: its creation failed or was refused with this graph (not
+    // tried again: state 2); turnBuild_: its passes being made beside the engine (the generator's aligned input is made on
+    // the engine thread when they are taken: CUDA's import of one more shared buffer). Restoring part TurnLive20.
+    bool turnLive_=false;
+    bool turnFailed_=false;
+    // Round 3 (review 1 D3): the build also makes the generator's aligned input (VfgBackend::prepareAlignedInput) and, when
+    // Detail restore's pass runs without its aligned frame's buffers, those (PushDetailPass::makeAlignedSlot).
+    struct TurnBuild { std::unique_ptr<PushTurnAssistPass> pass; bool alignedMade=false; PushDetailPass::AlignedSlot detailSlot; };
+    std::future<TurnBuild> turnBuild_;
+    std::chrono::steady_clock::time_point turnBuildStart_{};
+    uint64_t turnBuildPairs_=0;   // pairs generated without it while its passes were being made
+    void dropTurnBuild();         // as dropDetailBuild
+    bool ensureTurnAssist();      // engine thread, once per pair while it is on: true when its passes exist
+    void readTurnTestEnvironment();
+    // Package 20 stream "gpu", round 2: the budget of the two opt-in features (PushFeatureBudget.h). pairSlackMs_: this pair's
+    // admission slack (NaN: none was given); budgetPairs_: source frame id -> the budget's serial of that pair, for the
+    // margins and timings that arrive later; budgetTimingSource_: the newest pair whose GPU times were noted.
+    PushFeatureBudget featureBudget_;
+    bool featureBudgetOn_=true;
+    bool budgetChosePair_=false;
+    PushFeatureBudget::Choice budgetChoice_{true,true};
+    double pairSlackMs_=std::numeric_limits<double>::quiet_NaN();
+    std::array<std::pair<uint64_t,uint64_t>,16> budgetPairs_{};
+    uint64_t budgetTimingSource_=0;
+    std::int64_t budgetLogMs_=0;
+    uint64_t budgetSerialOf(uint64_t sourceFrameId)const{for(const auto& p:budgetPairs_)if(p.first==sourceFrameId&&sourceFrameId)return p.second;return 0;}
+    void noteBudgetTimings();
+    // Package 19 T7: the pairs offered so far (the test-only forcing counts them), VEYRA_TEST_TURN_FORCE_REFUSE (TEST
+    // ONLY, 0 = off) and "this pair's frames show B" after a refusal behind the generator run. Refused put-backs are
+    // counted per process (PushTurnAssist.h pushTurnRefusalsInProcess).
+    uint64_t turnOffered_=0;
+    unsigned turnForceEvery_=0;
+    bool turnShowB_=false;
+    void turnRefused(bool afterRun,unsigned parity,uint32_t sub);
+    // Package 19 stream "motion": Detail restore (VFG only; created the first time it is on, setDetailRestore), and its
+    // work for one generated frame in the list that copies that frame back (false: nothing recorded, the generator's frame
+    // is copied).
+    std::unique_ptr<PushDetailPass> detail_;
+    bool detailLive_=false;       // the switch as the engine set it (the graph's description at build time until then)
+    bool detailPair_=false;       // this pair restores (the switch read once per pair, at the capture)
+    bool detailFailed_=false;     // its creation failed with this graph: not tried again (state 2)
+    std::chrono::steady_clock::time_point detailBorn_=std::chrono::steady_clock::now();   // the graph's start, for the switch log
+    uint32_t detailEvidence_=0;   // evidence flags of this pair: 1024 Detail restore ran (rawN before it), 2048 ran after Turn assist's run (rawN after both)
+    // Package 20 stream "gpu": the pass is made beside the engine (its pipelines compiled, its ~200 MB of buffers created:
+    // 421.6 ms on his PC the first time in a process, about 10 ms later, all of it inside one pair on the engine thread in
+    // Package 19); the pairs until it is ready go through the plain copy, as with the switch off. detailWordsWithPair_:
+    // PushDetailPass::wordsWithPair. Restoring parts DetailCreate20 / DetailWords20 (PushLegacy.h).
+    std::future<std::unique_ptr<PushDetailPass>> detailBuild_;
+    std::chrono::steady_clock::time_point detailBuildStart_{};
+    uint64_t detailBuildPairs_=0;     // pairs that went through the plain copy while the pass was being made
+    bool detailBeside_=true,detailWordsWithPair_=true,detailFuse_=true;   // detailFuse_: PushDetailPass::fuseField (DetailFuse20)
+    // Package 20 stream "gpu", round 2 (DetailAhead20): the parity of a Turn assist pair whose plain B gets its Detail restore
+    // layer after the pair (2: none), and how often no command list was free for it.
+    bool detailAheadOn_=true;
+    unsigned detailAheadParity_=2;
+    uint64_t detailAheadNoSlot_=0;
+    void dropDetailBuild();       // waits for a pass being made and drops it (graph rebuild, shutdown: before the device goes)
+    bool ensureDetail();
+    bool restoreDetail(ID3D12GraphicsCommandList* list,unsigned parity,uint32_t sub,uint32_t multiplier,bool turnFrame);
+    bool hudGuardLegacy_=false;                   // not created: the restoring switch (hudGuardState 3)
+    bool hudGuardCleanedPair_=false;              // this pair's VFG input is the cleaned copy (never predicted then)
+    // Stream "s13-hud" (PushHudFastPass.h): the fast path (null: Package 17's order), the per-pass GPU timer, the
+    // switches as applied to the pair being recorded, where that pair's passes read its second real frame from, and the
+    // evidence crops (PushEvidence.h).
+    std::unique_ptr<PushHudFast> hudFast_;
+    PushHudTimer hudTimer_;
+    bool hudTimerReady_=false,hudGuardOn_=false,hudGuardWasOn_=false,hudGuardRestart_=false,hudGuardLastPair_=false,hudMarkOn_=false,hudCopiedEarly_=false;
+    uint64_t evidenceTriesLogged_=0;
+    // Stream "s14-xhair" (PushHudAimPass.h): the aim refill (null: VEYRA_TEST_RP_LEGACY_HUD_REFILL / _PACKAGE18, no fast path,
+    // no pre-clean, or the FP16 output); this pair's input refilled; its record copied in learnHud; the evidence group's
+    // B frame (its refill result becomes the group's flags 16 and up).
+    std::unique_ptr<PushHudAimPass> hudAim_;
+    bool hudAimPair_=false,hudAimRecorded_=false;
+    uint32_t evidenceAimFrame_=0;
+    PushHudFast::Source hudBSource_=PushHudFast::Video;
+    uint64_t hudGuardComposes_=0;
+    int64_t hudCostLogMs_=0;
+    std::unique_ptr<PushEvidence> evidence_;
+    unsigned evidenceGenerated_=0;
+    // Stream "predict": created only when the "Lower delay" row (desc_.lowDelay) or VEYRA_EXP_RP_FG_SCHEDULE=onepredicted
+    // asks for it and VFG can feed it (initPredict).
+    std::unique_ptr<PushPredictPass> predict_;
+    bool predictAsked_=false;
+    bool predictFailLogged_=false;
+    PushPairSchedule requestedSchedule_=PushPairSchedule::Interpolate;
+    PushPredictRefusal predictDeclined_=PushPredictRefusal::Ok;   // why initPredict created no pass (pushPredictCreateRefusal)
+    bool predictFromSwitch_=false;
+    bool flowFedLastFrame_=false;
+    std::int64_t lastPredictWorkMs_=-1;   // delta SHOULD 1: the last time P's flow or a predicted pair was submitted (steady ms)   // REL16 SHOULD 3: the previous real frame went into P's flow (else the next one resets it)
+    // Review 1 SHOULD 6: VFG's FrameIndex-2-only ladder tried again (a real off -> on, at most once in 10 s; one retry 2 s
+    // after a refusal within the first second of a build). Times in steady-clock milliseconds.
+    std::uint32_t seenRetryEpoch_=0;
+    std::int64_t lastLadderResetMs_=-1,predictBuiltAtMs_=-1,earlyRetryAtMs_=-1;
+    bool ladderResetPending_=false;   // REL16 NOTES: a switch-on inside the 10 s gap resets the ladder when the gap has passed
+    bool earlyRetryUsed_=false;
+    static std::int64_t steadyMs(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}   // VEYRA_EXP_RP_FG_SCHEDULE=onepredicted (P's FidelityFX flow is fed without the row)
+    PushPredictRefusal lastPredictRefusal_=PushPredictRefusal::SwitchOff;
+    bool initPredict();
+    // Package 16, item 2: the test-only check of a predicted frame's locked / excluded pixels against the real frame
+    // (PushPredictCheck.h; VEYRA_TEST_PREDICT_CHECK=1 or VEYRA_TEST_FAKE_VFG=1, read once per process; nothing exists or
+    // runs without it). One readback in flight; logged as [push-predict] hudLockMismatch=... when it has completed.
+    struct PredictCheck {
+        ComPtr<ID3D12Resource> p, b, state;   // readback buffers
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT colour{}, stateFootprint{};
+        uint64_t fence=0;
+        bool inFlight=false, hud=false, tenBit=false;
+        PushPredictBoxes boxes;
+        uint64_t checks=0;
+        PushPredictCheckCounts total;
+    };
+    std::unique_ptr<PredictCheck> predictCheck_;
+    struct BaseSubmit { uint64_t sourceFrameId=0,qpc=0; };
+    std::array<BaseSubmit,16> baseSubmits_{};   // Package 16: by source frame id (noteBaseSubmit / submitToGpuStartMs)
+    void noteBaseSubmit(uint64_t sourceFrameId);   // before the submission: the CPU submit time only (QueryPerformanceCounter)
+    void calibrateAfterSubmit();                   // after it: GetClockCalibration, at most once a second (review 1 MUST 2)
+    uint64_t calibrationQpc_=0,gpuCalibration_=0,cpuCalibration_=0;
+    bool recordPredictCheck(ID3D12GraphicsCommandList* list,unsigned predictedSlot,ID3D12Resource* presentedReal);
+    void collectPredictCheck();
+    std::unique_ptr<StreamChangeRunner> streamChange_;  // PushFPS experiment: change of the decoded picture
+    std::shared_ptr<AVFrame> streamChangeFrame_;        // the decoder picture its last list reads
+    bool streamChangeFailed_=false;
+    bool initStreamChange();
     bool initHudLock();
     void composeHudLock(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned heldParity);
+    // HUD Guard's compose of a generated frame at time t between A = real[1 - parity] and B = real[parity] (after the lock's).
+    void composeHudGuard(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t,unsigned source=0);
+    // Stream "s13-hud": the lock's and the guard's work on one generated frame, in the order that is in force (the fast
+    // path's one sparse pass, or Package 17's composes), timed; then the evidence crop of the finished frame.
+    // generatedIndex: 1 = the first generated frame shown of the pair (what the delay readout waits for).
+    enum class HudCompose { Interpolated, Reset, Predicted };
+    void composeHud(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t,HudCompose kind,unsigned generatedIndex);
+    // The fast path's learning list of a real frame, after the pair's generated frames (false: a list could not be had).
+    bool learnHud(uint32_t& slot,unsigned parity,bool reset);
     // Double SR first passes on DLSS SR / FSR (the final pass keeps the members above).
     std::unique_ptr<ngx::DlssSrBackend> firstDlssSrBackend_;
     std::unique_ptr<gfx::FsrSrBackend> firstFsrSrBackend_;
@@ -1184,12 +1477,21 @@ private:
     uint32_t dlssgLiteState_ = 0;
     std::wstring dlssgDirectory_;
     uint32_t nrSeh_ = 0;
+    // Init1Ext succeeded: Shutdown1 is owed before the snippet DLL is unloaded.
+    bool nrSnippetInitialized_ = false;
     bool fgCapsAvailable_ = false;
     int fgMultiFrameMax_ = 0;
 
     // Per-run state.
     uint64_t realFrameIndex_ = 0;
     uint64_t sceneLastSourceId_ = 0; // source id of the last scene-analysed frame
+    // Stream "s14-present" (T8, core/SceneFlash.h): the flash rule (switch read once at initialize, Package 18 master),
+    // whether it may act on this picture (not with noise reduction or "Lower delay": their history across a flash is
+    // reset as before), the GPU pair test's run of consecutive pictures, and the [scene] flash-end line's rate limit.
+    bool sceneFlash_ = true, sceneFlashNow_ = false, sceneChainBreak_ = false;
+    bool vfgCapturedLast_ = false, vfgFlashLast_ = false;
+    uint64_t vfgLastSource_ = 0, sceneFlashEndsLogged_ = 0;
+    double sceneFlashLogMs_ = -1e18;
     // Only a successful explicit paused/still-frame reset may seed this.
     // Ordinary playback, source changes, failures and non-residual edits
     // invalidate it. No cross-frame/duplicate-source reuse is performed.
@@ -1202,6 +1504,7 @@ private:
     std::weak_ptr<FrameLease> realLeases_[2],generatedLeases_[kGeneratedPoolSlots];
     uint32_t nextListSlot_ = 0;
     uint64_t uploadFences_[2] = {};
+    uint64_t realPresentFences_[2] = {};   // stream "gpupath": the presentation queue's wait for a real frame (PushGpuPath.h)
     std::array<Microsoft::WRL::ComPtr<ID3D12Fence>,2> presentationFences_;
     std::array<uint64_t,2> presentationValues_{};
     // FFmpeg may recycle a hardware surface as soon as its AVFrame is freed.
@@ -1221,6 +1524,7 @@ private:
     bool fgHistorySkipped_ = false;
     Metrics metrics_{};
     std::string mvecSource_ = "nvof";
+    uint64_t hudLockComposes_ = 0;
 };
 
 } // namespace veyra::pipeline

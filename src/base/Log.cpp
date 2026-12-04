@@ -1,4 +1,5 @@
 #include "veyra/Log.h"
+#include "veyra/LogGenerations.h"
 #include "veyra/diagnostics/Redaction.h"
 #include <algorithm>
 #include <sstream>
@@ -7,6 +8,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -16,6 +18,7 @@ namespace veyra {
 
 namespace {
 thread_local diagnostics::DiagnosticEvent threadDiagnosticContext;
+std::atomic<uint64_t> problemLineCounts[2]{}; // PushFPS [log-summary]: warning, error lines since start
 
 const char* levelTag(LogLevel level)
 {
@@ -67,6 +70,23 @@ void Logger::setRotation(uint64_t startBytes, uint64_t runningBytes)
     rotateAtOpen_=startBytes;rotateWhileRunning_=runningBytes;nextRotation_=runningBytes;
 }
 
+void Logger::setGenerations(unsigned keep)
+{
+    std::lock_guard<std::mutex> lock(sinkMutex_);
+    generations_=keep<1?1u:(keep>16?16u:keep);
+}
+
+// Package 19 (veyra/LogGenerations.h logRotate; review 1 S4): a transaction of renames (the current file first, to a
+// temporary name; the oldest last deleted); a refused rename undoes the ones before it, so nothing is lost and .old is never
+// missing. The current file goes on (as a refused rotation always did) and is tried again later. Caller holds sinkMutex_.
+bool Logger::moveGenerations(const std::wstring& current)
+{
+    return logRotate(std::filesystem::path(current),generations_,
+        [](const std::filesystem::path& from,const std::filesystem::path& to){return MoveFileExW(from.c_str(),to.c_str(),MOVEFILE_REPLACE_EXISTING)!=FALSE;},
+        [](const std::filesystem::path& p){std::error_code ec;return std::filesystem::exists(p,ec);},
+        [](const std::filesystem::path& p){std::error_code ec;std::filesystem::remove(p,ec);});
+}
+
 namespace {
 std::filesystem::path oldLogPath(const std::filesystem::path& path)
 {
@@ -97,7 +117,7 @@ bool Logger::openFile(const std::wstring& path, bool append)
     uint64_t movedBytes=0;
     if(append&&rotateAtOpen_){
         const auto size=std::filesystem::file_size(fsPath,ec);
-        if(!ec&&size>=rotateAtOpen_&&MoveFileExW(path.c_str(),oldLogPath(fsPath).c_str(),MOVEFILE_REPLACE_EXISTING))movedBytes=size;
+        if(!ec&&size>=rotateAtOpen_&&moveGenerations(path))movedBytes=size;
     }
     // Diagnostics may read a running session without stopping capture. Keep
     // concurrent writers excluded so another instance cannot truncate this log.
@@ -126,15 +146,16 @@ bool Logger::rotateLocked(const char* reason)
     const std::filesystem::path current(path_);
     const uint64_t bytes=fileBytes_;
     std::fflush(file_);std::fclose(file_);file_=nullptr;
-    const bool moved=MoveFileExW(path_.c_str(),oldLogPath(current).c_str(),MOVEFILE_REPLACE_EXISTING)!=FALSE;
+    const bool moved=moveGenerations(path_);
     const DWORD error=moved?0:GetLastError();
     file_=_wfsopen(path_.c_str(),L"ab",_SH_DENYWR);
     if(file_==nullptr)return false;
     std::setvbuf(file_,nullptr,_IOFBF,64*1024);
     std::error_code ec;const auto size=std::filesystem::file_size(current,ec);
     fileBytes_=ec?0:size;nextRotation_=moved?rotateWhileRunning_:fileBytes_+rotateWhileRunning_;
-    if(moved)std::fprintf(file_,"%s t=%lu [INFO ] [log] rotated reason=%s; the earlier part of this session is in %s (%llu bytes)\n",timestampUtc().c_str(),
-        GetCurrentThreadId(),reason,oldLogPath(current).filename().string().c_str(),static_cast<unsigned long long>(bytes));
+    if(moved)std::fprintf(file_,"%s t=%lu [INFO ] [log] rotated reason=%s; the earlier part of this session is in %s (%llu bytes); %u older file(s) kept "
+        "(%s is the oldest)\n",timestampUtc().c_str(),GetCurrentThreadId(),reason,oldLogPath(current).filename().string().c_str(),static_cast<unsigned long long>(bytes),
+        generations_,logGenerationPath(current,generations_).filename().string().c_str());
     else std::fprintf(file_,"%s t=%lu [WARN ] [log] rotation refused error=%lu; continuing in this file\n",timestampUtc().c_str(),GetCurrentThreadId(),error);
     std::fflush(file_);bufferedLogBytes_=0;lastFileFlushTick_=GetTickCount64();
     return moved;
@@ -182,6 +203,7 @@ void Logger::write(LogLevel level, const char* component, const std::string& mes
     // them during warning bursts (sweep 2026-09-22 C1).
     std::optional<diagnostics::DiagnosticEvent> pendingEvent;
     if(level==LogLevel::Warn||level==LogLevel::Error){
+        problemLineCounts[level==LogLevel::Error?1:0].fetch_add(1,std::memory_order_relaxed);
         static const std::regex hrPattern("(?:HRESULT|hr)[=: ]+(0x[0-9a-f]+|[0-9]+)",std::regex::icase|std::regex::optimize);
         static const std::regex sehPattern("seh[=: ]+(0x[0-9a-f]+|[0-9]+)",std::regex::icase|std::regex::optimize);
         static const std::regex nvofPattern("(?:status|st)[=: ]+(0x[0-9a-f]+|[0-9]+)",std::regex::icase|std::regex::optimize);
@@ -295,6 +317,11 @@ void warn(const char* component, const std::string& message)
 void error(const char* component, const std::string& message)
 {
     Logger::instance().write(LogLevel::Error, component, message);
+}
+
+uint64_t problemLines(bool errors)
+{
+    return problemLineCounts[errors?1:0].load(std::memory_order_relaxed);
 }
 
 bool verboseFrameLogs()
