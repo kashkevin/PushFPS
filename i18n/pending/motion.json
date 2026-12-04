@@ -1,0 +1,27 @@
+{
+ "转向辅助多次无法放回补帧，本次运行已停用；补帧照常运行": {
+  "en": "Turn assist could not put generated frames back several times and is off for this session; frame generation continues",
+  "zh-TW": "轉向輔助多次無法放回補幀，本次執行已停用；補幀照常執行",
+  "ja": "旋回アシストが生成フレームを元の位置に戻せないことが何度かあったため、今回のセッションでは停止しました。フレーム生成は通常どおり続きます"
+ },
+ "细节恢复（试验）": {
+  "en": "Detail restore (experimental)",
+  "zh-TW": "細節恢復（試驗）",
+  "ja": "ディテール復元（試験）"
+ },
+ "引擎未接受细节恢复，原设置保留": {
+  "en": "The engine did not accept Detail restore; the previous setting is kept",
+  "zh-TW": "引擎未接受細節恢復，原設定保留",
+  "ja": "エンジンがディテール復元を受け付けませんでした。元の設定のままです"
+ },
+ "只用于 NVIDIA VFG。画面运动时，补帧会丢掉大部分最细的细节。开启后，每一帧补帧从时间上更近的那张原帧里，按测得的运动取回最细的一层细节；补帧的位置和较粗的画面不变。只在两张原帧彼此一致、又与补帧一致的地方取回，同一对原帧之间的补帧在同样的地方取回。离线模拟中大部分最细的细节回到了原帧的水平，少数细节很密的地方（如草木）比原帧稍锐；在真实显卡上的效果还没有验证。已知不足（离线模拟）：草木等不规则运动一两个像素的地方，细节可能放到稍有偏差的位置；“实时 HUD 锁定”还没识别出的 HUD（开始的几秒，或关闭“实时 HUD 锁定”时）只有画面正中的准星区域受保护，对比度低、带描边的 HUD 元素可能在旁边出现淡淡的副本或变淡；两张原帧之间转动超过约 200 像素时不取回（开启转向辅助时除外）。“实时 HUD 锁定”已识别的像素和准星区域既不改动、也不取用；“实时 HUD 锁定”以没有识别结果的旧方式运行时不开启。第一次开启时要创建约 210 MB（4K；开启转向辅助时约 300 MB）显存的缓冲区，可能卡顿一次；显存不足时不开启。每一帧补帧都多一次处理，补帧会因此稍晚显示（估计第一帧约 0.6–1.0 毫秒，第二帧约 1.2–1.7 毫秒，开启转向辅助时更多；未实测）。开启“更低延迟”时，被预测的那一对帧不处理": {
+  "en": "NVIDIA VFG only. When the picture moves, generated frames lose most of the finest detail. When on, each generated frame takes the finest layer of detail back from the real frame nearer in time, moved by the measured motion; the generated frame's position and its coarser picture stay as they are. Detail is taken back only where both real frames agree with each other and with the generated frame, in the same places for every generated frame between the same two real frames. In offline simulations most of the finest detail came back to the real frames' level, and a few dense areas (such as foliage) came out slightly sharper than the real frames; on a real graphics card this has not been verified yet. Known limits (offline simulations): where things move unevenly by a pixel or two, such as foliage, detail can land slightly off its place; HUD that “Live HUD Lock” has not recognised yet (the first seconds, or with “Live HUD Lock” off) is protected only in the crosshair area at the centre, and a low-contrast outlined HUD element can show a faint copy beside it or fade; a turn of more than about 200 px between two real frames gets nothing (unless Turn assist is on). Pixels “Live HUD Lock” has recognised and the crosshair area are neither changed nor used; when “Live HUD Lock” runs in its older mode without recognition results, Detail restore stays off. The first switch-on creates buffers of about 210 MB of video memory (4K; about 300 MB with Turn assist) and may cause one hitch; with too little video memory it stays off. Every generated frame gets one more pass, so generated frames are shown a little later (estimated about 0.6–1.0 ms for the first and 1.2–1.7 ms for the second, more with Turn assist; not measured). With “Lower delay” on, the predicted pair is not processed",
+  "zh-TW": "只用於 NVIDIA VFG。畫面運動時，補幀會丟掉大部分最細的細節。開啟後，每一幀補幀從時間上較近的那張原幀裡，按測得的運動取回最細的一層細節；補幀的位置和較粗的畫面不變。只在兩張原幀彼此一致、又與補幀一致的地方取回，同一對原幀之間的補幀在同樣的地方取回。離線模擬中大部分最細的細節回到了原幀的水準，少數細節很密的地方（如草木）比原幀稍銳利；在真實顯示卡上的效果還沒有驗證。已知不足（離線模擬）：草木等不規則運動一兩個像素的地方，細節可能放到稍有偏差的位置；「即時 HUD 鎖定」還沒識別出的 HUD（開始的幾秒，或關閉「即時 HUD 鎖定」時）只有畫面正中的準星區域受保護，對比度低、帶描邊的 HUD 元素可能在旁邊出現淡淡的副本或變淡；兩張原幀之間轉動超過約 200 像素時不取回（開啟轉向輔助時除外）。「即時 HUD 鎖定」已識別的像素和準星區域既不改動、也不取用；「即時 HUD 鎖定」以沒有識別結果的舊方式執行時不開啟。第一次開啟時要建立約 210 MB（4K；開啟轉向輔助時約 300 MB）顯示記憶體的緩衝區，可能卡頓一次；顯示記憶體不足時不開啟。每一幀補幀都多一次處理，補幀會因此稍晚顯示（估計第一幀約 0.6–1.0 毫秒，第二幀約 1.2–1.7 毫秒，開啟轉向輔助時更多；未實測）。開啟「更低延遲」時，被預測的那一對幀不處理",
+  "ja": "NVIDIA VFG 専用。画面が動くと、生成フレームは最も細かいディテールの大部分を失います。オンにすると、各生成フレームは時間的に近いほうの実フレームから、測定した動きに合わせて最も細かいディテールの層を取り戻します。生成フレームの位置と粗い画像はそのままです。2 枚の実フレームどうしが一致し、さらに生成フレームとも一致する場所でだけ取り戻し、同じ 2 枚の実フレームの間の生成フレームはすべて同じ場所で取り戻します。オフラインのシミュレーションでは最も細かいディテールの大部分が実フレームの水準まで戻り、ディテールの密な一部の場所（草木など）は実フレームより少し鮮鋭になりました。実際のグラフィックカードではまだ確認していません。既知の制限（オフラインのシミュレーション）：草木のように 1～2 ピクセル不規則に動く場所では、ディテールが少しずれた位置に置かれることがあります。「ライブ HUD ロック」がまだ認識していない HUD（最初の数秒、または「ライブ HUD ロック」がオフのとき）は画面中央の照準の領域しか保護されず、コントラストが低く縁取りのある HUD 要素は、横に薄い複製が出たり薄くなったりすることがあります。2 枚の実フレームの間で約 200 ピクセルを超えて旋回したときは取り戻しません（旋回アシストがオンのときを除く）。「ライブ HUD ロック」が認識したピクセルと照準の領域は、変更も利用もしません。「ライブ HUD ロック」が認識結果のない旧方式で動作しているときはオンになりません。最初にオンにしたときに約 210 MB（4K。旋回アシストがオンのときは約 300 MB）のビデオメモリのバッファーを作成するため、一度だけカクつくことがあります。ビデオメモリが足りないときはオンになりません。生成フレームごとに処理が 1 回増えるため、生成フレームの表示が少し遅くなります（推定で 1 枚目は約 0.6～1.0 ms、2 枚目は約 1.2～1.7 ms、旋回アシストがオンのときはさらに増えます。未計測）。「より低い遅延」がオンのとき、予測される組は処理しません"
+ },
+ "运动时在补帧里找回最细的细节（试验；只在离线模拟中验证过）": {
+  "en": "Takes back the finest detail of generated frames while the picture moves (experimental; checked only in offline simulation)",
+  "zh-TW": "運動時在補幀裡找回最細的細節（試驗；只在離線模擬中驗證過）",
+  "ja": "画面が動くとき、生成フレームの最も細かいディテールを取り戻します（試験。オフラインのシミュレーションでのみ確認）"
+ }
+}
