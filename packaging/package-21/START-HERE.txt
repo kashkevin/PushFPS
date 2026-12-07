@@ -1,0 +1,77 @@
+PACKAGE 21 - UPSTREAM CORE RESTORATION
+======================================
+
+WHAT IT IS
+  A test build made from official PushFPS 4.7.1 with nothing of ours in its frame-generation core.
+  Every file that exists in official 4.7.1 is identical to official 4.7.1 in this build: the engine
+  loop, scheduling, frame admission, buffering, synchronization, the presenter, the capture code,
+  the frame-generation graph and the recovery rules, including upstream's three scheduling fixes.
+  All of our own timing and latency changes are left out. Their source is kept, switched off, in
+  the folder slipstream-dormant of the source, and Package 20 is preserved complete (see ROLLBACK).
+
+  Until our picture features are put back one at a time, Package 21 behaves like official 4.7.1.
+  That is on purpose: first the foundation has to prove smooth on your PC.
+
+INSTALL (about 5 minutes)
+  Double-click Install-Package-21.cmd.
+  It installs into its own folder, %LOCALAPPDATA%\Programs\PushFPS-slipstream-p21, with its own
+  settings and logs, and adds a shortcut "PushFPS Package 21". Package 20 is not touched, nothing is
+  copied from it, and this copy does not update itself to an official release.
+  Remove it again with Uninstall-Package-21.cmd.
+
+HOW TO TEST
+  1. Start "PushFPS Package 21", connect your capture card (4K 30), HDR as you play, NVIDIA VFG at
+     your usual quality, Smooth frame pacing ON, everything optional OFF. Full screen, and keep it
+     the active window: do not click on the other monitors while you judge it.
+  2. Play at 3X. Is it smooth? That is the whole question for this package.
+  3. For numbers: the folder test-kit is the side-by-side test. It now measures Package 21 too,
+     next to official 3.2.0, official 4.7.1 and Package 20 (see its START-HERE.txt).
+
+WHAT WORKS (official 4.7.1's own, unchanged)
+  - Frame generation with NVIDIA VFG: every quality level and multiplier of 4.7.1.
+  - Full 4K processing, HDR10 output, RTX Video HDR.
+  - AI picture enhancement.
+  - Live HUD Lock.
+  - Smooth frame pacing, Remove duplicate frames, Adaptive multiplier, Frame Pacing Repair.
+  - Everything else official 4.7.1 has (recording, streaming mode, Check my setup, ...).
+
+OUR FEATURES WITH AN UPSTREAM EQUIVALENT (use upstream's; running both would process twice)
+  - HUD Guard and Soft-edged crosshair  ->  Crosshair Hold (official since 4.4). It does the same
+    job the same way: finds the crosshair, hides it from frame generation, puts the real one back.
+    It was made on GTA 6 clips from a PS5. Your 4 December evidence crops showed ghost crosshairs
+    left by HUD Guard's cleaning, so upstream's is the one to judge first on your PC.
+  - Protected subtitles  ->  Subtitle Hold (official, off unless switched on).
+
+OUR FEATURES NOT AVAILABLE IN PACKAGE 21 YET (source kept; they return one at a time, after the
+foundation is confirmed smooth on your PC; their rows are not shown in this build)
+  - Detail Restore
+  - Turn Assist
+  - Steadier fine detail
+  - HUD Guard, Soft-edged crosshair, the aim refill (see above: compare with Crosshair Hold first)
+  - Evidence crops
+  - Our extra diagnostics: the [cadence], [settings-effect] and stall-witness log lines, the
+    "to screen" line of the delay badge, slipstream.ini test lines
+  - Our PS5 Remote Play changes (Package 21 has official 4.7.1's Remote Play)
+
+LEFT OUT ON PURPOSE (our timing and latency changes; not coming back unless you ask, and never
+before the foundation is stable)
+  - Lower delay / predicted frames, Smoothness mode
+  - Our frame admission, deadline, stall, late-frame and capture-pairing rules
+  - Our presentation changes (hold while composed, extra frame statistics readings)
+
+SETTINGS
+  Package 21 starts with its own fresh settings. Package 20's settings are not read or changed.
+
+ROLLBACK
+  Package 20 stays installed and unchanged in PushFPS-slipstream-exp. Its complete source, its
+  installer package and a copy of its settings are kept (rollback branch "rollback/package-20",
+  tag "package-20").
+
+WHAT HAS BEEN TESTED, AND WHAT HAS NOT
+  - Built on a Windows build machine and checked by official 4.7.1's own build tests; this package's
+    install, start and uninstall were run there too (BUILD.txt names the run).
+  - That machine has no graphics card, no capture card and no screen like yours. Nothing about
+    smoothness, stutter, delay or picture quality has been verified. All of that needs your PC:
+      * Is 3X at 4K 30 consistently smooth, with no drops to 30?
+      * Does the picture stay full 4K HDR10 with RTX Video HDR?
+      * Crosshair Hold against what you remember of HUD Guard.

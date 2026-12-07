@@ -40,7 +40,10 @@ Item {
     readonly property real barY: bar.y
 
     // --- page definitions (order and tooltips from core.js) ---------------
-    readonly property var items: [
+    // PushFPS 4.7: Native mode, only while PushFPS Native is installed (Main.qml sets nativeShown).
+    property bool nativeShown: false
+    readonly property var items: nativeShown ? baseItems.slice(0, baseItems.length - 1).concat([{ id: "native", icon: "monitor", tip: qsTr("Native 模式") }, baseItems[baseItems.length - 1]]) : baseItems
+    readonly property var baseItems: [
         { id: "min",   icon: "tv", tip: qsTr("极简") },
         { id: "pro",   icon: "sliders", tip: qsTr("专业模式") },
         { id: "live",  icon: "cast", tip: qsTr("直播模式") },
@@ -203,6 +206,7 @@ Item {
                             VIcon {
                                 anchors.centerIn: parent
                                 name: btn.modelData.icon
+                                strokeWidth: 1.7
                                 color: "#FFFFFF"
                                 opacity: dockRoot.currentPage === btn.modelData.id || tip.on ? 1.0 : 0.45
                                 Behavior on opacity { NumberAnimation { duration: Theme.d(200) } }
@@ -312,7 +316,7 @@ Item {
             Repeater {
                 model: [
                     { id: "min", icon: "minus", tip: qsTr("最小化") },
-                    { id: "max", icon: "max", tip: dockRoot.maximized ? qsTr("还原") : qsTr("最大化") },
+                    { id: "max", icon: dockRoot.maximized ? "winrestore" : "winmax", tip: dockRoot.maximized ? qsTr("还原") : qsTr("最大化") },
                     { id: "close", icon: "x", tip: qsTr("关闭") }
                 ]
                 delegate: Item {

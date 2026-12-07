@@ -25,6 +25,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "StudioLayout.js" as StudioGeometry
+import "PushRecord.js" as Record
 
 VPage {
     id: studio
@@ -96,6 +97,11 @@ VPage {
     onMicUsedChanged: if (current) studio.meters(true)
     Connections {
         target: veyra
+        // Local control (ui/PushControl.h) asks for a scene by its number, as Ctrl+1..9 does.
+        function onPushControlScene(number) {
+            const n = Math.round(Number(number))
+            if (n >= 1 && n <= studio.scenes.length) studio.activate(studio.scenes[n - 1].id)
+        }
         function onPreferencesChanged() {
             const id = veyra.recordingMicrophoneId
             if (studio.current && studio.micUsed && id !== studio.meterDevice) { studio.meterDevice = id; studio.meters(false); studio.meters(true) }
@@ -122,18 +128,20 @@ VPage {
         return Array.isArray(list) && list.length > 0 && list.some(x => x.type === "game") ? list : studio.defaultScenes
     }
     property string activeScene: "game"
-    property bool muteBeforeCard: false
+    // A card silences the game in what carries the scene. That is the engine's own state
+    // (pushSetCardMute, never saved) and no longer the mixer's saved mute: until 3.2.3 a card wrote
+    // mixGameMuted, so closing PushFPS on a card left the game muted in every later recording, and a
+    // comparison clip made with a card selected (it never shows the card) was silent in any mode.
+    property bool cardMute: false
+    function setCardMute(on) { studio.cardMute = on === true; veyra.pushSetCardMute(studio.cardMute) }
     property string editingScene: ""
     function sceneById(id) { return studio.scenes.find(x => x.id === id) || null }
     function saveScenes(list) { veyra.setPreference("studioScenes", JSON.stringify(list)) }
     function activate(id) {
         const scene = studio.sceneById(id)
         if (!scene) return
-        const wasCard = (studio.sceneById(studio.activeScene) || {}).type === "card"
-        if (scene.type === "card" && !wasCard) studio.muteBeforeCard = veyra.preferences.mixGameMuted === true
         veyra.pushSetStreamScene(scene)
-        if (scene.type === "card") veyra.setPreference("mixGameMuted", scene.muteGame !== false ? true : studio.muteBeforeCard)
-        else if (wasCard) veyra.setPreference("mixGameMuted", studio.muteBeforeCard)
+        studio.setCardMute(scene.type === "card" && scene.muteGame !== false)
         studio.activeScene = id
         studio.applySources()
         veyra.logUi("push-studio", "scene " + id + " (" + scene.type + ")")
@@ -156,9 +164,51 @@ VPage {
         const games = studio.scenes.filter(x => x.type === "game")
         const target = studio.sceneById(id)
         if (!target || (target.type === "game" && games.length <= 1)) return false
-        if (id === studio.activeScene) studio.activate(games[0].id)
+        if (id === studio.activeScene) studio.activate(games.find(x => x.id !== id).id)
+        if (id === studio.editingScene) studio.editingScene = ""
         studio.saveScenes(studio.scenes.filter(x => x.id !== id))
         return true
+    }
+    // A copy right under the original, with its own ids (the sources too: each scene's are its own).
+    function duplicateScene(id) {
+        const scene = studio.sceneById(id)
+        const list = studio.scenes.slice()
+        if (!scene || list.length >= 12) return ""
+        const stamp = Date.now().toString(36) + Math.floor(Math.random() * 46656).toString(36)
+        const copy = JSON.parse(JSON.stringify(scene))
+        copy.id = "s" + stamp
+        copy.name = (String(scene.name || "") + " 2").slice(0, 40)
+        if (Array.isArray(copy.sources)) copy.sources = copy.sources.map((x, i) => Object.assign({}, x, { id: "src" + stamp + i }))
+        list.splice(list.findIndex(x => x.id === id) + 1, 0, copy)
+        studio.saveScenes(list)
+        return copy.id
+    }
+    // Right-click in the scenes list (as in OBS): on a scene its own actions, anywhere else in the
+    // list only the two ways to add one.
+    function openSceneMenu(id, x, y) {
+        sceneMenu.targetId = studio.sceneById(id) ? id : ""
+        sceneMenuAnchor.x = x; sceneMenuAnchor.y = y
+        sceneMenu.openAt(sceneMenuAnchor, "at")
+    }
+    function sceneMenuPick(action, id) {
+        if (action === "add-game" || action === "add-card") { studio.addScene(action === "add-game" ? "game" : "card"); return }
+        if (!studio.sceneById(id)) return
+        if (action === "show") studio.activate(id)
+        else if (action === "edit") studio.editingScene = id
+        else if (action === "copy") { const copy = studio.duplicateScene(id); if (copy) studio.editingScene = copy }
+        else if (action === "delete") studio.removeScene(id)
+    }
+    // The scene under a point of the controls card, "" for the rest of the scenes list and null
+    // outside it (the buttons under the list keep their own right-click: none).
+    function sceneAt(point) {
+        for (let i = 0; i < sceneRows.count; ++i) {
+            const row = sceneRows.itemAt(i)
+            if (!row) continue
+            const q = row.mapFromItem(controlsCard, point.x, point.y)
+            if (q.x >= 0 && q.y >= 0 && q.x < row.width && q.y < row.height) return row.modelData.id
+        }
+        const c = controls.mapFromItem(controlsCard, point.x, point.y)
+        return c.y >= scenesHeader.y - 8 && c.y <= sceneAddRow.y + sceneAddRow.height + 8 ? "" : null
     }
     // --- sources (PushLayerSources.h): webcams, windows and video files in a scene ----------------
     // scene.sources: [{id, kind: "camera"|"window"|"media", target, name, corner, size, shape, mirror, loop}].
@@ -174,6 +224,13 @@ VPage {
         veyra.pushSetSceneSources(studio.sourcesActive && scene && Array.isArray(scene.sources) ? scene.sources : [])
     }
     function statusOf(id) { return studio.sourceStatus.find(x => x.id === id) || null }
+    // What a camera offers, largest first: a chosen resolution gives the closest of these.
+    function cameraSizes(status) {
+        const sizes = status && status.sizes ? Array.from(status.sizes) : []   // a C++ list is not an Array to Array.isArray
+        if (sizes.length === 0) return ""
+        return qsTr("摄像头提供：%1。相机在网络摄像头模式下送出的画面可能低于它的录制分辨率")
+            .arg(sizes.slice(0, 5).map(x => x.width + "×" + x.height + " (" + Math.round(Number(x.fps || 0)) + " FPS)").join(", "))
+    }
     function addSource(kind) {
         const scene = studio.sceneById(studio.editingScene)
         if (!scene) return false
@@ -216,7 +273,11 @@ VPage {
     // Scene transitions: cut, fade or slow fade (pref studioTransitionMs).
     readonly property int transitionMs: Number(veyra.preferences.studioTransitionMs ?? 300)
     // Starts on the game scene: a card left on from a previous session never surprises a new stream.
-    Component.onCompleted: Qt.callLater(() => { const g = studio.scenes.find(x => x.type === "game"); if (g) veyra.pushSetStreamScene(g) })
+    Component.onCompleted: Qt.callLater(() => {
+        const g = studio.scenes.find(x => x.type === "game")
+        if (g) veyra.pushSetStreamScene(g)
+        studio.setCardMute(false)
+    })
     Repeater {
         model: 9
         delegate: Item {
@@ -227,6 +288,27 @@ VPage {
                 onActivated: studio.activate(studio.scenes[index].id)
             }
         }
+    }
+
+    VMenu {
+        id: sceneMenu
+        objectName: "studio-scene-menu"
+        property string targetId: ""
+        readonly property var target: studio.sceneById(targetId)
+        readonly property bool lastGame: target !== null && target.type === "game" && studio.scenes.filter(x => x.type === "game").length <= 1
+        readonly property bool full: studio.scenes.length >= 12
+        title: target ? String(target.name || "") : qsTr("场景")
+        items: (target ? [
+                { label: qsTr("切换到此场景"), id: "show", disabled: studio.activeScene === targetId },
+                { label: qsTr("编辑场景"), id: "edit" },
+                { label: qsTr("复制场景"), id: "copy", disabled: full, note: full ? qsTr("最多 12 个场景") : "" },
+                { label: qsTr("删除场景"), id: "delete", danger: true, disabled: lastGame, note: lastGame ? qsTr("至少保留一个画面场景") : "" },
+                { sep: true }
+            ] : []).concat([
+                { label: qsTr("添加画面场景"), id: "add-game", icon: "plus", disabled: full, note: full ? qsTr("最多 12 个场景") : "" },
+                { label: qsTr("添加图卡场景"), id: "add-card", icon: "plus", disabled: full }
+            ])
+        onPicked: (i, item) => studio.sceneMenuPick(item.id, targetId)
     }
 
     function goLive() {
@@ -285,6 +367,8 @@ VPage {
                 color: Theme.t1; font.family: Theme.fontUi; font.pixelSize: 12
             }
         }
+        // PushFPS 4.1: the window as large as the screen, and back, in sight (PushMaximizeButton.qml).
+        PushMaximizeButton { objectName: "studio-maximize" }
     }
 
     // --- left: PushFPS features --------------------------------------------------------------
@@ -311,6 +395,7 @@ VPage {
                     Layout.fillWidth: true
                     compact: true
                     compactPro: true
+                    shortForm: !Theme.modern   // (the new design: every row of quick setup, here too)
                 }
                 // PushFPS measurements (quality test, PS5 latency test).
                 RowLayout {
@@ -376,11 +461,23 @@ VPage {
 
     // --- right: controls ------------------------------------------------------------------
     Rectangle {
+        id: controlsCard
         objectName: "studio-controls"
         x: studio.geometry.right.x; y: studio.geometry.right.y
         width: studio.geometry.right.width; height: studio.geometry.right.height
         radius: Theme.rCard; color: Theme.card; border.color: Theme.stroke
         clip: true
+        // Right-click in the scenes list: one handler for the whole card, so a click on a scene and
+        // a click beside it never both answer.
+        Item { id: sceneMenuAnchor; width: 1; height: 1 }
+        TapHandler {
+            objectName: "studio-scene-context"
+            acceptedButtons: Qt.RightButton
+            onTapped: eventPoint => {
+                const id = studio.sceneAt(eventPoint.position)
+                if (id !== null) studio.openSceneMenu(id, eventPoint.position.x, eventPoint.position.y)
+            }
+        }
         Flickable {
             id: controlScroll
             anchors.fill: parent
@@ -394,11 +491,13 @@ VPage {
                 width: controlScroll.width
                 spacing: 8
                 Text {
+                    id: scenesHeader
                     text: qsTr("场景")
                     color: Theme.t2; font.family: Theme.fontUi; font.pixelSize: 12
                     font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
                 }
                 Repeater {
+                    id: sceneRows
                     model: studio.scenes
                     delegate: Rectangle {
                         id: sceneRow
@@ -440,6 +539,7 @@ VPage {
                     }
                 }
                 RowLayout {
+                    id: sceneAddRow
                     Layout.fillWidth: true
                     spacing: 8
                     VButton { objectName: "studio-add-game-scene"; Layout.fillWidth: true; ghost: true; iconName: "plus"; text: qsTr("画面场景"); onClicked: studio.addScene("game") }
@@ -573,7 +673,9 @@ VPage {
                                                     : String(sourceRow.status.error || "").length ? String(sourceRow.status.error)
                                                     : sourceRow.status.running ? qsTr("%1×%2 · %3 FPS").arg(sourceRow.status.width).arg(sourceRow.status.height).arg(Math.round(Number(sourceRow.status.fps || 0)))
                                                     : qsTr("正在启动…")
-                                                color: sourceRow.status && String(sourceRow.status.error || "").length ? Theme.err : Theme.t3
+                                                // A source running under 15 FPS is worth a second look.
+                                                color: sourceRow.status && String(sourceRow.status.error || "").length ? Theme.err
+                                                     : sourceRow.status && sourceRow.status.running && Number(sourceRow.status.fps || 0) > 0 && Number(sourceRow.status.fps) < 15 ? Theme.warn : Theme.t3
                                                 font.family: Theme.fontUi; font.pixelSize: 10
                                                 elide: Text.ElideRight
                                             }
@@ -600,19 +702,46 @@ VPage {
                                         value: String(sourceRow.modelData.name || "")
                                         onPicked: id => { const c = choices.find(x => x.id === id); if (c) studio.updateSource(sourceRow.modelData.id, { target: c.id, name: c.name }) }
                                     }
+                                    // The source, live: a new picture for every frame it publishes
+                                    // (image://push-source, PushSourceImageProvider). Until 3.2.3 this was a
+                                    // still fetched twice a second, and every camera looked like a slide show.
                                     Image {
-                                        visible: sourceRow.open && source !== ""
+                                        objectName: "source-preview"
+                                        property int serial: 0
+                                        visible: sourceRow.open && serial > 0
                                         Layout.alignment: Qt.AlignHCenter
-                                        Layout.preferredWidth: Math.min(200, sourceColumn.width)
+                                        Layout.preferredWidth: Math.min(240, sourceColumn.width)
                                         Layout.preferredHeight: visible ? Layout.preferredWidth * 9 / 16 : 0
                                         fillMode: Image.PreserveAspectFit
                                         cache: false
-                                        source: ""
+                                        sourceSize.width: 480
+                                        source: serial > 0 ? "image://push-source/" + sourceRow.modelData.id + "/" + serial : ""
                                         Timer {
-                                            interval: 500; repeat: true; triggeredOnStart: true
+                                            interval: 33; repeat: true; triggeredOnStart: true
                                             running: sourceRow.open && studio.sourcesActive
-                                            onTriggered: parent.source = veyra.pushSourcePreview(sourceRow.modelData.id)
+                                            onTriggered: parent.serial = veyra.pushSourceSerial(sourceRow.modelData.id)
                                         }
+                                    }
+                                    RowLayout {
+                                        visible: sourceRow.open && sourceRow.modelData.kind === "camera"
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        FieldLabel { text: qsTr("分辨率") }
+                                        VSeg {
+                                            objectName: "source-resolution"
+                                            Layout.fillWidth: true
+                                            options: [{ id: "0", label: qsTr("自动") }, { id: "1080", label: "1080p" }, { id: "1440", label: "1440p" }, { id: "2160", label: "4K" }]
+                                            current: String(Number(sourceRow.modelData.resolution || 0))
+                                            onPicked: id => studio.updateSource(sourceRow.modelData.id, { resolution: Number(id) })
+                                        }
+                                    }
+                                    Text {
+                                        objectName: "source-sizes"
+                                        visible: sourceRow.open && sourceRow.modelData.kind === "camera" && text.length > 0
+                                        Layout.fillWidth: true
+                                        text: studio.cameraSizes(sourceRow.status)
+                                        color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 10
+                                        wrapMode: Text.WordWrap
                                     }
                                     VSeg {
                                         objectName: "source-corner"
@@ -735,7 +864,19 @@ VPage {
                     iconName: "video"
                     text: studio.recordingNow ? qsTr("停止录制") : qsTr("开始录制")
                     enabled: studio.recordingNow || veyra.hasSource
-                    onClicked: veyra.toggleRecording("studio")
+                    // PushFPS 4.0: the choices first (PushRecordDialog), unless that was switched off.
+                    onClicked: !studio.recordingNow && Record.asks(veyra.preferences) ? veyra.navigate("record") : veyra.toggleRecording("studio")
+                }
+                // PushFPS clip markers: this moment, noted in a text file beside the recording (also the
+                // shortcut, F6 unless changed). Only while a recording runs; never in a comparison clip.
+                VButton {
+                    objectName: "studio-marker"
+                    Layout.fillWidth: true
+                    visible: studio.recordingNow && veyra.recordingState.compare !== true
+                    iconName: "plus"
+                    readonly property int count: Number(veyra.recordingState.markers || 0)
+                    text: count > 0 ? qsTr("标记这一刻（已有 %1 个）").arg(count) : qsTr("标记这一刻")
+                    onClicked: veyra.pushAddMarker("studio")
                 }
                 VButton {
                     objectName: "studio-replay"
@@ -747,7 +888,15 @@ VPage {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    VButton { objectName: "studio-compare"; Layout.fillWidth: true; iconName: "split"; text: qsTr("对比片段"); onClicked: veyra.navigate("compare") }
+                    VButton {
+                        objectName: "studio-compare"
+                        Layout.fillWidth: true
+                        iconName: "split"
+                        // A running comparison clip (one without a length above all) is stopped here too.
+                        readonly property bool running: studio.recordingNow && (veyra.recordingState || {}).compare === true
+                        text: running ? qsTr("停止对比片段") : qsTr("对比片段")
+                        onClicked: running ? veyra.stopRecording("studio-compare") : veyra.navigate("compare")
+                    }
                     VButton { objectName: "studio-screenshot"; icon: true; iconName: "camera"; tip: qsTr("截图"); enabled: veyra.hasSource; onClicked: veyra.takeScreenshot() }
                 }
                 // One per row: side by side their labels were cut off in the narrow column.
@@ -838,17 +987,22 @@ VPage {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 title: qsTr("游戏声音")
-                subtitle: qsTr("采集卡或串流")
+                subtitle: studio.cardMute ? qsTr("图卡场景显示时静音") : qsTr("采集卡或串流")
                 iconName: "gamepad"
                 from: -60; to: 12
                 value: Number(veyra.preferences.mixGameDb ?? 0)
-                muted: veyra.preferences.mixGameMuted === true
+                muted: veyra.preferences.mixGameMuted === true || studio.cardMute
                 rmsDb: studio.gameRms; peakDb: studio.gamePeak
                 meterActive: veyra.hasSource
                 gear: true
                 gearTip: qsTr("音频设置")
                 onMoved: v => veyra.setPreference("mixGameDb", Math.round(v))
-                onMuteToggled: veyra.setPreference("mixGameMuted", !(veyra.preferences.mixGameMuted === true))
+                // Unmute means heard: a card's mute is lifted too (until the scene changes).
+                onMuteToggled: {
+                    const muted = veyra.preferences.mixGameMuted === true || studio.cardMute
+                    if (studio.cardMute) studio.setCardMute(false)
+                    veyra.setPreference("mixGameMuted", !muted)
+                }
                 onGearClicked: veyra.navigate("audio")
             }
             PushMixerStrip {

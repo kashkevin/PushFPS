@@ -11,6 +11,9 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "EffectSupport.js" as Support
+import "PushCompareClip.js" as CompareClip
+import "PushRecord.js" as Record
+import "PushUpscale.js" as Upscale
 
 VPage {
     id: watch
@@ -29,7 +32,9 @@ VPage {
     property int kind: Number(veyra.screenOptions.kind || 0) === 1 ? 1 : 0
     readonly property var o: veyra.screenOptions
     readonly property bool fgOk: Support.available(veyra, "frame-generation")
-    readonly property bool srOk: Support.available(veyra, "sr")
+    // (PushFPS 4.2.1: or any upscaler this card can run; "sr" alone answers for the one chosen now, and the
+    // switch takes one the card can run when it is switched on.)
+    readonly property bool srOk: Support.available(veyra, "sr") || Upscale.offered(veyra.srBackendChoices).length > 0
     readonly property bool nrOk: Support.available(veyra, "nr")
     readonly property bool hdrOk: Support.available(veyra, "video-hdr")
     readonly property var multipliers: (veyra.fgMultiplierChoices || []).map(c => parseInt(c.id)).filter(m => m >= 2 && m <= 4)
@@ -83,13 +88,11 @@ VPage {
         return h > 0 ? h + ":" + two(m) + ":" + two(sec) : two(m) + ":" + two(sec)
     }
     readonly property int replayHeld: Math.max(0, (veyra.replayState && veyra.replayState.seconds) || 0)
-    readonly property int clipSeconds: {
-        const n = Number(veyra.preferences.pushCompareSeconds || 15)
-        return [10, 15, 30, 60].indexOf(n) >= 0 ? n : 15
-    }
+    readonly property int clipSeconds: CompareClip.seconds(veyra.preferences)
+    readonly property bool clipUntilStop: CompareClip.untilStop(veyra.preferences)
     readonly property string clipLayout: {
-        const n = Number(veyra.preferences.pushCompareLayout || 0)
-        return n === 2 ? qsTr("竖屏") : n === 1 ? qsTr("并排") : qsTr("分屏")
+        const n = CompareClip.layout(veyra.preferences)
+        return n === 3 ? qsTr("滑动揭示") : n === 2 ? qsTr("竖屏") : n === 1 ? qsTr("并排") : qsTr("分屏")
     }
 
     RowLayout {
@@ -120,7 +123,9 @@ VPage {
             ScrollBar.vertical: VScrollBar {}
             ColumnLayout {
                 id: column
-                width: scroll.width
+                // (The new design: room for the scroll bar, so it never lies over a control's edge. Constant,
+                // not "when the list scrolls": a width that follows the height is a layout loop.)
+                width: scroll.width - (Theme.modern ? 8 : 0)
                 spacing: 10
 
                 Text {
@@ -219,7 +224,17 @@ VPage {
                             enabled: watch.srOk
                             opacity: enabled ? 1 : 0.4
                             checked: veyra.srEnabled === true
-                            onToggled: checked => veyra.srEnabled = checked
+                            // PushFPS 4.2.1: switched on with an upscaler this card can run (PushUpscale.js). With
+                            // one it cannot run the engine switches the stage off again, so on a card without the
+                            // NVIDIA upscalers this switch did nothing.
+                            onToggled: checked => {
+                                if (checked) {
+                                    const now = typeof veyra.srAlgorithmOf === "function" ? String(veyra.srAlgorithmOf(veyra.videoSrQuality)) : ""
+                                    const id = Upscale.method(veyra.srBackendChoices, now)
+                                    if (id !== "" && id !== now) veyra.videoSrQuality = veyra.srQualityFor(id, veyra.srTierOf(veyra.videoSrQuality))
+                                }
+                                veyra.srEnabled = checked
+                            }
                         }
                     }
                     VRow {
@@ -277,15 +292,30 @@ VPage {
                             iconName: "video"
                             text: veyra.recording ? qsTr("停止 %1").arg(watch.recordElapsed) : watch.recordSaving ? qsTr("保存中…") : qsTr("录制")
                             enabled: veyra.recording || (veyra.hasSource && !watch.recordSaving)
-                            onClicked: veyra.toggleRecording("watch")
+                            // PushFPS 4.0: the choices first (PushRecordDialog), unless that was switched off.
+                            onClicked: !veyra.recording && Record.asks(veyra.preferences) ? veyra.navigate("record") : veyra.toggleRecording("watch")
+                        }
+                    }
+                    // PushFPS clip markers: only while a recording (not a comparison clip) runs.
+                    VRow {
+                        objectName: "watch-marker-row"
+                        visible: veyra.recording === true && !watch.compareRecording
+                        label: qsTr("标记")
+                        readonly property int count: Number(veyra.recordingState.markers || 0)
+                        hint: count > 0 ? qsTr("这个录像已有 %1 个标记，记在它旁边的文本文件里").arg(count) : qsTr("把这一刻记下来，剪辑时好找")
+                        VButton {
+                            objectName: "watch-marker"
+                            iconName: "plus"
+                            text: qsTr("标记这一刻")
+                            onClicked: veyra.pushAddMarker("watch")
                         }
                     }
                     VRow {
                         objectName: "watch-compare-row"
                         label: qsTr("对比片段")
                         help: qsTr("录制前后对比视频：一边是视频原本的帧率，一边是 PushFPS。可选分屏、并排或竖屏（TikTok、Shorts、Reels），以及时长")
-                        hint: watch.compareRecording ? qsTr("正在录制…") : veyra.recording ? qsTr("录制中不可用")
-                            : qsTr("%1 秒").arg(watch.clipSeconds) + " · " + watch.clipLayout
+                        hint: watch.compareRecording ? qsTr("正在录制…") + " " + watch.recordElapsed : veyra.recording ? qsTr("录制中不可用")
+                            : (watch.clipUntilStop ? qsTr("手动停止") : qsTr("%1 秒").arg(watch.clipSeconds)) + " · " + watch.clipLayout
                         VButton {
                             objectName: "watch-compare"
                             iconName: "split"
@@ -367,7 +397,7 @@ VPage {
                         Layout.fillWidth: true; ghost: true; iconName: "settings"
                         text: qsTr("录制设置")
                         tip: qsTr("保存位置、尺寸、码率、帧率、编码和高级选项，与专业模式相同")
-                        onClicked: watch.requestSettings("play", "set-recording")
+                        onClicked: watch.requestSettings("rec", "set-recording")
                     }
                     VButton {
                         objectName: "watch-record-folder"

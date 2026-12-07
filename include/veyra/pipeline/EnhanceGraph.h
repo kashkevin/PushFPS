@@ -7,7 +7,7 @@
 #include "veyra/pipeline/AntiAliasPass.h"
 #include "veyra/pipeline/NisPass.h"
 #include "veyra/pipeline/PushHudLock.h"
-#include "veyra/pipeline/PushHudLock.h"
+#include "veyra/pipeline/PushOverlayPass.h"
 #include "veyra/pipeline/BeautyPass.h"
 #include "veyra/beauty/FaceTracker.h"
 #include "veyra/pipeline/NrInstance.h"
@@ -119,12 +119,19 @@ struct EnhanceGraphDesc {
     // live: the curve reaches the present blit, the metadata the display.
     engine::HdrCurveSettings hdrCurve;
     engine::HdrMetadataSettings hdrMetadata;
+    // Custom: follow the Dolby Vision level 1 for the curve's highlight start.
+    bool doviFollow=false;
+    // Custom: also use the frame's average brightness for the knee.
+    bool doviFollowAverage=false;
     // RTX Video HDR is an SDR -> HDR stage: it only ever runs for an SDR input,
     // and an HDR source keeps the native HDR path (HDR10 / Dolby Vision) instead of
     // being tone-mapped down first.
     bool hdrWorking() const {return hdrInput&&hdrOutput;}
     bool convertVideoHdr() const {return videoHdr.enabled&&hdrOutput&&!hdrInput;}
-    bool highQualityPresentation = false; // PS5 ordinary scaling, no AI SR
+    bool highQualityPresentation = false; // high-quality screen resampling (the app sets it for every source)
+    // PushFPS (engine/PushPresentScaling.h): the one case that was drawn with the fine path before 4.1,
+    // so that switching "sharp scaling" off gives exactly the picture every earlier version drew.
+    bool finePresentationBefore41 = false;
     bool rgbInput = false;       // allocate direct RGBA ingestion before NGX creation
     bool yuy2Input = false;      // packed Y0 U Y1 V -> linear FP16; never subsample to NV12
     // N1: packed capture ingress (1 BGR24, 2 RGB555, 3 RGB565, 4 UYVY, 5 YVYU).
@@ -149,6 +156,19 @@ struct EnhanceGraphDesc {
     uint32_t fgMultiplier=2;
     engine::FrameGenerationBackend frameGenerationBackend=engine::FrameGenerationBackend::Dlss;
     uint32_t vfgQuality=1;
+    // PushFlow only: the motion size chosen apart from the tier (0 = the tier's own; pushflow/PushFlowMotion.h).
+    // The engine rebuilds the graph when it changes.
+    int pushFlowMotion=0;
+    // PushFlow only: PushFlow 2's encoder cache is asked for (pushflow/PushFlow2.h; off unless a user turned it on).
+    bool pushFlowEncoderCache=false;
+    // PushFlow only: PushFlow 2's Guard is asked for (the same rules).
+    bool pushFlowGuard=false;
+    // PushFlow only: PushFlow 2's Predict is asked for (the same rules; live sources only, set by the
+    // engine's stage request). The batch then holds the real frame first and forecasts after it.
+    bool pushFlowPredict=false;
+    // PushFlow only: PushFlow 2's Dual is asked for. It acts only while Predict does, at 2X: each batch
+    // then also carries the two frames a recording takes in place of the ones shown.
+    bool pushFlowDual=false;
     bool vfgAsyncSubmission=false; // preview-only; export retains synchronous SDK verdicts
     bool vfgAutoRegulate=false;
     bool vfgFastFallback=false; // live 2X with vfgAutoRegulate: also load the next faster VFG model
@@ -162,6 +182,9 @@ struct EnhanceGraphDesc {
     // DLSS-G performance mode (ngx/DlssgLite.h): DLSS frame generation only.
     bool dlssgLite=false;
     bool hudLock=false; // PushFPS Live HUD Lock (PushHudLock.h), graph frame generation only
+    bool hudStill=false; // PushFPS still rule (PushHudStill.h): what stands still in front of a moving picture keeps its real pixels
+    bool subtitleHold=false;  // PushFPS Subtitle Hold: the same pass in the subtitle band (overlay::subtitleZoneFor)
+    bool crosshairHold=false; // PushFPS Crosshair Hold (PushOverlay.h): the crosshair is taken out of what frame generation is given
     engine::ContentRate contentRate=engine::ContentRate::Transport;
     engine::NrSettings model;
     engine::ResidualSettings residual;
@@ -593,6 +616,14 @@ public:
         FrameBatch batch;
         uint32_t fgCandidates=0,fgEvaluated=0,fgSkippedBeforeEval=0,fgSkippedForReset=0;
         bool historyReset=false,fgRecovery=false,fgBudgetSeed=false,fgReduced=false,fgFast=false,fgFastForBudget=false;
+        // PushFlow 2's Predict made this batch: the real frame is first, the generated frames are forecasts after it.
+        bool fgPredict=false;
+        // PushFlow 2's Dual: what a recording takes in place of this batch's real frame (a copy of the
+        // real frame before it, as shown) and in place of its first forecast (the true in-between frame
+        // of the pair). Null when Dual does not act for this batch. The leases keep the pool from
+        // reusing the two textures while this batch is shown.
+        ID3D12Resource* creatorReal=nullptr;ID3D12Resource* creatorBetween=nullptr;
+        std::shared_ptr<FrameLease> creatorRealLease,creatorBetweenLease;
         ResetReason detectedReset=ResetReason::None;
         int measuredContentRate=0;
         double ptsMs = 0.0;
@@ -632,7 +663,7 @@ public:
     // an independent command ring only. Must not re-enter process, reset,
     // timing collection, or structural/settings mutation. Resolving an old
     // lease's status and recording its consumer fence are allowed. Never retained.
-    bool process(const AVFrame* frame, double ptsMs, bool reset, FrameOutputs& out, uint64_t sourceFrameId = 0, const ColorDescription* color = nullptr, const HardwareSurfaceInput* hardwareSurface = nullptr, bool retainReferences = true, const FgAdmission& admitFg = {}, unsigned previewMultiplier = 0, bool pausedResidualRefresh = false, const std::function<void()>& previewCheckpoint = {});
+    bool process(const AVFrame* frame, double ptsMs, bool reset, FrameOutputs& out, uint64_t sourceFrameId = 0, const ColorDescription* color = nullptr, const HardwareSurfaceInput* hardwareSurface = nullptr, bool retainReferences = true, const FgAdmission& admitFg = {}, unsigned previewMultiplier = 0, bool pausedResidualRefresh = false, const std::function<void()>& previewCheckpoint = {}, const AVFrame* doviEl = nullptr, const DoviP7Constants* doviP7 = nullptr);
     bool nextFrameSlotAvailable()const {
         const unsigned slot=unsigned(realFrameIndex_%2);
         if(presentationFences_[slot]&&presentationFences_[slot]->GetCompletedValue()<presentationValues_[slot])return false;
@@ -723,34 +754,103 @@ public:
     // the ceiling could never engage and the control would silently do nothing.
     bool hdrInput() const { return desc_.hdrInput; }
     bool videoHdrActive() const {return desc_.convertVideoHdr();}
+    // Custom: this frame took the P7 enhancement-layer reconstruction path. The present
+    // blit needs it to know that its 10-bit swapchain is quantising a 12-bit signal, which
+    // is the case where truncation leaves visible banding and dithering is worth doing.
+    bool doviP7Active() const {return p7Ready_;}
     // Custom: static HDR output tuning. The curve is read by the present blit,
     // the metadata is sent to the display.
     const engine::HdrCurveSettings& hdrCurve() const {return desc_.hdrCurve;}
     const engine::HdrMetadataSettings& hdrMetadata() const {return desc_.hdrMetadata;}
+    // Custom: whether the present blit follows the Dolby Vision level 1.
+    bool doviFollow() const {return desc_.doviFollow;}
+    bool doviFollowAverage() const {return desc_.doviFollowAverage;}
+    // Custom (P5): the enhancement layer that arrived with the frame in flight,
+    // null when this frame has none (the reconstruction then uses zero residual).
+    const AVFrame* doviElFrame() const {return doviElFrame_;}
     // Colour description of the frame in flight, so the display metadata can fall
     // back to the source's own MaxCLL / MaxFALL / mastering peak.
     const pipeline::ColorDescription& sourceColor() const {return lastSourceColor_;}
+    // Custom (P5): borrowed EL frame of the input in flight (see doviElFrame()).
+    const AVFrame* doviElFrame_ = nullptr;
+    // Custom (P5): profile 7 enhancement layer textures, uploaded per frame when
+    // the reconstruction parameters for that frame are usable. The layer is
+    // 4:2:0 10-bit, so luma and chroma are separate planes: a 16-bit single
+    // channel texture at full size and a two-channel one at half size.
+    ComPtr<ID3D12Resource> elLumaTexture_, elLumaUpload_;
+    ComPtr<ID3D12Resource> elChromaTexture_, elChromaUpload_;
+    // Custom (P7): MMR mapping coefficients, 18 float4s in a 1-pixel-high
+    // texture (t14). The pass' constant buffer is full, and this changes at most
+    // once per shot, but it is small enough to refresh every composited frame.
+    ComPtr<ID3D12Resource> elCurveTexture_, elCurveUpload_;
+    uint32_t elLumaW_ = 0, elLumaH_ = 0;
+    uint32_t elChromaW_ = 0, elChromaH_ = 0;
+    bool p7Ready_ = false;
+    float p7Params_[28] = {};
+    float p7Curve_[kDoviP7Components][kDoviP7CurveVec4][4] = {};
+    bool uploadElLuma(ID3D12GraphicsCommandList* list, const AVFrame* frame);
+    bool uploadElChroma(ID3D12GraphicsCommandList* list, const AVFrame* frame);
+    bool uploadElCurve(ID3D12GraphicsCommandList* list);
     bool hdr10Output() const { return desc_.hdrOutput && (desc_.enableFg||desc_.hdrOutputMode==engine::HdrOutputMode::Hdr10); }
     DXGI_FORMAT outputFormat() const { return hdr10Output()?DXGI_FORMAT_R10G10B10A2_UNORM:desc_.hdrOutput?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM; }
     bool highQualityPresentation() const { return desc_.highQualityPresentation; }
+    bool finePresentationBefore41() const { return desc_.finePresentationBefore41; }
+    // Live HUD Lock: 0 off, 1 running, 2 asked for but its passes could not be created,
+    // 3 asked for with a frame generation that presents on its own (XeSS) or none.
     bool xessEnabled() const { return desc_.enableFg && !desc_.noFeatures && !desc_.stillImage && desc_.frameGenerationBackend==engine::FrameGenerationBackend::XeSS; }
     bool fsrEnabled() const { return desc_.enableFg && !desc_.noFeatures && !desc_.stillImage && engine::fsrFrameGeneration(desc_.frameGenerationBackend); }
     bool fsrActive() const;
     bool amfFrcEnabled() const { return desc_.enableFg && !desc_.noFeatures && !desc_.stillImage && desc_.frameGenerationBackend==engine::FrameGenerationBackend::AmdFrc; }
     bool pushFlowEnabled() const { return desc_.enableFg && !desc_.noFeatures && !desc_.stillImage && desc_.frameGenerationBackend==engine::FrameGenerationBackend::PushFlow; }
     bool pushFlowActive() const;
+    // PushFlow 2's Predict is in use: batches hold the real frame first and forecasts after it, so the
+    // real frame needs no frame interval of delay before it is shown.
+    bool pushFlowPredicting() const;
+    // Predict steps aside for the pairs that follow (in-between frames again) until this is taken back:
+    // the quality test and the optimiser measure in-between frames. Nothing is rebuilt.
+    void setPushFlowPredictPaused(bool paused) { pushFlowPredictPaused_ = paused; }
+    // PushFlow 2's Dual acts: Predict is in use at 2X and Dual is asked for.
+    bool pushFlowDualActive() const;
     // PushFlow summary for the live stats: "fp32"/"fp16", rebuild, inference p50/p95 ms (0 when not running).
-    struct PushFlowSummary { std::string precision; bool rebuild = false; double p50Ms = 0, p95Ms = 0; };
+    // motionWidth / motionHeight: the size the network works the motion out at (0 while PushFlow is not running).
+    // encoderCache: "" not asked for, "on", or why it is not used (PushFlowBackend.h Status::splitState).
+    struct PushFlowSummary { std::string precision; bool rebuild = false; double p50Ms = 0, p95Ms = 0; uint32_t motionWidth = 0, motionHeight = 0;
+                             std::string encoderCache; uint64_t encoderRuns = 0, featuresKept = 0, featuresMade = 0; double wholeMs = 0, splitMs = 0, splitCheckDb = 0;
+                             // guard: "" not asked for, "on", or why not; frames it judged, mended in places, held whole.
+                             std::string guard; uint64_t guardFrames = 0, guardMended = 0, guardHeld = 0;
+                             // predict: "" not asked for, "on", or why not; forecast frames made, and of the pixels
+                             // counted in them how many the motion would move and how many of those were held.
+                             std::string predict; uint64_t predictFrames = 0, predictCounted = 0, predictMoving = 0, predictHeld = 0;
+                             // dual: "" not asked for, "on", "needs-predict" (Predict is not in use), "needs-2x".
+                             std::string dual;
+                             // PushFlow 2's Memory (a measurement): pairs measured, and how far apart two real frames
+                             // are where the motion joins them (0..255, averaged over pairs).
+                             uint64_t motionPairs = 0; float alignedApart = 0; };
     PushFlowSummary pushFlowSummary() const;
     bool amfFrcActive() const;
     const char* fsrProviderVersion() const;
+    // PushFPS 4.2.1: the FSR upscaler's own version name (AMD's, e.g. "4.1.1"), "" while FSR does not upscale.
+    const char* fsrSrProviderVersion() const;
     // XeSS generates in the present sink; FSR and DLSSG generate in the graph.
     // All backends consume the same guidance motion texture.
     bool presentSinkFg() const { return xessEnabled(); }
     // PushFPS Live HUD Lock as it actually runs: 0 not asked for, 1 running, 2 asked for but its pass
     // could not be created (frame generation runs without it), 3 asked for but this frame generation
     // has no graph frames to lock (off, or XeSS generating inside its presenter).
-    int hudLockState() const { if(!desc_.hudLock)return 0; if(hudLock_)return 1; if(!fgEnabled_||presentSinkFg())return 3; return 2; }
+    int hudLockState() const { if(!desc_.hudLock)return 0; if(hudLock_&&hudLock_->lockActive())return 1; if(!fgEnabled_||presentSinkFg())return 3; return 2; }
+    // The still rule the same way: 0 not asked for, 1 running, 2 could not start, 3 nothing for it to do
+    // (no frame generation in the graph, or a method that presents its own frames).
+    // PushFPS Crosshair Hold: 0 not asked, 1 running, 2 asked but the pass could not be made, 3 not with this method or without frame generation.
+    int crosshairHoldState() const { if(!pipeline::overlay::wanted())return 0; if(overlay_)return 1; if(!desc_.crosshairHold||!fgEnabled_||presentSinkFg())return 3; return 2; }
+    // How many pixels of its zone Crosshair Hold held in the frame it sampled last (0 = nothing found there), and
+    // how many real frames it has seen: a pass that runs and sees frames but holds nothing has found no crosshair.
+    // (Asking counts the sample taken last, if the card has written it; nothing waits.)
+    unsigned crosshairHoldPixels() { if(!overlay_)return 0u; overlay_->harvest(); return overlay_->maskedPixels(); }
+    uint64_t crosshairHoldFrames() const { return overlay_?overlay_->realFrames():0ull; }
+    // PushFPS Subtitle Hold, as Crosshair Hold: 0 not asked, 1 running, 2 could not be made, 3 not with this method.
+    int subtitleHoldState() const { if(!pipeline::overlay::subtitlesWanted())return 0; if(subtitles_)return 1; if(!desc_.subtitleHold||!fgEnabled_||presentSinkFg())return 3; return 2; }
+    unsigned subtitleHoldPixels() { if(!subtitles_)return 0u; subtitles_->harvest(); return subtitles_->maskedPixels(); }
+    int hudStillState() const { if(!desc_.hudStill)return 0; if(hudLock_&&hudLock_->stillActive())return 1; if(!fgEnabled_||presentSinkFg())return 3; return 2; }
     // AMD FSR upscaling replaces the SR stage; it is a FidelityFX effect, not
     // an NGX feature, so it also works on non-NVIDIA adapters.
     // Double SR may run FSR in either pass; each pass is its own FidelityFX context.
@@ -920,6 +1020,14 @@ private:
     // pixels (first result), a second FSR pass in its render pixels (SR input).
     ComPtr<ID3D12Resource> firstSrFlow_,secondSrFlow_;
     UINT firstSrFlowSet()const{return 3+UINT(nrInstances_.size());}
+    // The extent firstSrFlow_ is made at: a first DLSS pass of double SR takes
+    // motion in its output pixels; FSR reading the source (single FSR, or the
+    // first pass of double SR) takes it in source pixels, so flow worked out at
+    // another size is resized for it. Empty = no such texture.
+    Extent firstSrFlowExtent()const;
+    // Motion for an FSR pass that reads the source: the flow itself when it is
+    // the source's size, the resized copy otherwise, null without flow.
+    ID3D12Resource* fsrSourceMotion(bool haveFlow)const;
     UINT secondSrFlowSet()const{return 4+UINT(nrInstances_.size());}
     UINT dlaaFlowSet(UINT index)const{return secondSrFlowSet()+1+index;}
     ComPtr<ID3D12Resource> videoHdrInput_,videoHdrOutput_;
@@ -1162,11 +1270,19 @@ private:
     std::unique_ptr<gfx::FsrFgPresenter> fsrFgBackend_;
     std::unique_ptr<gfx::AmfFrcBackend> amfFrc_;
     std::unique_ptr<pushflow::PushFlowBackend> pushFlow_;
+    bool pushFlowPredictPaused_=false;
     std::unique_ptr<gfx::FsrSrBackend> fsrSrBackend_;
     std::unique_ptr<NisPass> nisPass_;  // PushFPS: NVIDIA Image Scaling SR
     std::unique_ptr<PushHudLock> hudLock_;  // PushFPS: Live HUD Lock
+    std::unique_ptr<PushOverlayPass> overlay_;  // PushFPS: Crosshair Hold
+    std::unique_ptr<PushOverlayPass> subtitles_; // PushFPS: Subtitle Hold (fills overlay_'s input when both run)
     bool initHudLock();
     void composeHudLock(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned heldParity);
+    // PushFPS Crosshair Hold: the frame a method is given for real frame `parity` (the real frame itself without the pass).
+    bool initOverlay();
+    bool initCrosshairPass();
+    ID3D12Resource* fgInput(unsigned parity) const;
+    void composeOverlay(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned parity,float t);
     // Double SR first passes on DLSS SR / FSR (the final pass keeps the members above).
     std::unique_ptr<ngx::DlssSrBackend> firstDlssSrBackend_;
     std::unique_ptr<gfx::FsrSrBackend> firstFsrSrBackend_;
@@ -1184,6 +1300,8 @@ private:
     uint32_t dlssgLiteState_ = 0;
     std::wstring dlssgDirectory_;
     uint32_t nrSeh_ = 0;
+    // Init1Ext succeeded: Shutdown1 is owed before the snippet DLL is unloaded.
+    bool nrSnippetInitialized_ = false;
     bool fgCapsAvailable_ = false;
     int fgMultiFrameMax_ = 0;
 

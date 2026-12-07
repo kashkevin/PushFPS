@@ -11,6 +11,7 @@
 // window to match. That keeps the layout in QML (where it belongs) and the
 // pixels in D3D12 (where the latency budget lives).
 #include <QApplication>
+#include <QUrlQuery>
 #include <QProcess>
 #include <QIcon>
 #include <QImage>
@@ -38,6 +39,7 @@
 #include <QStandardPaths>
 
 #include <windows.h>
+#include <cstdio>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <dbghelp.h>
@@ -61,9 +63,12 @@
 #include "veyra/ui/InterfaceRenderer.h"
 #include "veyra/ui/QmlDataDirectory.h"
 #include "veyra/ui/QmlDiskCache.h"
+#include "veyra/ui/PlaybackServer.h"   // Custom: local HTTP endpoint for the browser extension
 #include "veyra/ui/QmlPlayerBridge.h"
+#include "../../src/ui/WinCaptionReader.h"
 #include "veyra/ui/StartupMusic.h"
 #include "veyra/ui/ThumbnailProvider.h"
+#include "veyra/ui/PushSourceImageProvider.h"
 
 using namespace veyra;
 
@@ -433,7 +438,7 @@ LONG WINAPI crashFilter(EXCEPTION_POINTERS* info) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
     wchar_t name[96]{};
-    swprintf_s(name, L"veyra-crash-%04u%02u%02u-%02u%02u%02u-%lu.dmp", unsigned(st.wYear), unsigned(st.wMonth),
+    swprintf_s(name, L"pushfps-crash-%04u%02u%02u-%02u%02u%02u-%lu.dmp", unsigned(st.wYear), unsigned(st.wMonth),
                unsigned(st.wDay), unsigned(st.wHour), unsigned(st.wMinute), unsigned(st.wSecond), GetCurrentProcessId());
     const std::wstring path = (std::filesystem::path(g_crashDumpDirectory) / name).wstring();
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -449,21 +454,73 @@ LONG WINAPI crashFilter(EXCEPTION_POINTERS* info) {
     }
     // What crashed and which known-risky injected components were loaded, for the next
     // start to explain (QmlPlayerBridge reads and deletes it).
+    // PushFPS (3.2.2): a third line for the crash notice at the next start (engine/PushCrashNote.h):
+    // the exception code, the offset inside the module, the crash file's name and the time.
+    wchar_t detail[192]{};
+    swprintf_s(detail, L"code=0x%08X offset=0x%llX dump=%s time=%04u-%02u-%02u %02u:%02u", unsigned(code),
+               static_cast<unsigned long long>(module ? address - reinterpret_cast<uintptr_t>(module) : uintptr_t(0)), name,
+               unsigned(st.wYear), unsigned(st.wMonth), unsigned(st.wDay), unsigned(st.wHour), unsigned(st.wMinute));
     const std::wstring note = L"crash " + std::filesystem::path(moduleName).filename().wstring() + L"\n" +
-                              veyra::gfx::riskyInjections() + L"\n";
-    HANDLE marker = CreateFileW((std::filesystem::path(g_crashDumpDirectory) / L"veyra-last-failure.txt").c_str(),
+                              veyra::gfx::riskyInjections() + L"\n" + detail + L"\n";
+    HANDLE marker = CreateFileW((std::filesystem::path(g_crashDumpDirectory) / L"pushfps-last-failure.txt").c_str(),
                                 GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (marker != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
         WriteFile(marker, note.data(), DWORD(note.size() * sizeof(wchar_t)), &written, nullptr);
         CloseHandle(marker);
     }
+    // PushFPS: the callers too, as module file name + offset (no folder, so no user name), walked from the
+    // faulting instruction's own context: the faulting module alone often only says "the graphics driver",
+    // and the frames above it say which part of PushFPS called in. x64 only; nothing is allocated. Last, after
+    // the dump and the note are written: a broken stack must not cost them.
+#if defined(_M_X64)
+    if (info && info->ContextRecord) {
+        CONTEXT context = *info->ContextRecord;
+        char trace[1536]{};
+        size_t used = 0;
+        for (int depth = 0; depth < 24 && context.Rip; ++depth) {
+            HMODULE frameModule = nullptr;
+            wchar_t framePath[MAX_PATH]{};
+            const auto rip = uintptr_t(context.Rip);
+            const bool named = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                                  reinterpret_cast<LPCWSTR>(rip), &frameModule) && frameModule &&
+                GetModuleFileNameW(frameModule, framePath, MAX_PATH);
+            const wchar_t* file = framePath;
+            for (const wchar_t* c = framePath; *c; ++c) if (*c == L'\\' || *c == L'/') file = c + 1;
+            char narrow[96]{};
+            if (named) WideCharToMultiByte(CP_UTF8, 0, file, -1, narrow, int(sizeof(narrow)) - 1, nullptr, nullptr);
+            const int wrote = named
+                ? std::snprintf(trace + used, sizeof(trace) - used, "%s%s+0x%llX", used ? " " : "", narrow,
+                                static_cast<unsigned long long>(rip - reinterpret_cast<uintptr_t>(frameModule)))
+                : std::snprintf(trace + used, sizeof(trace) - used, "%s0x%llX", used ? " " : "", static_cast<unsigned long long>(rip));
+            if (wrote <= 0 || size_t(wrote) >= sizeof(trace) - used) break;
+            used += size_t(wrote);
+            DWORD64 imageBase = 0;
+            const auto* function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+            if (!function) {
+                // A leaf function: the return address is on top of the stack.
+                if (!context.Rsp) break;
+                context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+                context.Rsp += 8;
+            } else {
+                void* handlerData = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, const_cast<PRUNTIME_FUNCTION>(function), &context,
+                                 &handlerData, &establisher, nullptr);
+            }
+        }
+        if (used) veyra::log::error("crash", std::string("callers: ") + trace);
+    }
+#endif
     veyra::Logger::instance().flush();
     return EXCEPTION_CONTINUE_SEARCH;
 }
 } // namespace
 
 static int runApplication(int argc, char** argv, QString& restartProgram, QStringList& restartArgs) {
+    // Upstream's portable launcher and its updater are not part of PushFPS (its signed installer updates in
+    // place, ui/UpdateVerify.h), so there is no update probe run; the name stays for the code it guards.
+    const bool updateProbe = false;
     // ExportJobManager relaunches the owning executable with an inherited mapping.
     // Dispatch before Qt or the video HWND exists, as the Win32 shell does.
     if (argc > 1 && std::strcmp(argv[1], "--export-worker") == 0) {
@@ -484,8 +541,24 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     const auto overrideLength = GetEnvironmentVariableW(L"VEYRA_LOG_FILE", logOverride, 32768);
     auto logPath = overrideLength > 0 && overrideLength < 32768
                        ? std::filesystem::path(logOverride)
-                       : veyra::runtime::logsDirectory() / L"veyra-qml.log";
-    // Bounded: earlier sessions move to veyra-qml.old.log once this file passes
+                       : veyra::runtime::logsDirectory() / L"pushfps-qml.log";
+    // PushFPS 4.0: what stands in the log folder carries the program's own name (the owner's decision,
+    // 20 November 2026): pushfps-qml.log, pushfps-last-failure.txt, pushfps-last-session.txt,
+    // pushfps-crash-*.dmp, pushfps-hang-*.dmp. Until then they were named veyra-*. What the last version
+    // left behind is taken over once, before anything is written, so the log goes on in one file and a
+    // crash in that version's last session is still reported. A file that cannot be moved (another copy
+    // of the program has it open) stays where it is; nothing depends on it.
+    if (!(overrideLength > 0 && overrideLength < 32768)) {
+        const auto folder = logPath.parent_path();
+        for (const auto& [before, now] : {std::pair{L"veyra-qml.log", L"pushfps-qml.log"}, std::pair{L"veyra-qml.old.log", L"pushfps-qml.old.log"},
+                                          std::pair{L"veyra-last-failure.txt", L"pushfps-last-failure.txt"},
+                                          std::pair{L"veyra-last-session.txt", L"pushfps-last-session.txt"}}) {
+            std::error_code ignored;
+            if (std::filesystem::exists(folder / before, ignored) && !std::filesystem::exists(folder / now, ignored))
+                std::filesystem::rename(folder / before, folder / now, ignored);
+        }
+    }
+    // Bounded: earlier sessions move to pushfps-qml.old.log once this file passes
     // 16 MB at start, and a session that alone reaches 64 MB (about five hours of
     // capture) continues in a fresh file (audit 2026-10-15 B3).
     uint64_t rotateAtStart = 16ull << 20, rotateWhileRunning = 64ull << 20;
@@ -497,7 +570,7 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
         veyra::log::warn("log", "asynchronous output unavailable; using synchronous logging");
     veyra::Logger::instance().setRotation(rotateAtStart, rotateWhileRunning);
     if (!veyra::Logger::instance().openFile(logPath.wstring(), true)) {
-        logPath = logPath.parent_path() / (L"veyra-qml-" + std::to_wstring(GetCurrentProcessId()) + L".log");
+        logPath = logPath.parent_path() / (L"pushfps-qml-" + std::to_wstring(GetCurrentProcessId()) + L".log");
         (void)veyra::Logger::instance().openFile(logPath.wstring(), true);
     }
     g_crashDumpDirectory = logPath.parent_path().wstring();
@@ -515,7 +588,7 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     {
         int count = 0;
         LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &count);
-        std::filesystem::path dir = veyra::runtime::localDataDirectory() / L"user-data-2.0.0";
+        std::filesystem::path dir = veyra::runtime::userDataDirectory() / L"user-data-2.0.0";
         bool obsGameCaptureArg = false;
         for (int i = 1; args && i < count; ++i) {
             if (std::wstring(args[i]) == L"--data-dir" && i + 1 < count) dir = args[++i];
@@ -698,8 +771,8 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     // Keep 2.0.0 settings separate from 1.4.4 so the old executable remains a
     // working rollback. An explicit data directory is for isolated runs and is
     // never populated from the user's old settings.
-    std::filesystem::path dataDirectory = veyra::runtime::localDataDirectory() / L"user-data-2.0.0";
-    std::filesystem::path legacyDirectory = veyra::runtime::localDataDirectory();
+    std::filesystem::path dataDirectory = veyra::runtime::userDataDirectory() / L"user-data-2.0.0";
+    std::filesystem::path legacyDirectory = veyra::runtime::userDataDirectory();
     bool explicitDataDirectory = false;
     {
         const QStringList early = QCoreApplication::arguments();
@@ -712,6 +785,12 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
         const auto importAt = early.indexOf(QStringLiteral("--import-1.4.4-data"));
         if (importAt > 0 && importAt + 1 < early.size())
             legacyDirectory = std::filesystem::path(early.at(importAt + 1).toStdWString());
+        // PushFPS: `--safe-mode` keeps every PushFlow 2 experiment off for this run (pushflow/PushFlow2.h).
+        // Nothing saved is changed: started without it, PushFPS is as it was left.
+        if (early.contains(QStringLiteral("--safe-mode"))) {
+            SetEnvironmentVariableW(L"VEYRA_PUSHFLOW2_OFF", L"1");
+            veyra::log::info("app", "safe mode: the PushFlow 2 experiments stay off for this run");
+        }
     }
     if (!explicitDataDirectory) {
         const auto migration = ui::prepareQmlDataDirectory(legacyDirectory, dataDirectory);
@@ -722,8 +801,36 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
         veyra::log::info("app", std::format("2.0.0 data directory ready; copied {} legacy files",
                                              migration.copied));
     }
+    // Custom (Chrome bridge): veyra://play?url=... — the URL protocol the
+    // extension falls back to when the player is not running. Parsed here because
+    // the bridge below consumes it; the handler is installed by install-protocol.cmd.
+    QString protocolUrl;
+    for (const QString& a : QCoreApplication::arguments()) {
+        if (!a.startsWith(QStringLiteral("veyra://"), Qt::CaseInsensitive)) continue;
+        const QUrlQuery query(QUrl(a).query());
+        protocolUrl = query.queryItemValue(QStringLiteral("url"), QUrl::FullyDecoded);
+        break;
+    }
     ui::QmlPlayerBridge bridge(controller, dataDirectory);
     bridge.attachVideoWindow(reinterpret_cast<qulonglong>(g_video));
+
+    // Custom (Chrome bridge): local HTTP endpoint the browser extension posts to.
+    // 127.0.0.1 only; port 18765 is fixed so the extension can find it without
+    // reading anything off disk (a browser cannot open local files).
+    ui::PlaybackServer playbackServer([&bridge](const QString& url){
+        bridge.bringToFront();bridge.openNetworkAddress(url);
+    });
+    // PushFPS: the browser bridge listens only when asked for (preference pushBrowserBridge, off unless set):
+    // no PushFPS browser extension exists, and a port nobody uses is not opened.
+    if (!updateProbe && bridge.preferences().value(QStringLiteral("pushBrowserBridge")).toBool()) playbackServer.listen(18765);
+    if (!protocolUrl.isEmpty()) {
+        veyra::log::info("playback-server", std::format("protocol request: host={}",
+                                                         QUrl(protocolUrl).host().toStdString()));
+        QTimer::singleShot(1500, &bridge, [&bridge, url = protocolUrl] {
+            bridge.bringToFront();
+            bridge.openNetworkAddress(url);
+        });
+    }
 
     // Qt reports QML failures through its own message handler. Routing them to
     // the log is the difference between "it did not load" and why.
@@ -767,7 +874,8 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
 
     // The 日落 startup music (StartupMusic.h): the user's file next to the program, if any.
     // Declared before the engine, so it outlives every QML reference to it.
-    ui::StartupMusic startupMusic(QCoreApplication::applicationDirPath() + QStringLiteral("/media/startup-music.mp3"));
+    ui::StartupMusic startupMusic(updateProbe ? QString{} :
+        QCoreApplication::applicationDirPath() + QStringLiteral("/media/startup-music.mp3"));
     QObject::connect(&bridge, &ui::QmlPlayerBridge::mediaOpenRequested, &startupMusic, &ui::StartupMusic::pause);
     QObject::connect(&bridge, &ui::QmlPlayerBridge::preferencesChanged, &startupMusic, [&] {
         if (bridge.preferences().value(QStringLiteral("introMusic")).isValid()
@@ -777,6 +885,8 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     engine.rootContext()->setContextProperty(QStringLiteral("vySoftwareUi"), softwareUi);
     auto* thumbnails = new ui::ThumbnailProvider;
     engine.addImageProvider(QStringLiteral("veyra-thumb"), thumbnails);
+    // PushFPS streaming mode: a scene source's newest frame (the engine owns the provider).
+    engine.addImageProvider(QStringLiteral("push-source"), new ui::PushSourceImageProvider);
     QObject::connect(&bridge, &ui::QmlPlayerBridge::thumbnailSourceChanged, &app,
                      [thumbnails](const QString& path) { thumbnails->setSource(path); });
     engine.addImportPath(QCoreApplication::applicationDirPath() + "/qml");
@@ -799,7 +909,7 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     //   --aspect <ratio>        cinema aspect, overriding the source's own
     //   --menu <source|preset>  professional-page popover menu open
     //   --dock-pinned           dock open and held open
-    //   --theme <default|black|light>  PushFPS appearance for this run (not saved)
+    //   --theme <default|black|light|midnight|plum|forest|contrast>  PushFPS appearance for this run (not saved)
     //   --lang <code>           interface language, written to that run's preferences (use with --data-dir)
     //   --pref <key=value>      a preference for that run (repeatable; true/false/numbers/text, use with --data-dir)
     //   --tip <page>            the dock button's tooltip for that page shown (review)
@@ -810,6 +920,7 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     //   --full-bar <shown|hidden>  fullscreen with the control window held shown / hidden
     //   --full-debug            log every pointer movement the fullscreen controls see
     //   --data-dir <path>       presets and session history from that folder (read before the bridge exists)
+    //   --safe-mode             PushFPS: every PushFlow 2 experiment off for this run, nothing saved changed
     //   --import-1.4.4-data <path>  read-only legacy settings source for first 2.0.0 launch
     //   --motion-probe <name>   dock | page | switch | seg | menu: start that motion, log its value per frame
     //   --exit-after <ms>       quit the app by itself after N ms, so a test run ends
@@ -818,15 +929,18 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     const QStringList args = QCoreApplication::arguments();
     QString openPath;
     QVariantMap testOptions;
+    if (updateProbe) testOptions.insert(QStringLiteral("portableUpdateProbe"), true);
     if(qEnvironmentVariableIsSet("VEYRA_TEST_DISABLE_PAUSED_UI_IDLE"))
         testOptions.insert(QStringLiteral("disablePausedUiIdle"),true);
     QSize testSize;
     // --exit-after: see the switch table. 0 means "run until closed".
-    int exitAfterMs = 0;
+    int exitAfterMs = updateProbe ? 350 : 0;
     for (int i = 1; i < args.size(); ++i) {
         const QString& a = args.at(i);
         const bool hasValue = i + 1 < args.size();
-        if (a == QLatin1String("--page") && hasValue) {
+        if (a == QLatin1String("--portable-update-probe") && hasValue) {
+            ++i;
+        } else if (a == QLatin1String("--page") && hasValue) {
             bridge.setInitialPage(args.at(++i));
         } else if (a == QLatin1String("--tab") && hasValue) {
             testOptions.insert(QStringLiteral("tab"), args.at(++i));
@@ -836,6 +950,9 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
             testOptions.insert(QStringLiteral("menu"), args.at(++i));
         } else if (a == QLatin1String("--aspect") && hasValue) {
             testOptions.insert(QStringLiteral("aspect"), args.at(++i).toDouble());
+        } else if (a == QLatin1String("--compare") && hasValue) {
+            // PushFPS (screenshots): the live split comparison, with the split at this share of the window's width.
+            testOptions.insert(QStringLiteral("compare"), qBound(0.0, args.at(++i).toDouble(), 1.0));
         } else if (a == QLatin1String("--tip") && hasValue) {
             testOptions.insert(QStringLiteral("tip"), args.at(++i));
         } else if (a == QLatin1String("--export-out") && hasValue) {
@@ -884,6 +1001,9 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
         } else if (a == QLatin1String("--intro-at") && hasValue) {
             // PushFPS screenshots: the startup intro held at this moment (milliseconds).
             testOptions.insert(QStringLiteral("introAt"), args.at(++i).toDouble());
+        } else if (a == QLatin1String("--tour") && hasValue) {
+            // PushFPS screenshots: the first-run tour open at this step (counted from 0).
+            testOptions.insert(QStringLiteral("tour"), args.at(++i).toInt());
         } else if (a == QLatin1String("--no-update-check")) {
             // PushFPS screenshots: no "new version" banner over the picture of a test build.
             testOptions.insert(QStringLiteral("noUpdateCheck"), true);
@@ -897,6 +1017,52 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
                 QUnifiedTimer::instance()->setSlowdownFactor(factor);
                 testOptions.insert(QStringLiteral("slowAnimations"), factor);
             }
+        } else if (a == QLatin1String("--output-cap") && hasValue) {
+            // Test switch: set the output cap so the automatic multiplier has a target.
+            // `<fps>` = custom cap, `display` = follow the monitor, `off` = disabled.
+            const QString cap = args.at(++i);
+            QTimer::singleShot(0, &bridge, [&bridge, cap] {
+                if (cap == QLatin1String("off")) bridge.setOutputRateMode(0);
+                else if (cap == QLatin1String("display")) bridge.setOutputRateMode(1);
+                else { bridge.setOutputRateMode(2); bridge.setOutputCustomFps(cap.toDouble()); }
+                veyra::log::info("qml-test", std::format("output cap: {}", cap.toStdString()));
+            });
+        } else if (a == QLatin1String("--fg-auto")) {
+            // Test switch: turn the automatic multiplier on (or off with `--fg-auto off`).
+            // Same entry point the 自动选择倍率 switch uses, so the decision path is real.
+            bool on = true;
+            if (hasValue && args.at(i + 1) == QLatin1String("off")) { on = false; ++i; }
+            QTimer::singleShot(0, &bridge, [&bridge, on] { bridge.setFgAutoMultiplier(on); });
+        } else if (a == QLatin1String("--fg-auto-toggle") && hasValue) {
+            // Test switch: after N ms pick a manual multiplier, then switch the automatic
+            // selection back on `back-ms` later. Reproduces 「开→手动→开」without clicking.
+            // Format: --fg-auto-toggle <set-ms> <manual> <back-ms>
+            const int setMs = args.at(++i).toInt();
+            int manual = 4;
+            int backMs = 0;
+            if (i + 1 < args.size()) manual = args.at(++i).toInt();
+            if (i + 1 < args.size()) backMs = args.at(++i).toInt();
+            QTimer::singleShot(setMs, &bridge, [&bridge, manual] {
+                veyra::log::info("qml-test", std::format("fg-auto-toggle: manual {}X", manual));
+                bridge.setFgMultiplier(manual);
+            });
+            if (backMs > 0) {
+                QTimer::singleShot(setMs + backMs, &bridge, [&bridge] {
+                    veyra::log::info("qml-test", "fg-auto-toggle: back to automatic");
+                    bridge.setFgAutoMultiplier(true);
+                });
+            }
+        } else if (a == QLatin1String("--pref-at") && hasValue) {
+            // Test switch: set a preference N ms in, exactly as the settings page would,
+            // so live-update paths can be checked without clicking.
+            // Format: --pref-at <ms> <key> <value>
+            const int atMs = args.at(++i).toInt();
+            const QString pkey = args.at(++i);
+            const QString pval = i + 1 < args.size() ? args.at(++i) : QString();
+            QTimer::singleShot(atMs, &bridge, [&bridge, pkey, pval] {
+                veyra::log::info("qml-test", std::format("pref-at {}={}", pkey.toStdString(), pval.toStdString()));
+                bridge.setPreference(pkey, pval);
+            });
         } else if (!a.startsWith(QLatin1Char('-'))) {
             openPath = a;
         }
@@ -907,9 +1073,13 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
                                             testSize.width(), testSize.height()));
     veyra::log::info("qml-window", std::format("probe mode={}", videoProbeName()));
     engine.rootContext()->setContextProperty(QStringLiteral("vyTest"), testOptions);
-    if (!openPath.isEmpty()) {
+    if (openPath.startsWith(QLatin1String("frameinput:"))) {
+        // PushFPS: "frameinput:<channel>" opens a Frame Input channel (docs/FRAME-INPUT-API.md), so a
+        // sending app, or a test, can start PushFPS on its own picture.
+        QTimer::singleShot(600, &bridge, [&bridge, openPath] { bridge.pushStartFrameInput(openPath.mid(11)); });
+    } else if (!openPath.isEmpty()) {
         QTimer::singleShot(600, &bridge, [&bridge, openPath] { bridge.openPath(openPath); });
-    } else {
+    } else if (!updateProbe) {
         QTimer::singleShot(600, &bridge, [&bridge] { bridge.autoResumeLastSource(); });
     }
 
@@ -981,9 +1151,10 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
     if (exitAfterMs > 0) {
         // Self-terminating test run: the same teardown path as a user closing the
         // window, so the log a harness reads is complete either way.
-        QTimer::singleShot(exitAfterMs, &app, [window] {
+        QTimer::singleShot(exitAfterMs, &app, [window, updateProbe] {
             veyra::log::info("qml", "exit-after elapsed: closing the window");
-            window->close();
+            if (updateProbe) QCoreApplication::quit();
+            else window->close();
         });
     }
 
@@ -1188,6 +1359,8 @@ static int runApplication(int argc, char** argv, QString& restartProgram, QStrin
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--read-live-captions") == 0)
+        return veyra::ui::runLiveCaptionReader();
     // A child for the AMD HIP self-test (AmdHipPreflight.h): no Qt, no window and
     // no player state, only the HIP calls and their result lines on the pipe.
     if (argc >= 2 && std::strcmp(argv[1], "--amd-hip-preflight") == 0) {
@@ -1205,7 +1378,7 @@ int main(int argc, char** argv) {
     QString program;
     QStringList arguments;
     const int result = runApplication(argc, argv, program, arguments);
-    if (result != 42) return result;
+    if (result != 42 || program.isEmpty()) return result;
     // Player, QML engine and QApplication have all been destroyed.
     if (QProcess::startDetached(program, arguments)) return 0;
     MessageBoxW(nullptr, L"设置已保存，但自动重启失败。请重新打开软件。\nSettings saved. Automatic restart failed; please reopen PushFPS.",

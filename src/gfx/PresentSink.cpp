@@ -36,6 +36,9 @@ PresentSink::DisplayPeakInfo peakOf(const DXGI_OUTPUT_DESC1& desc){
         ?unsigned(std::lround(std::min(desc.MaxFullFrameLuminance,10000.0f))):0;
     info.minNits=std::isfinite(desc.MinLuminance)&&desc.MinLuminance>=0?desc.MinLuminance:0;
     info.valid=info.peakNits>0;
+    // PushFPS: judged from the numbers as the driver gave them, before any rounding.
+    info.trust=info.valid?judgeDisplayPeak(desc.MaxLuminance,desc.MaxFullFrameLuminance,desc.MinLuminance):DisplayPeakTrust::Unknown;
+    info.plausible=info.trust==DisplayPeakTrust::Trusted;
     return info;
 }
 }
@@ -447,7 +450,13 @@ PresentSink::FrameStatisticsDelta PresentSink::sampleFrameStatistics(){
     // DXGI_ERROR_FRAME_STATISTICS_DISJOINT: mode change or first frames; a
     // proxy swapchain may also refuse the query. Restart the baseline.
     if(FAILED(delta.result)){frameStatisticsBaseValid_=false;return delta;}
-    if(frameStatisticsBaseValid_){
+    // A counter that went back (DXGI starts its statistics again when the way the window is shown changes)
+    // gives no delta: the UINT subtraction made one of about 4.29 billion in the log (issue 30). That sample
+    // only becomes the new baseline.
+    const bool forward=stats.PresentCount>=frameStatisticsBaseDisplayed_
+        &&stats.PresentRefreshCount>=frameStatisticsBasePresentRefresh_
+        &&stats.SyncRefreshCount>=frameStatisticsBaseSyncRefresh_;
+    if(frameStatisticsBaseValid_&&forward){
         delta.supported=true;
         delta.presents=presentCount_-frameStatisticsBasePresents_;
         // PresentCount is the one that counts frames the display actually

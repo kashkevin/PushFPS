@@ -37,13 +37,19 @@ namespace veyra::engine {
 
 struct RecordingSettings {
     std::wstring directory;      // output folder (created when missing)
+    // PushFPS: put behind the time in the file's name. The vertical copy, which starts in the same
+    // second as the recording it accompanies, is "-vertical"; without it both would take one name.
+    std::wstring nameSuffix;
     uint32_t bitrateMbps=0;      // 0: automatic from the picture size and frame rate
     uint32_t bitrateKbps=0;      // PushFPS output presets: the same in kbps (wins when set)
+    // PushFPS record dialog: the share of the automatic rate, in percent (PushRecordQuality.h; 100 is
+    // the standard and what every recording had before 4.0). Only while the rate is automatic.
+    uint32_t bitrateScalePercent=100;
     // PushFPS outputs and canvas (PushCanvas.h): the size this output is encoded at (0 x 0: the
     // presented picture's), where the game picture sits on it, and new files every N minutes.
     uint32_t outputWidth=0,outputHeight=0;
     PushCanvas canvas;
-    uint32_t splitMinutes=0;     // recordings only; 0: one file
+    uint32_t splitMinutes=0;     // recordings only; 0: one file. A part ends at the first keyframe from this long on
     bool hevc=false;             // H.264 unless chosen; HDR always records HEVC 10-bit
     uint32_t fpsLimit=0;         // 0: every presented frame
     bool audio=true;             // record the sound the player plays
@@ -66,8 +72,24 @@ struct RecordingSettings {
     // PushFPS before/after comparison clip (RecordingCompare.h): left half the
     // console's real frames, right half every presented frame. Recordings only.
     bool compare=false;
-    CompareLayout compareLayout=CompareLayout::Split; // split picture, or both pictures side by side
+    CompareLayout compareLayout=CompareLayout::Split; // split, side by side, vertical or reveal
+    // Split and Reveal clips: the highest the clip is recorded (1080, 1440 or 2160; a larger
+    // picture is scaled down, a smaller one never enlarged). 0: automatic, at most 1440, with the
+    // standard bitrate, as every such clip was before 3.2.5. A chosen height also asks for the
+    // best-looking encode (compareClipBitrateMbps, compareClipPreset in RecordingComparePlan.h).
+    // Side by side and Vertical ignore it.
+    uint32_t compareMaxHeight=0;
+    // Every layout: the picture quality (ComparePicture in RecordingComparePlan.h). 0 standard: by
+    // bitrate, as every clip was. 1 high and 2 near lossless: a fixed quality level, whatever rate
+    // recordings are set to.
+    uint32_t comparePicture=0;
+    double compareRevealSeconds=3.0;  // Reveal: a sweep starts every so many seconds (compareRevealInterval)
     RecordingLabelRenderer compareLabels; // optional labels, called per file on the engine thread
+    // Recordings in parts by size too: 0 = no limit. A part ends at a keyframe before it would pass the
+    // size (PushRecordParts.h), and the next part starts as splitMinutes' parts do (a new file, -2, -3, ...).
+    // The parts follow each other without a gap: one encoder runs through all of them, the next part
+    // starts with the keyframe the part before it ended at, and no picture or sound is left out.
+    uint64_t splitBytes=0;
     // Instant replay recorder only.
     uint32_t replaySeconds=60;   // how much the buffer keeps
     uint64_t replayMemoryBytes=0;// memory cap; 0: an eighth of the installed memory, 512 MB to 4 GB
@@ -80,12 +102,14 @@ struct RecordingStatus {
     bool failed=false;           // the last recording stopped on an error
     bool finishing=false;        // a file is still being finished in the background
     std::wstring path;           // the file being written, or the last one finished
+    std::wstring savedPath;      // PushFPS: the last file that is finished (a part of the recording in progress, or its last file)
     std::wstring error;          // why the last recording failed
     std::wstring encoder;        // e.g. "NVIDIA NVENC H.264"
     std::wstring note;           // stop reason or a new-file note, for the interface
     uint64_t frames=0;           // frames encoded since start
     uint64_t dropped=0;          // presented frames skipped because the encoder or disk was busy
     double seconds=0;            // time since the first recorded frame
+    double fileSeconds=0;        // PushFPS clip markers: the time now in the file being written (each part of a recording starts at 0)
     uint32_t files=0;            // files this recording wrote (more than one after a size change)
     bool compare=false;          // a comparison clip
     uint64_t generatedFrames=0;  // comparison clip: generated frames recorded so far (0: both halves match)
@@ -105,7 +129,7 @@ struct RecordingStatus {
 
 // What the interface needs to say how much memory instant replay takes before it runs: the automatic
 // bitrate for a picture (the recorder's own rule) and the replay buffer's memory cap on this PC.
-uint32_t recordingAutoBitrateMbps(uint32_t width,uint32_t height,uint32_t fps,bool hevc);
+uint32_t recordingAutoBitrateMbps(uint32_t width,uint32_t height,uint32_t fps,bool hevc,uint32_t scalePercent=100);
 uint64_t replayMemoryCapBytes();
 
 class LiveRecorder final : public PresentCapture {

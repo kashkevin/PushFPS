@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 DosukaSOL and the PushFPS contributors. Part of PushFPS, a modified version of Veyra.
 // PushFlow: RIFE through ONNX Runtime + DirectML on the graph's D3D12 queue (see PushFlowBackend.h).
+#include "veyra/engine/PushResponse.h"
 #include "veyra/pushflow/PushFlowBackend.h"
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/Log.h"
@@ -83,6 +84,12 @@ const wchar_t* modelFile(uint32_t tier, bool half) {
     if (tier >= 2) return half ? L"pushflow-quality-fp16.onnx" : L"pushflow-quality.onnx";
     return half ? L"pushflow-fast-fp16.onnx" : L"pushflow-fast.onnx";
 }
+// PushFlow 2's split models of a tier: part 0 the first-frame encoder, 1 the second-frame encoder, 2 the rest.
+const wchar_t* splitFile(uint32_t tier, int part) {
+    static const wchar_t* const fast[3] = {L"pushflow-fast-enc0.onnx", L"pushflow-fast-enc1.onnx", L"pushflow-fast-body.onnx"};
+    static const wchar_t* const quality[3] = {L"pushflow-quality-enc0.onnx", L"pushflow-quality-enc1.onnx", L"pushflow-quality-body.onnx"};
+    return (tier >= 2 ? quality : fast)[std::clamp(part, 0, 2)];
+}
 std::string narrow(const std::wstring& w) { std::string s; for (wchar_t c : w) s.push_back(c < 128 ? char(c) : '?'); return s; }
 DXGI_FORMAT viewFormat(DXGI_FORMAT f) {
     switch (f) {
@@ -104,7 +111,7 @@ uint64_t gpuSlot(const pipeline::ComputePass& pass, UINT slot) {
 }
 float bits(uint32_t v) { return std::bit_cast<float>(v); }
 // Per-model facts written by prepare_runtime.py next to each model (<model>.txt: key=value lines).
-struct ModelFacts { bool known = false; bool alignCorners = true; bool maskForFirst = true; uint32_t pad = kBlock; };
+struct ModelFacts { bool known = false; bool alignCorners = true; bool maskForFirst = true; uint32_t pad = kBlock; uint32_t splitFeatures = 0; };
 ModelFacts readFacts(const fs::path& model) {
     ModelFacts f;
     std::ifstream in(fs::path(model).concat(L".txt"));
@@ -117,6 +124,8 @@ ModelFacts readFacts(const fs::path& model) {
         if (key == "mask_for_first") f.maskForFirst = value.rfind('1', 0) == 0;
         // The block size the model pads to inside; PushFlow pads to it itself so the grids match its size.
         if (key == "pad") { const int v = std::atoi(value.c_str()); if (v >= 8 && v <= 512 && (v & (v - 1)) == 0) f.pad = uint32_t(v); }
+        // The split models' feature channels per frame (prepare_runtime.py writes it only when they reproduce the model).
+        if (key == "split_features") { const int v = std::atoi(value.c_str()); if (v >= 1 && v <= 64) f.splitFeatures = uint32_t(v); }
     }
     return f;
 }
@@ -174,6 +183,41 @@ struct PushFlowBackend::Impl {
     size_t inferCount = 0, inferSamples = 0;
     bool markerArmed = false;   // crash guard file written, not yet cleared
     uint64_t fullPacks = 0, timePacks = 0;
+    // The pair the last full pack wrote (PushFlow 2's encoder cache reads them in the next inference).
+    uint64_t packedPrevious = 0, packedCurrent = 0;
+    bool packedFull = false;
+    std::atomic<uint64_t> encoderRuns{0}, featureHits{0}, featureMisses{0};
+    // PushFlow 2's Guard (shaders/PushGuard.hlsl): one pass in four stages after the picture is made, its
+    // two small buffers, the guarded picture, and the frame's totals read back a few frames later.
+    pipeline::ComputePass guardPass;
+    ComPtr<ID3D12Resource> guardTiles, guardCounts, guarded, guardReadback;
+    uint32_t guardTilesW = 0, guardTilesH = 0;
+    UINT guardRing = 0;
+    bool guardOn = false;
+    float lastTimestep = 0.5f;
+    static constexpr UINT kGuardRing = 8;
+    uint32_t* guardMapped = nullptr;
+    uint64_t guardWritten = 0;
+    std::atomic<uint64_t> guardFrames{0}, guardMended{0}, guardHeld{0}, guardTilesReplaced{0};
+    // PushFlow 2's Predict (opt-in): one compute pass in two stages (PushPredict.hlsl), the forecast
+    // picture, and its totals read back a few frames later.
+    pipeline::ComputePass predictPass;
+    ComPtr<ID3D12Resource> predictTotals, predicted, predictReadback;
+    UINT predictRing = 0;
+    bool predictOn = false;
+    static constexpr UINT kPredictRing = 8;
+    static constexpr UINT kPredictTotals = 12;   // uints a forecast's totals take (PushPredict.hlsl)
+    // PushFlow 2's Response: per ring slot, whether it is its pair's first forecast, when and over what interval.
+    bool predictSlotPair[kPredictRing] = {};
+    int64_t predictSlotHost[kPredictRing] = {};
+    double predictSlotInterval[kPredictRing] = {};
+    uint64_t fullPackCount = 0, predictMotionPack = 0;
+    std::atomic<float> lastMotionX{0}, lastMotionY{0};
+    std::atomic<float> alignedApart{0}, alignedApartNow{0};   // PushFlow 2's Memory: averaged over pairs, and the newest pair's
+    std::atomic<uint64_t> motionPairs{0};
+    uint32_t* predictMapped = nullptr;
+    uint64_t predictWritten = 0;
+    std::atomic<uint64_t> predictFrames{0}, predictCounted{0}, predictMoving{0}, predictHeld{0};
     std::chrono::steady_clock::time_point lastSummary = std::chrono::steady_clock::now();
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -212,6 +256,26 @@ struct PushFlowBackend::Impl {
     std::array<OrtValue*, 5> values{};
     std::array<void*, 5> allocations{};
     ComPtr<IDMLDevice> dmlDevice;
+    std::string inputName;                                    // the model's one input (the split models share it)
+    std::vector<std::pair<std::string, int64_t>> fixedDims;   // the free dimensions the main session was fixed to
+    // PushFlow 2, Fusion's first step (docs/PUSHFLOW2.md; scripts/pushflow/rife_graph.py split_encoder).
+    // The whole model encodes both frames every time it makes a frame. Cut in two, the second frame is
+    // encoded once when its pair arrives and its features are kept for the pair after it, where it is the
+    // first frame; every further time between the same two frames runs the rest alone. Two feature
+    // buffers change places from pair to pair. The whole model's session stays open: it is what the
+    // pictures are checked against at start, and what takes over at once if a split run fails.
+    struct Split {
+        OrtSession* encoder[2]{};        // [0] the input's first frame, [1] its second
+        OrtSession* body = nullptr;
+        OrtIoBinding* encode[2][2]{};    // [encoder][the feature buffer it writes]
+        OrtIoBinding* run[2]{};          // [the buffer that holds the FIRST frame's features]
+        ComPtr<ID3D12Resource> buffers[2];
+        void* allocations[2]{};
+        OrtValue* values[2]{};
+        uint64_t holds[2]{};             // the real frame whose features each buffer holds (0: nothing)
+        int first = 0;                   // the buffer bound as the first frame's for the pair in work
+        bool active = false;
+    } split;
     // Queued inference: ONNX Runtime records the network onto the graph's own queue and returns without
     // waiting for the GPU. The resolve list that reads the outputs is submitted after it on the same
     // queue, so the queue's order is the only synchronisation needed. Until 3.1.7 every inference
@@ -278,6 +342,18 @@ struct PushFlowBackend::Impl {
             it = pools.erase(it);
         }
     }
+    void releaseSplit() {
+        split.active = false;
+        if (!api) return;
+        for (auto& row : split.encode) for (auto*& b : row) { if (b && !sehReleaseIoBinding(api, b)) fault("ReleaseIoBinding"); b = nullptr; }
+        for (auto*& b : split.run) { if (b && !sehReleaseIoBinding(api, b)) fault("ReleaseIoBinding"); b = nullptr; }
+        for (auto*& v : split.values) { if (v && !sehReleaseValue(api, v)) fault("ReleaseValue"); v = nullptr; }
+        for (auto*& a : split.allocations) { if (dml && a && !sehFreeAllocation(dml, a)) fault("FreeGPUAllocation"); a = nullptr; }
+        for (auto*& s : split.encoder) { releaseSession(s); s = nullptr; }
+        releaseSession(split.body); split.body = nullptr;
+        for (auto& b : split.buffers) b.Reset();
+        split.holds[0] = split.holds[1] = 0;
+    }
     void releaseBinding() {
         if (!api) return;
         if (binding && !sehReleaseIoBinding(api, binding)) fault("ReleaseIoBinding");
@@ -306,6 +382,14 @@ struct PushFlowBackend::Impl {
                 if (OrtStatus* st = sehSync(api, binding, &crashed)) api->ReleaseStatus(st);
                 if (crashed) fault("SynchronizeBoundOutputs");
             }
+            // The split models' sessions the same way, each before anything of it is released.
+            for (OrtIoBinding* b : {split.encode[0][0], split.encode[1][0], split.run[0]}) {
+                if (!b || faulted || unguardedForTest()) continue;
+                bool crashed = false;
+                if (OrtStatus* st = sehSync(api, b, &crashed)) api->ReleaseStatus(st);
+                if (crashed) fault("SynchronizeBoundOutputs");
+            }
+            releaseSplit();
             if (runOptions) { api->ReleaseRunOptions(runOptions); runOptions = nullptr; }
             // Values and binding, then the allocations they wrapped, then the session (Microsoft's
             // samples free GPU allocations before the session that used them goes).
@@ -343,7 +427,7 @@ struct PushFlowBackend::Impl {
             const bool held = good && holdPool(*out);
             if (good) {
                 // False with a runtime other than the pinned one would mean it no longer hands out its
-                // pool this way: PushFlow still runs, as it did before 3.2.1.
+                // pool this way: PushFlow still runs, as it did before 3.2.2.
                 status.poolHeld = held;
                 if (!held && !unguardedForTest())
                     veyra::log::warn("pushflow", "the provider's buffer pool is not held (the ONNX Runtime in runtime\\pushflow is not the pinned 1.20.1?)");
@@ -429,6 +513,7 @@ struct PushFlowBackend::Impl {
             std::string list;
             for (auto& [n, v] : overrides) list += std::format("{}{}={}", list.empty() ? "" : ", ", n, v);
             veyra::log::info("pushflow", "fixing free dimensions: " + list);
+            fixedDims = overrides;
             releaseSession(*out); *out = nullptr;
             if (!createSession(model, q, out, overrides)) return false;
         }
@@ -450,6 +535,7 @@ struct PushFlowBackend::Impl {
         if (!ok(api->GetAllocatorWithDefaultOptions(&allocator), "allocator")) return false;
         char* name = nullptr;
         if (!ok(api->SessionGetInputName(s, 0, allocator, &name), "input name")) return false;
+        inputName = name;
         const bool inOk = ok(api->BindInput(binding, name, values[0]), "bind input");
         api->AllocatorFree(allocator, name);
         if (!inOk) return false;
@@ -527,6 +613,110 @@ struct PushFlowBackend::Impl {
         const D3D12_RANGE none{0, 0}; rb->Unmap(0, &none);
         return out;
     }
+    // --- PushFlow 2: the encoder cache (see Split above) ---------------------------------------------
+    bool makeTensorBuffer(uint64_t bytes, ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd{}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = (bytes + 255) / 256 * 256; bd.Height = 1;
+        bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&out)));
+    }
+    // One binding of a split session: the model's own input; for the rest (feat0 given) the two frames'
+    // features in and the model's own outputs into the same buffers the whole model writes; for an
+    // encoder (featOut given) its features out.
+    OrtIoBinding* makeSplitBinding(OrtSession* s, OrtValue* feat0, OrtValue* feat1, OrtValue* featOut) {
+        OrtIoBinding* b = nullptr;
+        if (!ok(api->CreateIoBinding(s, &b), "split binding")) return nullptr;
+        bool good = ok(api->BindInput(b, inputName.c_str(), values[0]), "bind input");
+        if (good && feat0 && feat1) good = ok(api->BindInput(b, "pushflow_feat0", feat0), "bind first features") && ok(api->BindInput(b, "pushflow_feat1", feat1), "bind second features");
+        if (good && featOut) good = ok(api->BindOutput(b, "pushflow_feat", featOut), "bind features out");
+        if (good && !featOut) {
+            OrtAllocator* allocator = nullptr;
+            size_t outputs = 0;
+            good = ok(api->GetAllocatorWithDefaultOptions(&allocator), "allocator");
+            if (good) api->SessionGetOutputCount(s, &outputs);
+            const int tensors = haveGrids ? 5 : 2;
+            int bound = 0;
+            for (size_t i = 0; good && i < outputs; ++i) {
+                char* name = nullptr;
+                if (!ok(api->SessionGetOutputName(s, i, allocator, &name), "output name")) { good = false; break; }
+                const std::string n = name;
+                api->AllocatorFree(allocator, name);
+                const int slot = i == 0 ? 1 : n == "pushflow_grid0" ? 2 : n == "pushflow_grid1" ? 3 : n == "pushflow_mask" ? 4 : -1;
+                good = slot > 0 && slot < tensors && ok(api->BindOutput(b, n.c_str(), values[slot]), "bind output");
+                bound += good ? 1 : 0;
+            }
+            good = good && bound == tensors - 1;   // every buffer the whole model fills, and nothing else
+        }
+        if (!good) { if (!sehReleaseIoBinding(api, b)) fault("ReleaseIoBinding"); return nullptr; }
+        return b;
+    }
+    bool openSplit(const fs::path& dir, uint32_t tier, ID3D12CommandQueue* q) {
+        auto overrides = fixedDims;
+        overrides.emplace_back("pushflow_fh", int64_t(status.padH));
+        overrides.emplace_back("pushflow_fw", int64_t(status.padW));
+        const fs::path models = dir / L"models";
+        const bool held = status.poolHeld;   // createSession reports the last session's; keep the main session's word
+        const bool opened = createSession(models / splitFile(tier, 0), q, &split.encoder[0], overrides) &&
+                            createSession(models / splitFile(tier, 1), q, &split.encoder[1], overrides) &&
+                            createSession(models / splitFile(tier, 2), q, &split.body, overrides);
+        status.poolHeld = held && status.poolHeld;
+        if (!opened) return false;
+        size_t inputs[3]{}, outputs[3]{};
+        OrtSession* const sessions[3] = {split.encoder[0], split.encoder[1], split.body};
+        for (int i = 0; i < 3; ++i) { api->SessionGetInputCount(sessions[i], &inputs[i]); api->SessionGetOutputCount(sessions[i], &outputs[i]); }
+        if (inputs[0] != 1 || inputs[1] != 1 || outputs[0] != 1 || outputs[1] != 1 || inputs[2] != 3) {
+            veyra::log::error("pushflow", std::format("split models are not what PushFlow expects (inputs {} {} {}, outputs {} {} {})", inputs[0], inputs[1], inputs[2], outputs[0], outputs[1], outputs[2]));
+            return false;
+        }
+        const uint64_t count = uint64_t(facts.splitFeatures) * status.padW * status.padH;
+        const int64_t shape[4]{1, int64_t(facts.splitFeatures), int64_t(status.padH), int64_t(status.padW)};
+        for (int k = 0; k < 2; ++k) {
+            if (!makeTensorBuffer(count * 4, split.buffers[k])) { veyra::log::error("pushflow", "feature buffers"); return false; }
+            if (!ok(dml->CreateGPUAllocationFromD3DResource(split.buffers[k].Get(), &split.allocations[k]), "feature allocation")) return false;
+            if (!ok(api->CreateTensorWithDataAsOrtValue(memory, split.allocations[k], size_t(count * 4), shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &split.values[k]), "feature tensor")) return false;
+        }
+        for (int e = 0; e < 2; ++e)
+            for (int k = 0; k < 2; ++k) {
+                split.encode[e][k] = makeSplitBinding(split.encoder[e], nullptr, nullptr, split.values[k]);
+                if (!split.encode[e][k]) return false;
+            }
+        for (int k = 0; k < 2; ++k) {
+            split.run[k] = makeSplitBinding(split.body, split.values[k], split.values[1 - k], nullptr);
+            if (!split.run[k]) return false;
+        }
+        return true;
+    }
+    // One generated frame through the split models. A new pair first gets its features: the first
+    // frame's are the ones the pair before left behind (the same real frame), else the first-frame
+    // encoder makes them. A buffer is marked empty while it is being written, so a failed run can
+    // never leave features under the wrong frame's number.
+    bool runSplit(bool async, bool& crashed) {
+        const OrtRunOptions* options = async ? runOptions : nullptr;
+        if (packedFull) {
+            int k = packedPrevious && split.holds[0] == packedPrevious ? 0 : packedPrevious && split.holds[1] == packedPrevious ? 1 : -1;
+            if (k < 0) {
+                k = 0;
+                split.holds[0] = split.holds[1] = 0;
+                if (!ok(sehRun(api, split.encoder[0], options, split.encode[0][0], &crashed), "encoder (first frame)") || crashed) return false;
+                split.holds[0] = packedPrevious;
+                featureMisses.fetch_add(1, std::memory_order_relaxed); encoderRuns.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                featureHits.fetch_add(1, std::memory_order_relaxed);
+            }
+            split.holds[1 - k] = 0;
+            if (!ok(sehRun(api, split.encoder[1], options, split.encode[1][1 - k], &crashed), "encoder") || crashed) return false;
+            split.holds[1 - k] = packedCurrent;
+            encoderRuns.fetch_add(1, std::memory_order_relaxed);
+            split.first = k;
+            packedFull = false;
+        }
+        if (!ok(sehRun(api, split.body, options, split.run[split.first], &crashed), "the rest of the model") || crashed) return false;
+        if (!async)
+            for (OrtIoBinding* b : {split.encode[0][0], split.encode[1][0], split.run[split.first]})
+                if (!ok(sehSync(api, b, &crashed), "SynchronizeBoundOutputs") || crashed) return false;
+        return true;
+    }
     // DirectML records the network into its own command lists and may hold them back; synchronizing the
     // bound outputs submits them to the queue and waits, so the next list reads the finished output.
     // wait=true: the call returns only after the GPU finished the network (start-up checks).
@@ -535,6 +725,14 @@ struct PushFlowBackend::Impl {
         bool crashed = false;
         const bool async = queued && !wait && (syncEvery == 0 || ++sinceSync < syncEvery);
         if (!async) sinceSync = 0;
+        if (split.active) {
+            if (runSplit(async, crashed)) return true;
+            if (crashed) { fault("the split models"); return false; }
+            // A split run failed without a fault. The packed input is untouched, so the whole model makes
+            // this frame and every later one.
+            split.active = false; status.split = false; status.splitState = "failed";
+            veyra::log::error("pushflow", "the encoder cache failed; PushFlow goes on with the whole model");
+        }
         const bool done = ok(sehRun(api, session, async ? runOptions : nullptr, binding, &crashed), "RunWithBinding") && !crashed &&
                           (async || (ok(sehSync(api, binding, &crashed), "SynchronizeBoundOutputs") && !crashed));
         if (crashed) fault("RunWithBinding");
@@ -576,6 +774,7 @@ PushFlowBackend::~PushFlowBackend() {
 }
 double PushFlowBackend::lastInferCpuMs() const { return p_->inferMs; }
 ID3D12Resource* PushFlowBackend::tensorBuffer(bool input) const { return p_->buffers[input ? 0 : 1].Get(); }
+ID3D12Resource* PushFlowBackend::motionBuffer(uint32_t index) const { return p_->haveGrids && index < 3 ? p_->buffers[2 + index].Get() : nullptr; }
 uint32_t PushFlowBackend::inputChannels() const { return p_->channels; }
 const Status& PushFlowBackend::status() const { return p_->status; }
 void PushFlowBackend::shutdown() { p_ = std::make_unique<Impl>(); }
@@ -585,6 +784,14 @@ Telemetry PushFlowBackend::telemetry() const {
     std::lock_guard lock(p.telemetryMutex);
     Telemetry t;
     t.inferences = p.inferCount; t.fullPacks = p.fullPacks; t.timePacks = p.timePacks;
+    t.encoderRuns = p.encoderRuns.load(std::memory_order_relaxed); t.featureHits = p.featureHits.load(std::memory_order_relaxed);
+    t.featureMisses = p.featureMisses.load(std::memory_order_relaxed);
+    t.guardFrames = p.guardFrames.load(std::memory_order_relaxed); t.guardMended = p.guardMended.load(std::memory_order_relaxed);
+    t.guardHeld = p.guardHeld.load(std::memory_order_relaxed); t.guardTiles = p.guardTilesReplaced.load(std::memory_order_relaxed);
+    t.predictFrames = p.predictFrames.load(std::memory_order_relaxed); t.predictCounted = p.predictCounted.load(std::memory_order_relaxed);
+    t.predictMoving = p.predictMoving.load(std::memory_order_relaxed); t.predictHeld = p.predictHeld.load(std::memory_order_relaxed);
+    t.motionPairs = p.motionPairs.load(std::memory_order_relaxed); t.motionX = p.lastMotionX.load(std::memory_order_relaxed); t.motionY = p.lastMotionY.load(std::memory_order_relaxed);
+    t.alignedApart = p.alignedApart.load(std::memory_order_relaxed); t.alignedApartNow = p.alignedApartNow.load(std::memory_order_relaxed);
     const size_t n = std::min(p.inferSamples, kTelemetry);
     if (!n) return t;
     std::vector<float> v(p.inferRing.begin(), p.inferRing.begin() + ptrdiff_t(n));
@@ -596,7 +803,7 @@ Telemetry PushFlowBackend::telemetry() const {
 }
 
 bool PushFlowBackend::initialize(ID3D12Device* device, ID3D12CommandQueue* queue, const std::wstring& runtimeDir, uint32_t width, uint32_t height,
-                                 DXGI_FORMAT format, Encoding encoding, uint32_t tier) {
+                                 DXGI_FORMAT format, Encoding encoding, uint32_t tier, int motionHeight, bool encoderCache, bool guard, bool predict) {
     p_ = std::make_unique<Impl>();
     auto& p = *p_;
     std::wstring why;
@@ -605,14 +812,14 @@ bool PushFlowBackend::initialize(ID3D12Device* device, ID3D12CommandQueue* queue
         return false;
     }
 #ifndef VEYRA_HAVE_ONNXRUNTIME
-    (void)format; (void)encoding; (void)tier;
+    (void)format; (void)encoding; (void)tier; (void)motionHeight; (void)encoderCache; (void)guard; (void)predict;
     return false;
 #else
     p.device = device; p.queue = queue; p.width = width; p.height = height; p.format = viewFormat(format); p.encoding = encoding;
     armCrashMarker();
     p.markerArmed = true;
     tier = std::min(tier, kTierCount - 1);
-    const double scale = networkScale(tier, width, height);
+    const double scale = networkScale(tier, width, height, motionHeight);
     p.status.modelW = std::max<uint32_t>(32, uint32_t(std::lround(width * scale)));
     p.status.modelH = std::max<uint32_t>(32, uint32_t(std::lround(height * scale)));
     const fs::path dir = pushFlowDirectory(runtimeDir);
@@ -743,8 +950,54 @@ bool PushFlowBackend::initialize(ID3D12Device* device, ID3D12CommandQueue* queue
         bufferUav(p.buffers[4].Get(), floats[4], cpuSlot(p.rebuildPass, 2));
         pipeline::makeUav(device, p.picture.Get(), p.format, cpuSlot(p.rebuildPass, 3));
     }
+    // PushFlow 2's Guard (opt-in; shaders/PushGuard.hlsl). It judges by the model's grids and mask, in
+    // tiles of 16 x 16 motion pixels; whatever is missing here leaves PushFlow as it is without it.
+    if (guard) {
+        p.guardTilesW = p.status.modelW / 16; p.guardTilesH = p.status.modelH / 16;
+        const uint64_t tileCount = uint64_t(p.guardTilesW) * p.guardTilesH;
+        if (!p.haveGrids) p.status.guardState = "no-grids";
+        else if (p.guardTilesW < 6 || p.guardTilesH < 4) p.status.guardState = "too-small";
+        else if (!p.guardPass.loadShader("PushGuard.dxil", cs) || !p.guardPass.create(device, cs, 6 + 3 * kSrvRing, 3, 6, 16) ||
+                 !makeBuffer(tileCount * 3 * 4, p.guardTiles) || !makeBuffer((tileCount * 3 + 4) * 4, p.guardCounts) ||
+                 !(p.guarded = pipeline::makeTexture(device, width, height, p.format, true))) p.status.guardState = "shader";
+        else {
+            bufferUav(p.buffers[2].Get(), floats[2], cpuSlot(p.guardPass, 0));
+            bufferUav(p.buffers[3].Get(), floats[3], cpuSlot(p.guardPass, 1));
+            bufferUav(p.buffers[4].Get(), floats[4], cpuSlot(p.guardPass, 2));
+            bufferUav(p.guardTiles.Get(), tileCount * 3, cpuSlot(p.guardPass, 3));
+            bufferUav(p.guardCounts.Get(), tileCount * 3 + 4, cpuSlot(p.guardPass, 4));
+            pipeline::makeUav(device, p.guarded.Get(), p.format, cpuSlot(p.guardPass, 5));
+            // The frame's totals come back through a small ring; without it Guard still works, uncounted.
+            p.guardReadback = readbackBuffer(device, Impl::kGuardRing * 4 * sizeof(uint32_t));
+            if (p.guardReadback && SUCCEEDED(p.guardReadback->Map(0, nullptr, reinterpret_cast<void**>(&p.guardMapped))))
+                std::memset(p.guardMapped, 0, Impl::kGuardRing * 4 * sizeof(uint32_t));
+            else { p.guardReadback.Reset(); p.guardMapped = nullptr; }
+            p.guardOn = true; p.status.guard = true; p.status.guardState = "on";
+        }
+        if (!p.status.guard) veyra::log::warn("pushflow", "Guard was asked for and is not used: " + p.status.guardState);
+    }
+    // PushFlow 2's Predict (opt-in; shaders/PushPredict.hlsl): frames after the newest real frame, from
+    // the model's half-way grids. Whatever is missing here leaves PushFlow as it is without it.
+    if (predict) {
+        if (!p.haveGrids) p.status.predictState = "no-grids";
+        else if (!p.predictPass.loadShader("PushPredict.dxil", cs) || !p.predictPass.create(device, cs, 4 + 2 * kSrvRing, 2, 4, 12) ||
+                 !makeBuffer(Impl::kPredictTotals * 4, p.predictTotals) || !(p.predicted = pipeline::makeTexture(device, width, height, p.format, true))) p.status.predictState = "shader";
+        else {
+            bufferUav(p.buffers[2].Get(), floats[2], cpuSlot(p.predictPass, 0));
+            bufferUav(p.buffers[3].Get(), floats[3], cpuSlot(p.predictPass, 1));
+            bufferUav(p.predictTotals.Get(), Impl::kPredictTotals, cpuSlot(p.predictPass, 2));
+            pipeline::makeUav(device, p.predicted.Get(), p.format, cpuSlot(p.predictPass, 3));
+            p.predictReadback = readbackBuffer(device, Impl::kPredictRing * Impl::kPredictTotals * sizeof(uint32_t));
+            if (p.predictReadback && SUCCEEDED(p.predictReadback->Map(0, nullptr, reinterpret_cast<void**>(&p.predictMapped))))
+                std::memset(p.predictMapped, 0, Impl::kPredictRing * Impl::kPredictTotals * sizeof(uint32_t));
+            else { p.predictReadback.Reset(); p.predictMapped = nullptr; }
+            p.predictOn = true; p.status.predict = true; p.status.predictState = "on";
+        }
+        if (!p.status.predict) veyra::log::warn("pushflow", "Predict was asked for and is not used: " + p.status.predictState);
+    }
     // The rebuild is what keeps the Fast tier sharp; at full size the network's own picture is used.
     p.status.rebuild = p.haveGrids && (p.status.modelW != width || p.status.modelH != height);
+    p.status.grids = p.haveGrids; p.status.alignCorners = p.facts.alignCorners; p.status.maskForFirst = p.facts.maskForFirst;
     p.status.provider = "DirectML";
     {
         D3D12_QUERY_HEAP_DESC qd{}; qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qd.Count = 2 * Impl::kTimeRing;
@@ -776,6 +1029,86 @@ bool PushFlowBackend::initialize(ID3D12Device* device, ID3D12CommandQueue* queue
         p.status.warmupMs = second;
         veyra::log::info("pushflow", std::format("warm-up runs {:.1f} ms, then {:.1f} ms", first, second));
     }
+    // PushFlow 2, Fusion's first step (opt-in; Impl::Split, docs/PUSHFLOW2.md). Used only after the split
+    // models gave the whole model's picture on this graphics card, for a pair that starts with nothing
+    // kept and for the pair after it, whose first frame's features are the ones just kept. Whatever goes
+    // wrong here leaves PushFlow exactly as it is without the cache, and says why.
+    if (encoderCache) {
+        std::error_code sec;
+        const fs::path models = dir / L"models";
+        if (p.status.precision != "fp32") p.status.splitState = "half-precision";
+        else if (!p.facts.splitFeatures || !fs::is_regular_file(models / splitFile(tier, 0), sec) || !fs::is_regular_file(models / splitFile(tier, 1), sec) ||
+                 !fs::is_regular_file(models / splitFile(tier, 2), sec)) p.status.splitState = "no-files";
+        else if (!p.status.staticShapes || p.fixedDims.empty()) p.status.splitState = "dynamic-shapes";
+        else if (!p.openSplit(dir, tier, queue)) { p.releaseSplit(); p.status.splitState = p.faulted ? "failed" : "session"; }
+        else {
+            const size_t planeFloats = size_t(p.status.padW) * p.status.padH;
+            const auto forward = selfCheckInput(p.status.padW, p.status.padH, p.channels);
+            auto backward = forward;   // the two frames change places: its first frame is the pair before's second
+            std::swap_ranges(backward.begin(), backward.begin() + ptrdiff_t(3 * planeFloats), backward.begin() + ptrdiff_t(3 * planeFloats));
+            const auto agreement = [&](const std::vector<float>& want, const std::vector<float>& got) {
+                if (want.empty() || want.size() != got.size()) return 0.0;
+                double se = 0;
+                for (uint32_t c = 0; c < 3; ++c)
+                    for (uint32_t y = 0; y < p.status.modelH; ++y)
+                        for (uint32_t x = 0; x < p.status.modelW; ++x) {
+                            const size_t i = size_t(c) * planeFloats + size_t(y) * p.status.padW + x;
+                            if (!std::isfinite(got[i])) return 0.0;
+                            const double d = std::clamp(double(got[i]), 0.0, 1.0) - std::clamp(double(want[i]), 0.0, 1.0);
+                            se += d * d;
+                        }
+                const double mse = se / (3.0 * p.status.modelW * p.status.modelH);
+                return mse <= 1e-12 ? 99.0 : 10.0 * std::log10(1.0 / mse);
+            };
+            double worst = 99.0;
+            bool ran = true, crashed = false;
+            for (int pair = 0; ran && pair < 2; ++pair) {
+                const auto& input = pair == 0 ? forward : backward;
+                std::vector<float> want, got;
+                ran = p.uploadInput(input) && p.run(true);   // the whole model: the cache is not in use yet
+                if (ran) want = p.readRgb();
+                p.packedFull = true; p.packedPrevious = uint64_t(1 + pair); p.packedCurrent = uint64_t(2 + pair);
+                ran = ran && p.runSplit(false, crashed) && !crashed;
+                if (ran) got = p.readRgb();
+                if (ran) worst = std::min(worst, agreement(want, got));
+            }
+            const uint64_t kept = p.featureHits.load(std::memory_order_relaxed);
+            if (crashed) p.fault("the split models");
+            p.status.splitCheckDb = ran ? worst : 0.0;
+            // The second pair must have used what the first one kept, or the check did not test the cache.
+            const bool accepted = ran && !p.faulted && kept == 1 && worst >= 50.0;
+            if (accepted) {
+                // One frame each way, waited for, the split one with its first frame's features kept: what a
+                // steady 2X costs. Start-up numbers on an idle queue; a card test says more.
+                const auto timed = [&](bool useSplit) {
+                    const auto start = std::chrono::steady_clock::now();
+                    bool fault2 = false;
+                    const bool done = useSplit ? p.runSplit(false, fault2) && !fault2 : p.run(true);
+                    if (fault2) p.fault("the split models");
+                    return done ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() : 0.0;
+                };
+                if (p.uploadInput(forward)) {
+                    p.status.wholeMs = timed(false);
+                    p.packedFull = true; p.packedPrevious = 3; p.packedCurrent = 4;   // the first frame is the one the check left kept
+                    p.status.splitMs = timed(true);
+                }
+            }
+            // Numbers used by the check must never meet a real frame's.
+            p.split.holds[0] = p.split.holds[1] = 0;
+            p.packedFull = false; p.packedPrevious = p.packedCurrent = 0;
+            p.encoderRuns = 0; p.featureHits = 0; p.featureMisses = 0;
+            if (accepted && !p.faulted && p.status.splitMs > 0) {
+                p.split.active = true; p.status.split = true; p.status.splitState = "on";
+            } else {
+                p.releaseSplit();
+                p.status.splitState = p.faulted ? "failed" : "mismatch";
+            }
+            veyra::log::info("pushflow", std::format("encoder cache self-check {:.1f} dB, kept features used {} -> {} (whole {:.1f} ms, split {:.1f} ms)",
+                p.status.splitCheckDb, kept, p.status.splitState, p.status.wholeMs, p.status.splitMs));
+        }
+        if (p.faulted) return false;
+        if (!p.status.split) veyra::log::warn("pushflow", "the encoder cache was asked for and is not used: " + p.status.splitState);
+    }
     // Queued inference (see Impl::runOptions); a failure here only keeps the waits.
     if (GetEnvironmentVariableW(L"VEYRA_PUSHFLOW_SYNC", nullptr, 0) == 0) {
         if (p.ok(p.api->CreateRunOptions(&p.runOptions), "CreateRunOptions") &&
@@ -791,18 +1124,23 @@ bool PushFlowBackend::initialize(ID3D12Device* device, ID3D12CommandQueue* queue
                                           : std::string("inference waits for the GPU each frame"));
     p.status.ready = true;
     veyra::log::info("pushflow", std::format("ready runtime={} model={} precision={} tier={} size={}x{} model={}x{} padded={}x{} channels={} "
-        "rebuild={} grids={} encoding={} loadMs={:.0f}", base->GetVersionString(), p.status.model, p.status.precision, tier, width, height,
+        "rebuild={} grids={} encoding={} encoderCache={} loadMs={:.0f}", base->GetVersionString(), p.status.model, p.status.precision, tier, width, height,
         p.status.modelW, p.status.modelH, p.status.padW, p.status.padH, p.channels, p.status.rebuild ? 1 : 0, p.haveGrids ? 1 : 0,
-        unsigned(encoding), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loadStart).count()));
+        unsigned(encoding), p.status.splitState.empty() ? std::string("not asked for") : p.status.splitState,
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loadStart).count()));
     return true;
 #endif
 }
 
-bool PushFlowBackend::pack(ID3D12GraphicsCommandList* list, ID3D12Resource* previous, ID3D12Resource* current, float timestep, bool timeOnly) {
+bool PushFlowBackend::pack(ID3D12GraphicsCommandList* list, ID3D12Resource* previous, ID3D12Resource* current, float timestep, bool timeOnly,
+                           uint64_t previousId, uint64_t currentId) {
     auto& p = *p_;
     if (!p.status.ready || !list || !previous || !current) return false;
     UINT srvFirst;
+    p.lastTimestep = std::clamp(timestep, 0.0f, 1.0f);   // Guard: which real frame is the nearer one
     if (!timeOnly) {
+        // A new pair: the next inference takes its features anew (the encoder cache; nothing else reads these).
+        p.packedFull = true; p.packedPrevious = previousId; p.packedCurrent = currentId;
         srvFirst = 1 + 2 * p.packRing;
         p.packRing = (p.packRing + 1) % kSrvRing;
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -824,6 +1162,7 @@ bool PushFlowBackend::pack(ID3D12GraphicsCommandList* list, ID3D12Resource* prev
     if (p.timeQueries) { list->EndQuery(p.timeQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, UINT(2 * (p.timeWritten % Impl::kTimeRing))); p.timePending = true; }
     std::lock_guard lock(p.telemetryMutex);
     ++(timeOnly ? p.timePacks : p.fullPacks);
+    if (!timeOnly) ++p.fullPackCount;   // never reset: one per pair
     return true;
 }
 
@@ -848,6 +1187,50 @@ bool PushFlowBackend::infer() {
         }
     }
     if (network >= 0) p.lastNetworkMs = network;
+    // Guard's totals of earlier frames (a slot the GPU has not written yet reads 0 and waits; each is
+    // cleared once counted): risky tiles, whether the frame was held whole, tiles in all, a serial.
+    if (p.guardMapped) {
+        for (UINT slot = 0; slot < Impl::kGuardRing; ++slot) {
+            uint32_t* totals = p.guardMapped + 4 * slot;
+            if (!totals[3] || !totals[2]) continue;
+            const uint32_t risky = totals[0], whole = totals[1];
+            totals[0] = totals[1] = totals[2] = totals[3] = 0;
+            p.guardFrames.fetch_add(1, std::memory_order_relaxed);
+            if (whole) p.guardHeld.fetch_add(1, std::memory_order_relaxed);
+            else if (risky) p.guardMended.fetch_add(1, std::memory_order_relaxed);
+            p.guardTilesReplaced.fetch_add(risky, std::memory_order_relaxed);
+        }
+    }
+    // Predict's totals of earlier forecast frames, the same way: counted, would move, held, a serial.
+    if (p.predictMapped) {
+        for (UINT slot = 0; slot < Impl::kPredictRing; ++slot) {
+            uint32_t* totals = p.predictMapped + Impl::kPredictTotals * slot;
+            if (!totals[3] || !totals[0]) continue;
+            const uint32_t counted = totals[0], moving = totals[1], held = totals[2];
+            // PushFlow 2's Response (a measurement): how far the whole picture moved over this pair's
+            // interval, as a share of its width and height a second, from the pixels whose motion is believed.
+            if (p.predictSlotPair[slot] && totals[4] >= 16 && p.status.modelW && p.status.modelH) {
+                const double believed = double(totals[4]);
+                const double mx = (double(totals[5]) - double(totals[6])) / 16.0 / believed, my = (double(totals[7]) - double(totals[8])) / 16.0 / believed;
+                p.lastMotionX.store(float(mx), std::memory_order_relaxed); p.lastMotionY.store(float(my), std::memory_order_relaxed);
+                p.motionPairs.fetch_add(1, std::memory_order_relaxed);
+                // PushFlow 2's Memory (a measurement): how far apart the two real frames are where the motion
+                // joins them, as a mean over those pixels, 0..255. Kept as a slow average over pairs.
+                const double apart = double(totals[9]) / 4096.0 / believed * 255.0;
+                const double before = p.alignedApart.load(std::memory_order_relaxed);
+                p.alignedApart.store(float(p.motionPairs.load(std::memory_order_relaxed) <= 1 ? apart : before + (apart - before) * 0.05), std::memory_order_relaxed);
+                p.alignedApartNow.store(float(apart), std::memory_order_relaxed);
+                const double seconds = p.predictSlotInterval[slot];
+                if (seconds > 0.001 && seconds <= 1.0)
+                    engine::response::observer().motion(p.predictSlotHost[slot], float(mx / double(p.status.modelW) / seconds), float(my / double(p.status.modelH) / seconds));
+            }
+            for (UINT k = 0; k < Impl::kPredictTotals; ++k) totals[k] = 0;
+            p.predictFrames.fetch_add(1, std::memory_order_relaxed);
+            p.predictCounted.fetch_add(counted, std::memory_order_relaxed);
+            p.predictMoving.fetch_add(moving, std::memory_order_relaxed);
+            p.predictHeld.fetch_add(held, std::memory_order_relaxed);
+        }
+    }
     bool summarize = false;
     {
         std::lock_guard lock(p.telemetryMutex);
@@ -867,8 +1250,10 @@ bool PushFlowBackend::infer() {
     }
     if (summarize) {
         const auto t = telemetry();
-        veyra::log::info("pushflow", std::format("telemetry inferences={} p50={:.2f}ms p95={:.2f}ms max={:.2f}ms fullPacks={} timePacks={} precision={} rebuild={}",
-            t.inferences, t.inferP50Ms, t.inferP95Ms, t.inferMaxMs, t.fullPacks, t.timePacks, p.status.precision, p.status.rebuild ? 1 : 0));
+        veyra::log::info("pushflow", std::format("telemetry inferences={} p50={:.2f}ms p95={:.2f}ms max={:.2f}ms fullPacks={} timePacks={} precision={} rebuild={} "
+            "encoderCache={} encoderRuns={} kept={} made={}",
+            t.inferences, t.inferP50Ms, t.inferP95Ms, t.inferMaxMs, t.fullPacks, t.timePacks, p.status.precision, p.status.rebuild ? 1 : 0,
+            p.status.splitState.empty() ? std::string("-") : p.status.splitState, t.encoderRuns, t.featureHits, t.featureMisses));
     }
     return done;
 #else
@@ -908,8 +1293,108 @@ bool PushFlowBackend::resolve(ID3D12GraphicsCommandList* list, ID3D12Resource* p
         p.unpackPass.bind(list, constants, gpuSlot(p.unpackPass, 0), gpuSlot(p.unpackPass, 1));
     }
     list->Dispatch((p.width + 15) / 16, (p.height + 15) / 16, 1);
-    p.states.transition(list, p.picture.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyResource(output, p.picture.Get());
+    ID3D12Resource* shown = p.picture.Get();
+    if (p.guardOn && previous && current) {
+        // PushFlow 2's Guard: the picture just made is read, the guarded one written (PushGuard.hlsl).
+        const UINT first = 6 + 3 * p.guardRing;
+        p.guardRing = (p.guardRing + 1) % kSrvRing;
+        D3D12_RESOURCE_BARRIER made{}; made.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; made.UAV.pResource = p.picture.Get();
+        list->ResourceBarrier(1, &made);
+        p.states.transition(list, p.picture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        p.states.transition(list, p.guarded.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = p.format; view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; view.Texture2D.MipLevels = 1;
+        p.stager.stageSrv(previous, &view, p.guardPass.heap.Get(), first);
+        p.stager.stageSrv(current, &view, p.guardPass.heap.Get(), first + 1);
+        p.stager.stageSrv(p.picture.Get(), &view, p.guardPass.heap.Get(), first + 2);
+        const uint32_t tw = p.guardTilesW, th = p.guardTilesH;
+        const uint32_t serial = uint32_t(p.guardWritten % 0x7FFFFFFFull) + 1;
+        const auto stage = [&](uint32_t which, uint32_t across, uint32_t down) {
+            const float constants[16] = {bits(p.width), bits(p.height), bits(p.status.padW), bits(p.status.padH),
+                                         bits(p.status.modelW), bits(p.status.modelH), bits(uint32_t(p.encoding)), bits(p.facts.alignCorners ? 1u : 0u),
+                                         bits(p.facts.maskForFirst ? 1u : 0u), bits(which), bits(tw), bits(th),
+                                         bits(p.lastTimestep > 0.5f ? 1u : 0u), bits(serial), 0.0f, 0.0f};
+            p.guardPass.bind(list, constants, gpuSlot(p.guardPass, first), gpuSlot(p.guardPass, 0));
+            list->Dispatch((across + 7) / 8, (down + 7) / 8, 1);
+            D3D12_RESOURCE_BARRIER wait[2]{};
+            wait[0].Type = wait[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            wait[0].UAV.pResource = p.guardTiles.Get(); wait[1].UAV.pResource = p.guardCounts.Get();
+            list->ResourceBarrier(2, wait);
+        };
+        stage(0, tw, th);              // each tile: how much it changed
+        stage(1, tw * 16, th * 16);    // each motion pixel: what it shows of each frame
+        stage(2, 1, 1);                // the decision
+        stage(3, p.width, p.height);   // the picture
+        if (p.guardMapped) {
+            D3D12_RESOURCE_BARRIER copy{}; copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; copy.Transition.pResource = p.guardCounts.Get();
+            copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            copy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            list->ResourceBarrier(1, &copy);
+            list->CopyBufferRegion(p.guardReadback.Get(), (p.guardWritten % Impl::kGuardRing) * 4 * sizeof(uint32_t), p.guardCounts.Get(),
+                                   uint64_t(tw) * th * 3 * sizeof(uint32_t), 4 * sizeof(uint32_t));
+            std::swap(copy.Transition.StateBefore, copy.Transition.StateAfter);
+            list->ResourceBarrier(1, &copy);
+        }
+        ++p.guardWritten;
+        shown = p.guarded.Get();
+    }
+    p.states.transition(list, shown, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyResource(output, shown);
+    return true;
+}
+
+bool PushFlowBackend::forecast(ID3D12GraphicsCommandList* list, ID3D12Resource* previous, ID3D12Resource* current, ID3D12Resource* output, float ahead,
+                               double intervalSeconds) {
+    auto& p = *p_;
+    if (!p.status.ready || !p.predictOn || !list || !previous || !current || !output) return false;
+    // The network's time, as resolve() takes it: this is the first reader of its output.
+    if (p.timeQueries && p.timePending) {
+        const UINT slot = UINT(p.timeWritten % Impl::kTimeRing);
+        list->EndQuery(p.timeQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot + 1);
+        list->ResolveQueryData(p.timeQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot, 2, p.timeReadback.Get(), 2 * slot * sizeof(uint64_t));
+        ++p.timeWritten; p.timePending = false;
+    }
+    D3D12_RESOURCE_BARRIER grids[2]{};
+    grids[0].Type = grids[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    grids[0].UAV.pResource = p.buffers[2].Get(); grids[1].UAV.pResource = p.buffers[3].Get();
+    list->ResourceBarrier(2, grids);
+    p.states.transition(list, p.predicted.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const UINT first = 4 + 2 * p.predictRing;
+    p.predictRing = (p.predictRing + 1) % kSrvRing;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = p.format; view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; view.Texture2D.MipLevels = 1;
+    p.stager.stageSrv(previous, &view, p.predictPass.heap.Get(), first);
+    p.stager.stageSrv(current, &view, p.predictPass.heap.Get(), first + 1);
+    const uint32_t serial = uint32_t(p.predictWritten % 0x7FFFFFFFull) + 1;
+    const auto stage = [&](uint32_t which, uint32_t across, uint32_t down) {
+        const float constants[12] = {bits(p.width), bits(p.height), bits(p.status.padW), bits(p.status.padH),
+                                     bits(p.status.modelW), bits(p.status.modelH), bits(uint32_t(p.encoding)), bits(p.facts.alignCorners ? 1u : 0u),
+                                     bits(which), bits(serial), std::clamp(ahead, 0.0f, 1.0f), 0.0f};
+        p.predictPass.bind(list, constants, gpuSlot(p.predictPass, first), gpuSlot(p.predictPass, 0));
+        list->Dispatch((across + 7) / 8, (down + 7) / 8, 1);
+        D3D12_RESOURCE_BARRIER wait{}; wait.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; wait.UAV.pResource = p.predictTotals.Get();
+        list->ResourceBarrier(1, &wait);
+    };
+    stage(0, 1, 1);                // the totals start at zero
+    stage(1, p.width, p.height);   // the picture
+    if (p.predictMapped) {
+        D3D12_RESOURCE_BARRIER copy{}; copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; copy.Transition.pResource = p.predictTotals.Get();
+        copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        copy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &copy);
+        const UINT ringSlot = UINT(p.predictWritten % Impl::kPredictRing);
+        list->CopyBufferRegion(p.predictReadback.Get(), ringSlot * Impl::kPredictTotals * sizeof(uint32_t), p.predictTotals.Get(), 0, Impl::kPredictTotals * sizeof(uint32_t));
+        // PushFlow 2's Response: this pair's own motion, once a pair (its first forecast), with when it was asked for.
+        p.predictSlotPair[ringSlot] = p.fullPackCount != p.predictMotionPack; p.predictMotionPack = p.fullPackCount;
+        p.predictSlotHost[ringSlot] = engine::response::hostNow100ns(); p.predictSlotInterval[ringSlot] = intervalSeconds;
+        std::swap(copy.Transition.StateBefore, copy.Transition.StateAfter);
+        list->ResourceBarrier(1, &copy);
+    }
+    ++p.predictWritten;
+    p.states.transition(list, p.predicted.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyResource(output, p.predicted.Get());
     return true;
 }
 

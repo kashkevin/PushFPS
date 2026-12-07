@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(veyra VERSION 2.1.9 LANGUAGES C CXX RC)
+project(veyra VERSION 2.2.0 LANGUAGES C CXX)
+
+# The Windows runtime needs the resource compiler; Linux does not have one.
+if(WIN32)
+  enable_language(RC)
+endif()
 # Moonlight/Xbox have C sources independently of the optional PS5 backend.
 # Shown in the EXE's version resource and in the package name. CMake versions
 # must be numeric, so the beta marker lives here instead.
@@ -14,19 +19,45 @@ if(NOT VEYRA_DISPLAY_VERSION)
   set(VEYRA_DISPLAY_VERSION "${PROJECT_VERSION}" CACHE STRING "PushFPS version shown in the app and the EXE resource" FORCE)
 endif()
 
-# Match the compiler's actual bytes, including on localized Windows installs.
-# CMake's cached, decoded prefix can leave Ninja with zero header dependencies.
-if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+# 2.2.0's virtual camera: the DirectShow module and its installer helper (built for 64 and 32 bit apps).
+add_subdirectory(src/virtualcam)
+
+# Header dependencies with MSVC and Ninja. Ninja learns which headers a source file uses from the
+# compiler's /showIncludes lines, and finds those lines by their prefix. A localized compiler prints
+# a translated prefix; when the prefix CMake recorded while it enabled the language is not the one
+# the compiler really prints, Ninja finds no header at all: a changed header rebuilds nothing, and
+# nothing says so.
+# That cannot be put right from here. The prefix is read during project(); assigning it afterwards,
+# as this file did until PushFPS 4.0, changes nothing for that build and keeps the Ninja generator
+# from writing its rules on exactly the machines where the two differ ("unknown build rule").
+# So the compiler is asked once, the answer is written down, and a difference is said out loud
+# together with the one thing that does put it right: the prefix given when configuring.
+# -DVEYRA_ENABLE_INCLUDE_PROBE=OFF skips the question.
+option(VEYRA_ENABLE_INCLUDE_PROBE "Ask MSVC for its /showIncludes prefix and report a mismatch (Ninja)" ON)
+if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja" AND VEYRA_ENABLE_INCLUDE_PROBE)
   set(VEYRA_INCLUDE_PROBE "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/veyra-include-probe")
   file(WRITE "${VEYRA_INCLUDE_PROBE}.h" "// Dependency parser probe\n")
   file(WRITE "${VEYRA_INCLUDE_PROBE}.cpp" "#include \"veyra-include-probe.h\"\n")
+  # The compiler's own bytes (ENCODING NONE): that is what Ninja compares.
   execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /nologo /utf-8 /showIncludes /c /TP "${VEYRA_INCLUDE_PROBE}.cpp" "/Fo${VEYRA_INCLUDE_PROBE}.obj"
     OUTPUT_VARIABLE VEYRA_INCLUDE_OUTPUT ERROR_VARIABLE VEYRA_INCLUDE_OUTPUT
     RESULT_VARIABLE VEYRA_INCLUDE_RESULT ENCODING NONE)
+  file(REMOVE "${VEYRA_INCLUDE_PROBE}.obj")
   if(NOT VEYRA_INCLUDE_RESULT EQUAL 0 OR NOT VEYRA_INCLUDE_OUTPUT MATCHES "(^|[\r\n])([^\r\n]*: )[ ]*[A-Za-z]:[^\r\n]*veyra-include-probe.h")
-    message(FATAL_ERROR "Unable to verify MSVC/Ninja header dependency prefix")
+    message(WARNING "The MSVC /showIncludes prefix could not be read, so header dependencies are unverified: "
+      "check one with `ninja -t deps <an object file>` after the first build.")
+  else()
+    set(VEYRA_INCLUDE_PREFIX "${CMAKE_MATCH_2}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cl-showincludes-prefix.txt" "${VEYRA_INCLUDE_PREFIX}\n")
+    if("${CMAKE_CL_SHOWINCLUDES_PREFIX}" STREQUAL "${VEYRA_INCLUDE_PREFIX}")
+      message(STATUS "MSVC /showIncludes prefix matches the one Ninja was given: header dependencies are tracked")
+    else()
+      message(WARNING "The compiler prints the /showIncludes prefix [${VEYRA_INCLUDE_PREFIX}] and Ninja was given "
+        "[${CMAKE_CL_SHOWINCLUDES_PREFIX}]. With different prefixes a changed header rebuilds nothing. "
+        "Configure again in an empty build folder with -DCMAKE_CL_SHOWINCLUDES_PREFIX=<the first prefix> "
+        "(it is also in cl-showincludes-prefix.txt in the build folder), then check with `ninja -t deps <an object file>`.")
+    endif()
   endif()
-  set(CMAKE_CL_SHOWINCLUDES_PREFIX "${CMAKE_MATCH_2}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -113,6 +144,11 @@ add_executable(veyra_logger_tests tests/unit/LoggerTests.cpp)
 target_compile_features(veyra_logger_tests PRIVATE cxx_std_20)
 target_link_libraries(veyra_logger_tests PRIVATE veyra_base)
 veyra_apply_warnings(veyra_logger_tests)
+
+add_executable(veyra_export_timeline_tests tests/unit/ExportTimelineTests.cpp)
+target_compile_features(veyra_export_timeline_tests PRIVATE cxx_std_20)
+target_link_libraries(veyra_export_timeline_tests PRIVATE veyra_base)
+veyra_apply_warnings(veyra_export_timeline_tests)
 
 add_library(veyra_gfx STATIC
   src/gfx/GpuSchedulingPriority.cpp
@@ -240,6 +276,17 @@ target_compile_definitions(veyra_descriptor_present_probe PRIVATE
   VEYRA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(veyra_descriptor_present_probe PRIVATE d3d12 dxgi)
 add_dependencies(veyra_descriptor_present_probe veyra_shader_present_blit)
+
+# Presentation scaler check (2026-11-18): drives PresentBlit offscreen and
+# compares the fine path with a CPU model, the old bilinear blit and a
+# Lanczos-3 reference, and times each blit. D3D12 only.
+add_executable(veyra_present_scaling_tests tests/integration/PresentScalingGpuTests.cpp)
+veyra_apply_warnings(veyra_present_scaling_tests)
+target_compile_features(veyra_present_scaling_tests PRIVATE cxx_std_20)
+target_compile_options(veyra_present_scaling_tests PRIVATE /utf-8)
+target_compile_definitions(veyra_present_scaling_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(veyra_present_scaling_tests PRIVATE d3d12 dxgi)
+add_dependencies(veyra_present_scaling_tests veyra_shader_present_blit)
 veyra_apply_warnings(veyra_runtime_probe)
 target_compile_features(veyra_runtime_probe PRIVATE cxx_std_20)
 target_compile_definitions(veyra_runtime_probe PRIVATE
@@ -318,10 +365,18 @@ veyra_add_compute_shader(veyra_shader_packed_capture PackedCaptureToLinear)
 add_dependencies(veyra_shader_rgb_to_linear veyra_shader_yuy2_to_linear)
 # ScaleBlit: working frame -> swapchain backbuffer (Phase 6 present path).
 veyra_add_compute_shader(veyra_shader_scale_blit ScaleBlit)
+enable_testing()
+add_subdirectory(tests/screenshot-alpha)
 veyra_add_compute_shader(veyra_shader_effect_exclusion EffectExclusion)
 # PushFPS Live HUD Lock: per-pixel stillness state and the generated-frame compose.
 veyra_add_compute_shader(veyra_shader_push_hud_lock_update PushHudLockUpdate)
 veyra_add_compute_shader(veyra_shader_push_hud_lock_compose PushHudLockCompose)
+# PushFPS still rule (pipeline/PushHudStill.h): how much of each pixel's surrounding stands still.
+veyra_add_compute_shader(veyra_shader_push_hud_still PushHudStill)
+# PushFPS Crosshair Hold (pipeline/PushOverlay.h): the steps of a real frame, the fill, and the step of a generated frame.
+veyra_add_compute_shader(veyra_shader_push_overlay PushOverlay)
+veyra_add_compute_shader(veyra_shader_push_overlay_fill PushOverlayFill)
+veyra_add_compute_shader(veyra_shader_push_overlay_compose PushOverlayCompose)
 # PushFPS comparison clip, side-by-side layout (engine/RecordingCompare.cpp).
 veyra_add_compute_shader(veyra_shader_push_compare_sbs PushCompareSideBySide)
 veyra_add_compute_shader(veyra_shader_push_compare_vertical PushCompareVertical)
@@ -330,10 +385,16 @@ veyra_add_compute_shader(veyra_shader_push_compare_raw PushCompareRaw)
 veyra_add_compute_shader(veyra_shader_push_compare_overlay PushCompareOverlay)
 veyra_add_compute_shader(veyra_shader_push_layer_blend PushLayerBlend)
 veyra_add_compute_shader(veyra_shader_push_canvas_convert PushCanvasConvert)
+# PushFPS ambient fill (engine/PushAmbient.h): the frame averaged down and blurred for the bars beside the picture.
+veyra_add_compute_shader(veyra_shader_push_ambient_down PushAmbientDown)
+veyra_add_compute_shader(veyra_shader_push_ambient_blur PushAmbientBlur)
 # PushFlow (PushFPS's own frame generation): network input packing and output unpacking.
 veyra_add_compute_shader(veyra_shader_push_flow_pack PushFlowPack)
 veyra_add_compute_shader(veyra_shader_push_flow_unpack PushFlowUnpack)
 veyra_add_compute_shader(veyra_shader_push_flow_reconstruct PushFlowReconstruct)
+# PushFlow 2's Guard: where an object was left out of a generated frame, the nearer real frame.
+veyra_add_compute_shader(veyra_shader_push_guard PushGuard)
+veyra_add_compute_shader(veyra_shader_push_predict PushPredict)
 # Nv12Upload: byte buffer -> luma/chroma planes (copy-free upload path).
 veyra_add_compute_shader(veyra_shader_nv12_upload Nv12Upload)
 # PresentBlit: fullscreen-triangle pixel blit onto flip-model back buffers.
@@ -357,6 +418,7 @@ veyra_add_compute_shader(veyra_shader_flow_claim FlowClaim)
 # VfgShotChange: per-pair shot-change test for VFG (replaces the SDK's automatic one).
 veyra_add_compute_shader(veyra_shader_vfg_shot_change VfgShotChange)
 veyra_add_compute_shader(veyra_shader_rgb_nv12 RgbToNv12)
+veyra_add_compute_shader(veyra_shader_virtual_camera_nv12 VirtualCameraNv12)
 
 # ---------------------------------------------------------------------------
 # veyra_parity: RenoDX-equivalent codec reference (CPU golden + shaders later).
@@ -424,6 +486,8 @@ add_library(veyra_pipeline STATIC
   src/pipeline/AntiAliasPass.cpp
   src/pipeline/NisPass.cpp
   src/pipeline/PushHudLock.cpp
+  src/pipeline/PushOverlayPass.cpp
+  src/pipeline/PushAmbientPass.cpp
   src/pushflow/PushFlowBackend.cpp
   src/pipeline/SmaaLookupTables.cpp
   src/pipeline/NrInstance.cpp
@@ -465,7 +529,7 @@ if(VEYRA_ONNXRUNTIME_ROOT AND EXISTS "${VEYRA_ONNXRUNTIME_ROOT}/build/native/inc
 else()
   message(STATUS "PushFlow: ONNX Runtime headers not found; PushFlow is built as unavailable")
 endif()
-add_dependencies(veyra_pipeline veyra_shader_push_flow_pack veyra_shader_push_flow_unpack veyra_shader_push_flow_reconstruct)
+add_dependencies(veyra_pipeline veyra_shader_push_flow_pack veyra_shader_push_flow_unpack veyra_shader_push_flow_reconstruct veyra_shader_push_guard veyra_shader_push_predict)
 
 # Optional independent RX7000 network worker. All third-party source and runtime
 # assets remain external; only our host and reproducible preparation script live here.
@@ -558,11 +622,11 @@ target_compile_options(veyra_nis_gpu_tests PRIVATE /utf-8)
 target_link_libraries(veyra_nis_gpu_tests PRIVATE veyra_pipeline)
 add_dependencies(veyra_nis_gpu_tests veyra_shader_nis_color veyra_shader_nis_scaler_sdr veyra_shader_nis_scaler_pq)
 # PushFPS comparison clips and HUD frame sampling on a real D3D12 device (hardware or WARP), run in CI.
-add_executable(veyra_push_gpu_tests tests/integration/PushGpuTests.cpp src/engine/PushHud.cpp src/engine/PushHudSampler.cpp src/engine/RecordingCompare.cpp src/engine/PushStreamOverlay.cpp src/engine/PushLayerSourcesShape.cpp)
+add_executable(veyra_push_gpu_tests tests/integration/PushGpuTests.cpp src/engine/PushHud.cpp src/engine/PushHudSampler.cpp src/engine/RecordingCompare.cpp src/engine/RecordingComparePlan.cpp src/engine/PushStreamOverlay.cpp src/engine/PushLayerSourcesShape.cpp)
 target_compile_features(veyra_push_gpu_tests PRIVATE cxx_std_20)
 target_compile_options(veyra_push_gpu_tests PRIVATE /utf-8)
 target_link_libraries(veyra_push_gpu_tests PRIVATE veyra_pipeline)
-add_dependencies(veyra_push_gpu_tests veyra_shader_push_hud_lock_update veyra_shader_push_hud_lock_compose veyra_shader_push_compare_sbs veyra_shader_push_compare_vertical veyra_shader_push_compare_raw veyra_shader_push_compare_overlay veyra_shader_push_layer_blend veyra_shader_push_canvas_convert veyra_shader_push_flow_pack veyra_shader_push_flow_unpack veyra_shader_push_flow_reconstruct)
+add_dependencies(veyra_push_gpu_tests veyra_shader_push_overlay veyra_shader_push_overlay_fill veyra_shader_push_overlay_compose veyra_shader_push_guard veyra_shader_push_predict veyra_shader_nr_residual veyra_shader_push_hud_lock_update veyra_shader_push_hud_lock_compose veyra_shader_push_hud_still veyra_shader_push_compare_sbs veyra_shader_push_compare_vertical veyra_shader_push_compare_raw veyra_shader_push_compare_overlay veyra_shader_push_layer_blend veyra_shader_push_canvas_convert veyra_shader_push_ambient_down veyra_shader_push_ambient_blur veyra_shader_push_flow_pack veyra_shader_push_flow_unpack veyra_shader_push_flow_reconstruct)
 
 # PushFlowBench (tools/pushflow_bench): PushFlow timings on this PC's GPU, as JSON; shipped next to PushFPS.exe.
 add_executable(veyra_pushflow_bench tools/pushflow_bench/main.cpp)
@@ -570,7 +634,12 @@ target_compile_features(veyra_pushflow_bench PRIVATE cxx_std_20)
 target_compile_options(veyra_pushflow_bench PRIVATE /utf-8)
 target_link_libraries(veyra_pushflow_bench PRIVATE veyra_pipeline psapi)
 set_target_properties(veyra_pushflow_bench PROPERTIES OUTPUT_NAME PushFlowBench)
-add_dependencies(veyra_pushflow_bench veyra_shader_push_flow_pack veyra_shader_push_flow_unpack veyra_shader_push_flow_reconstruct)
+add_dependencies(veyra_pushflow_bench veyra_shader_push_flow_pack veyra_shader_push_flow_unpack veyra_shader_push_flow_reconstruct veyra_shader_push_guard veyra_shader_push_predict)
+# Header-only PCM gain checks do not need audio hardware, Qt or GPU runtimes.
+add_executable(veyra_audio_gain_tests tests/unit/AudioGainTests.cpp)
+target_compile_features(veyra_audio_gain_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_audio_gain_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+veyra_apply_warnings(veyra_audio_gain_tests)
 
 add_executable(veyra_pipeline_tests
   tests/unit/PipelineContractTests.cpp
@@ -685,6 +754,7 @@ endif()
 # ---------------------------------------------------------------------------
 if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avformat.h")
   add_library(veyra_media STATIC
+    src/media/PushFfmpegLog.cpp
     src/media/FFmpegDemuxer.cpp
     src/media/DemuxSession.cpp
     src/media/FFmpegVideoDecoder.cpp
@@ -697,7 +767,7 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
   target_compile_features(veyra_media PUBLIC cxx_std_20)
   # d3d11: the HEVC hardware path decodes on a private D3D11VA device and shares
   # the surfaces with the D3D12 graph as NT handles.
-  target_link_libraries(veyra_media PUBLIC veyra_base veyra_gfx d3d11)
+  target_link_libraries(veyra_media PUBLIC veyra_base veyra_gfx d3d11 bcrypt winhttp)
   if(VEYRA_ENABLE_DEINTERLACE)
     if(NOT EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavfilter/avfilter.h")
       message(FATAL_ERROR "Deinterlacing requires the filter prefix; run scripts/ffmpeg/build-deinterlace-module.py and set VEYRA_FFMPEG_ROOT to its prefix (or explicitly disable VEYRA_ENABLE_DEINTERLACE).")
@@ -710,6 +780,26 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
   target_include_directories(veyra_media PUBLIC ${FFMPEG_INCLUDE_DIRS})
   target_link_directories(veyra_media PUBLIC ${FFMPEG_LIBRARY_DIRS})
   target_link_libraries(veyra_media PUBLIC ${FFMPEG_LIBRARIES})
+  # libdovi (MIT): parses the RPU payload itself, including streams whose RPU sits
+  # in the enhancement layer with no dovi_config record for FFmpeg to follow.
+  option(VEYRA_ENABLE_LIBDOVI "Parse Dolby Vision RPU carried in enhancement-layer streams" ON)
+  set(VEYRA_LIBDOVI_ROOT "" CACHE PATH "External libdovi prefix; binaries/SDK stay outside source Git")
+  if(VEYRA_ENABLE_LIBDOVI)
+    find_path(VEYRA_LIBDOVI_INCLUDE libdovi/rpu_parser.h HINTS "${VEYRA_LIBDOVI_ROOT}/include")
+    find_library(VEYRA_LIBDOVI_LIBRARY NAMES dolby_vision.dll dovi libdovi HINTS "${VEYRA_LIBDOVI_ROOT}/lib")
+    find_file(VEYRA_LIBDOVI_RUNTIME NAMES dolby_vision.dll dovi.dll libdovi.dll HINTS "${VEYRA_LIBDOVI_ROOT}/bin")
+    if(NOT VEYRA_LIBDOVI_INCLUDE OR NOT VEYRA_LIBDOVI_LIBRARY OR NOT VEYRA_LIBDOVI_RUNTIME)
+      message(FATAL_ERROR "libdovi enabled: provide VEYRA_LIBDOVI_ROOT with matching include/lib/bin; see docs/PR_INTEGRATION_PLAN_2026-11-18.md. Explicitly disable VEYRA_ENABLE_LIBDOVI only for a reduced developer build.")
+    endif()
+    add_library(veyra_libdovi INTERFACE)
+    target_include_directories(veyra_libdovi INTERFACE "${VEYRA_LIBDOVI_INCLUDE}")
+    # Keep link.exe response files free of non-ANSI dependency paths.
+    configure_file("${VEYRA_LIBDOVI_LIBRARY}" "${CMAKE_CURRENT_BINARY_DIR}/veyra-libdovi.lib" COPYONLY)
+    target_link_libraries(veyra_libdovi INTERFACE "${CMAKE_CURRENT_BINARY_DIR}/veyra-libdovi.lib")
+    target_compile_definitions(veyra_libdovi INTERFACE VEYRA_HAVE_LIBDOVI=1)
+    target_link_libraries(veyra_media PUBLIC veyra_libdovi)
+    message(STATUS "libdovi external runtime: ${VEYRA_LIBDOVI_RUNTIME}")
+  endif()
 
   add_executable(veyra_media_probe
     tools/media_probe/main.cpp
@@ -765,7 +855,7 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
 
   # veyra_sources: product input sources (Playbook R3/R7). MediaFileSource
   # composes veyra_media; no second decode implementation exists.
-  add_dependencies(veyra_pipeline veyra_shader_push_hud_lock_update veyra_shader_push_hud_lock_compose veyra_shader_push_compare_sbs veyra_shader_push_compare_vertical veyra_shader_push_compare_raw veyra_shader_push_compare_overlay veyra_shader_push_layer_blend veyra_shader_push_canvas_convert veyra_shader_effect_exclusion veyra_shader_sr_resolve veyra_shader_nr_downsample veyra_shader_nr_residual veyra_shader_nr_temporal veyra_shader_nr_hold veyra_shader_nr_reuse_compose veyra_shader_nr_reuse_warp veyra_shader_flow_adapt veyra_shader_flow_refine veyra_shader_flow_fill veyra_shader_flow_claim veyra_shader_vfg_shot_change)
+  add_dependencies(veyra_pipeline veyra_shader_push_overlay veyra_shader_push_overlay_fill veyra_shader_push_overlay_compose veyra_shader_push_hud_lock_update veyra_shader_push_hud_lock_compose veyra_shader_push_hud_still veyra_shader_push_compare_sbs veyra_shader_push_compare_vertical veyra_shader_push_compare_raw veyra_shader_push_compare_overlay veyra_shader_push_layer_blend veyra_shader_push_canvas_convert veyra_shader_push_ambient_down veyra_shader_push_ambient_blur veyra_shader_effect_exclusion veyra_shader_sr_resolve veyra_shader_nr_downsample veyra_shader_nr_residual veyra_shader_nr_temporal veyra_shader_nr_hold veyra_shader_nr_reuse_compose veyra_shader_nr_reuse_warp veyra_shader_flow_adapt veyra_shader_flow_refine veyra_shader_flow_fill veyra_shader_flow_claim veyra_shader_vfg_shot_change)
   add_library(veyra_sources STATIC
     src/source/NativeCaptureSink.cpp
     src/source/MediaFileSource.cpp
@@ -829,6 +919,7 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
   target_include_directories(veyra_sources PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(veyra_sources PUBLIC veyra_pipeline veyra_media veyra_base)
   target_link_libraries(veyra_sources PRIVATE ${FFMPEG_LIBRARIES} strmiids ole32 oleaut32 d3d12 dxgi)
+  # Matching FFmpeg imports and external libdovi propagate through veyra_media.
   target_link_libraries(veyra_sources PRIVATE d3d11 windowsapp dwmapi)
 
   if(VEYRA_ENABLE_REMOTEPLAY)
@@ -902,6 +993,12 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
   target_compile_options(veyra_live_timing_tests PRIVATE /utf-8)
   target_include_directories(veyra_live_timing_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+  # NVENC recording tuning (two-pass, psycho-visual AQ) on a real encoder.
+  add_executable(veyra_nvenc_tuning_tests tests/integration/NvencTuningTests.cpp)
+  target_compile_features(veyra_nvenc_tuning_tests PRIVATE cxx_std_20)
+  target_compile_options(veyra_nvenc_tuning_tests PRIVATE /utf-8)
+  target_compile_definitions(veyra_nvenc_tuning_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_link_libraries(veyra_nvenc_tuning_tests PRIVATE veyra_sinks veyra_base d3d12 dxgi)
   add_executable(veyra_repair_contract_tests tests/unit/RepairContractTests.cpp)
   add_executable(veyra_subtitle_loading_tests tests/integration/SubtitleLoadingTests.cpp)
   add_executable(veyra_subtitle_text_tests tests/integration/SubtitleTextTests.cpp)
@@ -923,6 +1020,11 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
   # veyra_engine is linked for the subtitle engine (SRT/ASS/VTT parsing +
   # indexed cue lookup); FFmpeg import libraries come from its public surface.
   target_link_libraries(veyra_repair_contract_tests PRIVATE veyra_base veyra_engine ${FFMPEG_LIBRARIES})
+  # This suite keeps many EnhancementSettings copies and P5 RPU blobs alive at once;
+  # the default 1 MiB stack overflowed after the 2.0.7 test/struct growth (verified: it
+  # completes with a larger stack). Same remedy the other suites already use.
+  target_link_options(veyra_repair_contract_tests PRIVATE /STACK:33554432)
+
   target_compile_features(veyra_repair_contract_tests PRIVATE cxx_std_20)
   target_compile_definitions(veyra_repair_contract_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_include_directories(veyra_repair_contract_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -942,19 +1044,40 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
   target_compile_options(veyra_decode_profile_probe PRIVATE /utf-8 /WX-)
   target_compile_definitions(veyra_decode_profile_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
   target_link_libraries(veyra_decode_profile_probe PRIVATE d3d12 dxgi dxguid)
-  add_executable(veyra_fsr_probe tools/fsr_probe/main.cpp)
+  # Custom (Dolby Vision profile 5): runs the shipped YuvToLinearRgb.dxil over a
+  # decoded frame with the player's own root constants and dumps the working
+  # signal, so the profile-5 colour conversion can be diffed against an
+  # independent reference decode instead of being taken on trust.
+  add_executable(veyra_dovi_p5_probe tools/dovi_p5_probe/main.cpp)
+  target_compile_features(veyra_dovi_p5_probe PRIVATE cxx_std_20)
+  target_compile_options(veyra_dovi_p5_probe PRIVATE /utf-8 /WX-)
+  target_compile_definitions(veyra_dovi_p5_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE
+    VEYRA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
+  target_include_directories(veyra_dovi_p5_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${FFMPEG_INCLUDE_DIRS})
+  target_link_libraries(veyra_dovi_p5_probe PRIVATE d3d12 dxgi dxguid ${FFMPEG_LIBRARIES})
+  add_dependencies(veyra_dovi_p5_probe veyra_shader_yuv_to_rgb)
   add_executable(veyra_fsr_dispatch_tests tests/integration/FsrFgDispatchTests.cpp)
   target_compile_features(veyra_fsr_dispatch_tests PRIVATE cxx_std_20)
   target_link_libraries(veyra_fsr_dispatch_tests PRIVATE veyra_gfx d3d12 dxgi dxguid)
-  target_compile_features(veyra_fsr_probe PRIVATE cxx_std_20)
-  target_compile_options(veyra_fsr_probe PRIVATE /utf-8 /WX-)
-  target_compile_definitions(veyra_fsr_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
-  target_link_libraries(veyra_fsr_probe PRIVATE d3d12 dxgi dxguid)
-  add_executable(veyra_fsr_upscale_probe tools/fsr_upscale_probe/main.cpp)
-  target_compile_features(veyra_fsr_upscale_probe PRIVATE cxx_std_20)
-  target_compile_options(veyra_fsr_upscale_probe PRIVATE /utf-8 /WX-)
-  target_compile_definitions(veyra_fsr_upscale_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
-  target_link_libraries(veyra_fsr_upscale_probe PRIVATE d3d12 dxgi dxguid)
+# Everything that touches media headers (NetworkInput, Dovi, the audio tests) needs these.
+# Upstream relies on its own build environment exporting them; we add them globally.
+include_directories(${FFMPEG_INCLUDE_DIRS})
+
+  # The FSR probes include the FidelityFX SDK headers directly, so they cannot be built
+  # without the local SDK tree (same guard as the FSR backend above). They are diagnostic
+  # tools only; the player and the tests do not need them.
+  if(EXISTS "${VEYRA_FIDELITYFX2_ROOT}/api/include/ffx_api_loader.h")
+    add_executable(veyra_fsr_probe tools/fsr_probe/main.cpp)
+    target_compile_features(veyra_fsr_probe PRIVATE cxx_std_20)
+    target_compile_options(veyra_fsr_probe PRIVATE /utf-8 /WX-)
+    target_compile_definitions(veyra_fsr_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    target_link_libraries(veyra_fsr_probe PRIVATE d3d12 dxgi dxguid)
+    add_executable(veyra_fsr_upscale_probe tools/fsr_upscale_probe/main.cpp)
+    target_compile_features(veyra_fsr_upscale_probe PRIVATE cxx_std_20)
+    target_compile_options(veyra_fsr_upscale_probe PRIVATE /utf-8 /WX-)
+    target_compile_definitions(veyra_fsr_upscale_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    target_link_libraries(veyra_fsr_upscale_probe PRIVATE d3d12 dxgi dxguid)
+  endif()
   add_executable(veyra_capture_color_tests tests/unit/CaptureColorContractTests.cpp)
   add_executable(veyra_capture_format_selection_tests tests/unit/CaptureFormatSelectionTests.cpp)
   target_compile_features(veyra_capture_format_selection_tests PRIVATE cxx_std_20)
@@ -1017,6 +1140,225 @@ target_include_directories(veyra_frame_input_tests PRIVATE ${CMAKE_CURRENT_SOURC
 add_executable(veyra_push_archive_paths_tests tests/unit/PushArchivePathsTests.cpp)
 target_compile_features(veyra_push_archive_paths_tests PRIVATE cxx_std_20)
 target_include_directories(veyra_push_archive_paths_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS comparison clips without graphics (engine/RecordingComparePlan.h, pure): the clip quality rules,
+# the Reveal layout's timing and its line.
+add_executable(veyra_push_compare_plan_tests tests/unit/PushComparePlanTests.cpp src/engine/RecordingComparePlan.cpp)
+target_compile_features(veyra_push_compare_plan_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_compare_plan_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS frame generation health (engine/PushFgHealth.h, pure): on and nothing generated is said, with its cause.
+# PushFPS 60 -> 30 selection below 30 FPS (engine/CaptureHalfRate.h, pure; also builds with g++).
+add_executable(veyra_push_half_rate_tests tests/unit/PushHalfRateTests.cpp)
+target_compile_features(veyra_push_half_rate_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_half_rate_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS Dolby Vision profile 8.4 described as PQ (source/DolbyVision.h, pure).
+add_executable(veyra_push_dolby_vision_tests tests/unit/PushDolbyVisionTests.cpp)
+target_compile_features(veyra_push_dolby_vision_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_dolby_vision_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: may a display's reported peak scale the HDR tone curve (gfx/PushDisplayPeak.h, pure; also builds with g++).
+add_executable(veyra_push_display_peak_tests tests/unit/PushDisplayPeakTests.cpp)
+target_compile_features(veyra_push_display_peak_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_display_peak_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: the line of the live split comparison (engine/PushCompareLine.h, pure; also builds with g++).
+add_executable(veyra_push_measure_clock_tests tests/unit/PushMeasureClockTests.cpp)
+target_compile_features(veyra_push_measure_clock_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_measure_clock_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_compare_line_tests tests/unit/PushCompareLineTests.cpp)
+target_compile_features(veyra_push_compare_line_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_compare_line_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS lip sync by hand (sink/PushAudioTrim.h, pure; also builds with g++).
+add_executable(veyra_push_audio_trim_tests tests/unit/PushAudioTrimTests.cpp)
+target_compile_features(veyra_push_audio_trim_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_audio_trim_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS Crosshair Hold, the rule itself (pipeline/PushOverlay.h, pure; also builds with g++).
+add_executable(veyra_push_overlay_tests tests/unit/PushOverlayTests.cpp)
+target_compile_features(veyra_push_overlay_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_overlay_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS still rule (pipeline/PushHudStill.h, pure; also builds with g++).
+add_executable(veyra_push_hud_still_tests tests/unit/PushHudStillTests.cpp)
+target_compile_features(veyra_push_hud_still_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_hud_still_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: which sound input belongs to a capture card (source/PushCaptureAudioSuggest.h, pure; also builds with g++).
+add_executable(veyra_push_capture_audio_suggest_tests tests/unit/PushCaptureAudioSuggestTests.cpp)
+target_compile_features(veyra_push_capture_audio_suggest_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_capture_audio_suggest_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: the recorder's standard bitrate and its scale (engine/PushRecordQuality.h, pure; also builds with g++).
+add_executable(veyra_push_record_quality_tests tests/unit/PushRecordQualityTests.cpp)
+target_compile_features(veyra_push_record_quality_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_record_quality_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: where a recording in parts is cut, and which part a sound packet belongs to (engine/PushRecordParts.h, pure; also builds with g++).
+add_executable(veyra_push_record_parts_tests tests/unit/PushRecordPartsTests.cpp)
+target_compile_features(veyra_push_record_parts_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_record_parts_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: what the original's side of a comparison clip is called (engine/PushCompareName.h, pure; also builds with g++).
+add_executable(veyra_push_compare_name_tests tests/unit/PushCompareNameTests.cpp)
+target_compile_features(veyra_push_compare_name_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_compare_name_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: how long a translated subtitle line stays after its original went away (ui/PushCaptionHold.h, pure; also builds with g++).
+add_executable(veyra_push_caption_hold_tests tests/unit/PushCaptionHoldTests.cpp)
+target_compile_features(veyra_push_caption_hold_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_caption_hold_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: a fixed output cap fitted to the screen the window is on (engine/PushDisplayCap.h, pure; also builds with g++).
+add_executable(veyra_push_display_cap_tests tests/unit/PushDisplayCapTests.cpp)
+target_compile_features(veyra_push_display_cap_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_display_cap_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: PS5 Remote Play's sound sync is told when the shown frame arrived (remoteplay/PresentedArrivals.h, pure; also builds with g++).
+add_executable(veyra_push_remote_sync_tests tests/unit/PushRemoteSyncTests.cpp)
+target_compile_features(veyra_push_remote_sync_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_remote_sync_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: a frame generation pair's learned phase is kept through a gap in readings (engine/LivePairLatency.h, pure; also builds with g++).
+add_executable(veyra_push_pair_phase_tests tests/unit/PushPairPhaseTests.cpp)
+target_compile_features(veyra_push_pair_phase_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_pair_phase_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: volume above 100 % turns loud peaks down where they were cut off (sink/PushBoostLimiter.h, pure; also builds with g++).
+add_executable(veyra_push_boost_limiter_tests tests/unit/PushBoostLimiterTests.cpp)
+target_compile_features(veyra_push_boost_limiter_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_boost_limiter_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: the PS5 pairing fields as people type them, which controller is read, and the no-controller notice
+# (remoteplay/PushPairingInput.h, PushPadChoice.h; pure with Validation.cpp; also builds with g++).
+add_executable(veyra_push_pairing_input_tests tests/unit/PushPairingInputTests.cpp src/remoteplay/Validation.cpp)
+target_compile_features(veyra_push_pairing_input_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_pairing_input_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: the PSN Account ID through Sony's own sign-in (remoteplay/PushPsnSignIn.h; pure with Validation.cpp).
+add_executable(veyra_push_psn_sign_in_tests tests/unit/PushPsnSignInTests.cpp src/remoteplay/Validation.cpp)
+target_compile_features(veyra_push_psn_sign_in_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_psn_sign_in_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: mouse and keyboard as a controller (remoteplay/PushKbm.h; pure, also builds with g++).
+add_executable(veyra_push_kbm_tests tests/unit/PushKbmTests.cpp)
+target_compile_features(veyra_push_kbm_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_kbm_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS 4.5.9: when the Xbox stream's controller timer stops (remoteplay/PushStreamPad.h), with the
+# bridge's timing simulated and the keys turned into the Xbox report; pure, also builds with g++.
+add_executable(veyra_push_stream_pad_tests tests/unit/PushStreamPadTests.cpp)
+target_compile_features(veyra_push_stream_pad_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_stream_pad_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS 4.6: the time a WASAPI capture input gives its sound (WasapiPacketClock; header only, uses windows.h's types).
+add_executable(veyra_push_wasapi_clock_tests tests/unit/PushWasapiClockTests.cpp)
+target_compile_features(veyra_push_wasapi_clock_tests PRIVATE cxx_std_20)
+target_compile_definitions(veyra_push_wasapi_clock_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_include_directories(veyra_push_wasapi_clock_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS 4.6: the controller's buttons put on other buttons (remoteplay/PushPadRemap.h, pure; also builds with g++).
+add_executable(veyra_push_pad_remap_tests tests/unit/PushPadRemapTests.cpp)
+target_compile_features(veyra_push_pad_remap_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_pad_remap_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+add_executable(veyra_push_audio_recovery_tests tests/unit/PushAudioRecoveryTests.cpp)
+target_compile_features(veyra_push_audio_recovery_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_audio_recovery_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+add_executable(veyra_push_pad_registration_tests tests/unit/PushPadRegistrationTests.cpp)
+target_compile_features(veyra_push_pad_registration_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_pad_registration_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+add_executable(veyra_push_annexb_tests tests/unit/PushAnnexBTests.cpp)
+target_compile_features(veyra_push_annexb_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_annexb_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: how long a PS5 reconnect waits (remoteplay/PushRetryWait.h) and FFmpeg's lines in the log
+# (media/PushLogLimiter.h); both pure, also build with g++.
+add_executable(veyra_push_packet_stamps_tests tests/unit/PushPacketStampsTests.cpp)
+target_compile_features(veyra_push_packet_stamps_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_packet_stamps_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_stream_size_tests tests/unit/PushStreamSizeTests.cpp)
+target_compile_features(veyra_push_stream_size_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_stream_size_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_retry_wait_tests tests/unit/PushRetryWaitTests.cpp)
+target_compile_features(veyra_push_retry_wait_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_retry_wait_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_free_sync_tests tests/unit/PushFreeSyncTests.cpp)
+target_compile_features(veyra_push_free_sync_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_free_sync_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_log_limiter_tests tests/unit/PushLogLimiterTests.cpp)
+target_compile_features(veyra_push_log_limiter_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_log_limiter_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: which video device is the capture card (source/PushCaptureDevicePick.h, pure; also builds with g++).
+add_executable(veyra_push_capture_device_pick_tests tests/unit/PushCaptureDevicePickTests.cpp)
+target_compile_features(veyra_push_capture_device_pick_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_capture_device_pick_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: a sharper capture format at another frame rate (source/PushCaptureSharper.h, pure; also builds with g++).
+add_executable(veyra_push_capture_sharper_tests tests/unit/PushCaptureSharperTests.cpp)
+target_compile_features(veyra_push_capture_sharper_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_capture_sharper_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: asking a device driver without waiting for ever (source/PushTimedProbe.h, pure; also builds with g++).
+add_executable(veyra_push_timed_probe_tests tests/unit/PushTimedProbeTests.cpp)
+target_compile_features(veyra_push_timed_probe_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_timed_probe_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS: the graphics card's load as Task Manager counts it (ui/PushGpuLoad.h, pure; also builds with g++).
+add_executable(veyra_push_gpu_load_tests tests/unit/PushGpuLoadTests.cpp)
+target_compile_features(veyra_push_gpu_load_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_gpu_load_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_present_scaling_tests tests/unit/PushPresentScalingTests.cpp)
+target_compile_features(veyra_push_present_scaling_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_present_scaling_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_clip_markers_tests tests/unit/PushClipMarkersTests.cpp)
+target_compile_features(veyra_push_clip_markers_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_clip_markers_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_control_tests tests/unit/PushControlTests.cpp)
+target_compile_features(veyra_push_control_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_control_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_ocr_tests tests/unit/PushOcrTests.cpp)
+target_compile_features(veyra_push_ocr_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_ocr_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS reading the text on the picture (ui/PushOcr.h): Windows' own recogniser on a picture drawn by the test.
+add_executable(veyra_push_ocr_windows_tests tests/integration/PushOcrWindowsTests.cpp src/ui/PushOcrWinrt.cpp)
+target_compile_features(veyra_push_ocr_windows_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_ocr_windows_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(veyra_push_ocr_windows_tests PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_options(veyra_push_ocr_windows_tests PRIVATE /utf-8 /EHsc)
+target_link_libraries(veyra_push_ocr_windows_tests PRIVATE windowsapp windowscodecs)
+# PushFPS 4.7 Native mode: PushFPS Native's own files read and written as it does (ui/PushNativeFiles.h; pure,
+# also builds with g++).
+add_executable(veyra_push_native_files_tests tests/unit/PushNativeFilesTests.cpp)
+target_compile_features(veyra_push_native_files_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_native_files_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS Discord status: what is shown and every byte written (ui/PushDiscordPresence.h; pure, also builds
+# with g++), and the connection against a pretend Discord on pipes of the test's own (ui/PushDiscordClient.h).
+add_executable(veyra_push_discord_presence_tests tests/unit/PushDiscordPresenceTests.cpp)
+target_compile_features(veyra_push_discord_presence_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_discord_presence_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(veyra_push_discord_client_tests tests/integration/PushDiscordClientTests.cpp src/ui/PushDiscordClient.cpp)
+target_compile_features(veyra_push_discord_client_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_discord_client_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(veyra_push_discord_client_tests PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_options(veyra_push_discord_client_tests PRIVATE /utf-8 /EHsc)
+target_link_libraries(veyra_push_discord_client_tests PRIVATE veyra_base)
+add_executable(veyra_push_fg_health_tests tests/unit/PushFgHealthTests.cpp)
+target_compile_features(veyra_push_fg_health_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_fg_health_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS PushFlow half precision (engine/PushHalfApproval.h, pure): a pass holds for one card, driver and version.
+add_executable(veyra_push_half_approval_tests tests/unit/PushHalfApprovalTests.cpp)
+target_compile_features(veyra_push_half_approval_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_half_approval_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS crop of the picture in the view (engine/PreviewView.h, pure): the kept part fits, fills or is stretched.
+add_executable(veyra_push_view_crop_tests tests/unit/PushViewCropTests.cpp)
+target_compile_features(veyra_push_view_crop_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_view_crop_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFlow's motion contract and motion size (pushflow/PushFlowMotion.h, pure): the reference its shader is tested against.
+add_executable(veyra_push_flow_motion_tests tests/unit/PushFlowMotionTests.cpp)
+target_compile_features(veyra_push_flow_motion_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_flow_motion_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFlow 2's Response, first step (engine/PushResponse.h, pure): does the picture's motion follow the stick?
+add_executable(veyra_push_response_tests tests/unit/PushResponseTests.cpp)
+target_compile_features(veyra_push_response_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_response_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFlow 2's Predict, the rule for one pixel and where the frames stand in time (pushflow/PushFlowPredict.h, pure).
+add_executable(veyra_push_flow_predict_tests tests/unit/PushFlowPredictTests.cpp)
+target_compile_features(veyra_push_flow_predict_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_flow_predict_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFlow 2's Guard, the decision (pushflow/PushFlowGuard.h, pure): which tiles show the nearer real frame.
+add_executable(veyra_push_flow_guard_tests tests/unit/PushFlowGuardTests.cpp)
+target_compile_features(veyra_push_flow_guard_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_flow_guard_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFlow 2's experiment switches (pushflow/PushFlow2.h, pure): off unless asked for, damaged preferences, the emergency stop.
+add_executable(veyra_push_flow2_tests tests/unit/PushFlow2Tests.cpp)
+target_compile_features(veyra_push_flow2_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_flow2_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS performance report (engine/PushPerfReport.h, pure): what was measured, and nothing personal.
+add_executable(veyra_push_perf_report_tests tests/unit/PushPerfReportTests.cpp)
+target_compile_features(veyra_push_perf_report_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_perf_report_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# PushFPS crash notice: the summary a user can copy holds nothing personal (engine/PushCrashNote.h, pure).
+add_executable(veyra_push_crash_note_tests tests/unit/PushCrashNoteTests.cpp)
+target_compile_features(veyra_push_crash_note_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_push_crash_note_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # PushFPS adaptive frame generation: per-pair multiplier choice and its hold.
 add_executable(veyra_push_adaptive_fg_tests tests/unit/PushAdaptiveFgTests.cpp)
 target_compile_features(veyra_push_adaptive_fg_tests PRIVATE cxx_std_20)
@@ -1035,10 +1377,22 @@ add_executable(veyra_sound_profile_tests tests/unit/SoundProfileTests.cpp src/si
   target_include_directories(veyra_push_studio_sources_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_features(veyra_push_audio_mix_tests PRIVATE cxx_std_20)
   target_include_directories(veyra_push_audio_mix_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  if(VEYRA_ENABLE_LIBDOVI)
+    add_executable(veyra_libdovi_bridge_tests tests/unit/LibDoviBridgeTests.cpp)
+    target_compile_features(veyra_libdovi_bridge_tests PRIVATE cxx_std_20)
+    target_include_directories(veyra_libdovi_bridge_tests PRIVATE include ${FFMPEG_INCLUDE_DIRS})
+    target_link_libraries(veyra_libdovi_bridge_tests PRIVATE veyra_libdovi ${FFMPEG_LIBRARIES})
+  endif()
+  add_executable(veyra_buffering_gate_tests tests/unit/BufferingGateTests.cpp)
+  target_compile_features(veyra_buffering_gate_tests PRIVATE cxx_std_20)
+  target_compile_options(veyra_buffering_gate_tests PRIVATE /utf-8)
+  target_include_directories(veyra_buffering_gate_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_executable(veyra_audio_timeline_tests tests/integration/AudioTimelineTests.cpp)
+  target_include_directories(veyra_audio_timeline_tests PRIVATE ${FFMPEG_INCLUDE_DIRS})
   target_compile_features(veyra_audio_timeline_tests PRIVATE cxx_std_20)
   target_link_libraries(veyra_audio_timeline_tests PRIVATE veyra_sinks)
   add_executable(veyra_capture_audio_tests tests/integration/CaptureAudioTests.cpp)
+  target_include_directories(veyra_capture_audio_tests PRIVATE ${FFMPEG_INCLUDE_DIRS})
   add_executable(veyra_avermedia_switch_tests tests/unit/AverMediaAudioSwitchTests.cpp)
   target_compile_features(veyra_avermedia_switch_tests PRIVATE cxx_std_20)
   target_compile_definitions(veyra_avermedia_switch_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
@@ -1115,6 +1469,9 @@ add_executable(veyra_sound_profile_tests tests/unit/SoundProfileTests.cpp src/si
   target_compile_features(veyra_magewell_probe PRIVATE cxx_std_20)
   target_compile_definitions(veyra_magewell_probe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
   target_link_libraries(veyra_magewell_probe PRIVATE veyra_sources)
+  add_executable(veyra_magewell_frame_pump_tests tests/unit/MagewellFramePumpTests.cpp)
+  target_compile_features(veyra_magewell_frame_pump_tests PRIVATE cxx_std_20)
+  target_include_directories(veyra_magewell_frame_pump_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/source)
   add_executable(veyra_stream_decode_bench tools/stream_decode_bench/main.cpp)
   target_compile_features(veyra_stream_decode_bench PRIVATE cxx_std_20)
   target_compile_definitions(veyra_stream_decode_bench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
@@ -1295,7 +1652,20 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   target_link_libraries(veyra_update_checker PUBLIC Qt6::Core Qt6::Gui Qt6::Network crypt32 bcrypt)
   add_library(veyra_qml_bridge STATIC src/ui/QmlExportQueueModel.cpp include/veyra/ui/QmlExportQueueModel.h src/ui/QmlPlayerBridge.cpp src/ui/ThumbnailProvider.cpp
     src/ui/PlaylistModel.cpp include/veyra/ui/PlaylistModel.h
+    src/ui/LiveTranslation.cpp src/ui/LiveTranslation.h
+    src/ui/TranslationAssets.cpp src/ui/TranslationAssets.h
+    src/ui/WinCaptionReader.cpp src/ui/WinCaptionReader.h
+    # PushFPS: reading the text on the picture with Windows' recogniser (no Qt in this file).
+    src/ui/PushOcrWinrt.cpp include/veyra/ui/PushOcr.h
+    # PushFPS: the keyboard and mouse as a controller for a console (remoteplay/PushKbm.h has the rules).
+    src/ui/PushKbmCapture.cpp include/veyra/ui/PushKbmCapture.h
+    # PushFPS: the Discord status (ui/PushDiscordPresence.h decides, PushDiscordClient carries it to Discord).
+    src/ui/PushDiscordClient.cpp include/veyra/ui/PushDiscordClient.h include/veyra/ui/PushDiscordPresence.h
     include/veyra/ui/QmlPlayerBridge.h include/veyra/ui/ThumbnailProvider.h
+    # PushFPS streaming mode: a scene source's live picture for the interface.
+    src/ui/PushSourceImageProvider.cpp include/veyra/ui/PushSourceImageProvider.h
+    # Custom: the start-up format badge, same layered-window construction.
+    src/media/FormatBadgeWindow.cpp
     # P4-c: the existing subtitle renderer, reused as-is (no second renderer).
     apps/veyra/ui/SubtitleOverlay.cpp)
   set_source_files_properties(apps/veyra/ui/SubtitleOverlay.cpp PROPERTIES COMPILE_OPTIONS /utf-8)
@@ -1304,7 +1674,14 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   # Keep bridge domains explicit: no source glob or duplicate runtime state.
   target_sources(veyra_qml_bridge PRIVATE
     src/ui/bridge/PushFps.cpp
+    src/ui/bridge/PushTools.cpp
     src/ui/bridge/PushStream.cpp
+    src/ui/bridge/PushControl.cpp
+    src/ui/bridge/PushKbm.cpp
+    src/ui/bridge/PushDiscord.cpp
+    src/ui/bridge/PushNative.cpp
+    src/ui/PushNativeMode.cpp include/veyra/ui/PushNativeMode.h
+    src/ui/bridge/PushOcr.cpp
     src/ui/bridge/PushStudio.cpp
     src/ui/bridge/PushFrameInput.cpp
     src/ui/bridge/PushLatencyTest.cpp
@@ -1325,7 +1702,11 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
     src/ui/bridge/Enhancement.cpp
     src/ui/bridge/Chain.cpp
     src/ui/bridge/Recording.cpp
+    src/ui/bridge/VirtualCamera.cpp
     src/ui/bridge/View.cpp
+    # Custom (Chrome bridge): local HTTP endpoint the browser extension posts to.
+    src/ui/bridge/PlaybackServer.cpp
+    include/veyra/ui/PlaybackServer.h
     src/ui/QmlPlayerBridge_p.h)
   set_target_properties(veyra_qml_bridge PROPERTIES AUTOMOC ON)
   # Interface language (UiLanguage.h): its own small library so the streaming models,
@@ -1336,6 +1717,10 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   target_include_directories(veyra_ui_i18n PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(veyra_ui_i18n PUBLIC veyra_base Qt6::Core)
   target_link_libraries(veyra_qml_bridge PUBLIC veyra_ui_i18n veyra_update_checker)
+  add_executable(veyra_playback_server_tests tests/unit/PlaybackServerTests.cpp src/ui/bridge/PlaybackServer.cpp include/veyra/ui/PlaybackServer.h)
+  set_target_properties(veyra_playback_server_tests PROPERTIES AUTOMOC ON)
+  target_compile_features(veyra_playback_server_tests PRIVATE cxx_std_20)
+  target_link_libraries(veyra_playback_server_tests PRIVATE veyra_base Qt6::Core Qt6::Network)
   add_executable(veyra_ui_i18n_tests tests/unit/UiLanguageTests.cpp)
   target_compile_options(veyra_ui_i18n_tests PRIVATE /utf-8)
   target_link_libraries(veyra_ui_i18n_tests PRIVATE veyra_ui_i18n)
@@ -1373,7 +1758,7 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   # Widgets is needed only for QFileDialog: the native file picker is the one
   # piece of the old shell worth keeping, and its own dialog is what users
   # expect from a desktop app. No QWidget UI is created.
-  target_link_libraries(veyra_qml_bridge PUBLIC veyra_engine Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Widgets PRIVATE shell32)
+  target_link_libraries(veyra_qml_bridge PUBLIC veyra_engine Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Widgets Qt6::Network PRIVATE shell32 ole32 oleaut32 uiautomationcore iphlpapi ws2_32)
   add_executable(veyra_playlist_tests tests/unit/PlaylistModelTests.cpp src/ui/PlaylistModel.cpp include/veyra/ui/PlaylistModel.h)
   set_target_properties(veyra_playlist_tests PROPERTIES AUTOMOC ON)
   target_compile_features(veyra_playlist_tests PRIVATE cxx_std_20)
@@ -1382,6 +1767,15 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   target_link_libraries(veyra_playlist_tests PRIVATE Qt6::Core)
   find_package(Qt6 COMPONENTS Test)
   if(TARGET Qt6::Test)
+    add_executable(veyra_live_translation_tests tests/integration/LiveTranslationTests.cpp)
+    target_compile_features(veyra_live_translation_tests PRIVATE cxx_std_20)
+    target_compile_options(veyra_live_translation_tests PRIVATE /utf-8)
+    target_link_libraries(veyra_live_translation_tests PRIVATE veyra_qml_bridge Qt6::Test)
+    add_executable(veyra_audio_volume_bridge_tests tests/integration/AudioVolumeBridgeTests.cpp)
+    target_compile_features(veyra_audio_volume_bridge_tests PRIVATE cxx_std_20)
+    target_compile_options(veyra_audio_volume_bridge_tests PRIVATE /utf-8)
+    target_link_options(veyra_audio_volume_bridge_tests PRIVATE /STACK:8388608)
+    target_link_libraries(veyra_audio_volume_bridge_tests PRIVATE veyra_qml_bridge Qt6::Test)
     add_executable(veyra_update_checker_tests tests/unit/UpdateCheckerTests.cpp)
     set_target_properties(veyra_update_checker_tests PROPERTIES AUTOMOC ON)
     target_compile_options(veyra_update_checker_tests PRIVATE /utf-8)
@@ -1431,6 +1825,12 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   # PushFPS: the shipped program is PushFPS.exe. The target keeps Veyra's name so upstream
   # CMake changes keep merging; the program finds itself through GetModuleFileNameW.
   set_target_properties(veyra_qml_ui PROPERTIES OUTPUT_NAME PushFPS)
+  add_dependencies(veyra_qml_ui veyra_virtualcam_components)
+  if(VEYRA_ENABLE_LIBDOVI)
+    add_custom_target(veyra_libdovi_runtime ALL
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${VEYRA_LIBDOVI_RUNTIME}" "$<TARGET_FILE_DIR:veyra_qml_ui>")
+    add_dependencies(veyra_qml_ui veyra_libdovi_runtime)
+  endif()
   # The QML copy is its own always-run step rather than a POST_BUILD of the link:
   # its two long E:/项目 paths on the link statement pushed that command past
   # CMake's response-file threshold, and link.exe reads response files in the
@@ -1663,7 +2063,7 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   target_link_libraries(veyra_repair_fg_tests PRIVATE veyra_pipeline veyra_sinks veyra_nvof)
 
   # Headless quality-core runner (Playbook R3.3): the phase5 gate's quality
-  add_library(veyra_engine STATIC src/engine/EngineController.cpp src/engine/EngineWatchdog.cpp src/engine/PreviewGpuSession.cpp src/engine/EngineControllerImage.cpp src/engine/PosterFrame.cpp src/engine/EffectChain.cpp src/engine/PresetLibrary.cpp src/ui/PlayerUiFacade.cpp src/engine/TiledImageProcessor.cpp src/engine/PresetStore.cpp src/engine/VideoPresenter.cpp src/engine/DisplayStateService.cpp src/engine/VideoExportJob.cpp src/engine/ExportStreams.cpp src/engine/ExportQueue.cpp src/engine/ExportJobManager.cpp src/engine/Subtitles.cpp src/engine/FgCompatibilityProbe.cpp src/engine/LiveRecorder.cpp src/engine/ReplayBuffer.cpp src/engine/MicrophoneCapture.cpp src/engine/PushHud.cpp src/engine/PushHudSampler.cpp src/engine/RecordingCompare.cpp src/engine/LiveStream.cpp src/engine/Mp4Finalize.cpp src/engine/PushAudioMix.cpp src/engine/PushStreamOverlay.cpp src/engine/PushLayerSources.cpp src/engine/PushLayerSourcesShape.cpp src/engine/PushAuxAudio.cpp src/engine/PushAuxFifo.cpp src/engine/PushQuality.cpp src/engine/PushQualityProbe.cpp src/engine/PushInputLatency.cpp src/engine/PushInputLatencyProbe.cpp)
+  add_library(veyra_engine STATIC src/engine/EngineController.cpp src/engine/EngineWatchdog.cpp src/engine/PreviewGpuSession.cpp src/engine/EngineControllerImage.cpp src/engine/PosterFrame.cpp src/engine/EffectChain.cpp src/engine/PresetLibrary.cpp src/ui/PlayerUiFacade.cpp src/engine/TiledImageProcessor.cpp src/engine/PresetStore.cpp src/engine/VideoPresenter.cpp src/engine/PushMeasureClockDraw.cpp src/engine/DisplayStateService.cpp src/engine/VideoExportJob.cpp src/engine/ExportStreams.cpp src/engine/ExportQueue.cpp src/engine/ExportJobManager.cpp src/engine/Subtitles.cpp src/engine/FgCompatibilityProbe.cpp src/engine/LiveRecorder.cpp src/engine/PushPartWriter.cpp src/engine/ReplayBuffer.cpp src/engine/MicrophoneCapture.cpp src/engine/PushHud.cpp src/engine/PushHudSampler.cpp src/engine/RecordingCompare.cpp src/engine/RecordingComparePlan.cpp src/engine/LiveStream.cpp src/engine/Mp4Finalize.cpp src/engine/PushAudioMix.cpp src/engine/PushStreamOverlay.cpp src/engine/PushLayerSources.cpp src/engine/PushLayerSourcesShape.cpp src/engine/PushAuxAudio.cpp src/engine/PushAuxFifo.cpp src/engine/PushQuality.cpp src/engine/PushQualityProbe.cpp src/engine/PushInputLatency.cpp src/engine/PushInputLatencyProbe.cpp)
   target_sources(veyra_pipeline PRIVATE src/guidance/AmdOpticalFlow.cpp
     src/guidance/GpuDisOpticalFlow.cpp third_party/gpu-dis/src/gpu/native_strict_dis_provider.cpp)
   target_include_directories(veyra_pipeline PRIVATE third_party/gpu-dis/src/gpu)
@@ -1679,11 +2079,29 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
       "${VEYRA_FIDELITYFX_ROOT}/bin/ffx_sdk/ffx_backend_dx12_x64.lib")
   endif()
   target_compile_features(veyra_engine PUBLIC cxx_std_20)
+  target_sources(veyra_engine PRIVATE src/engine/VirtualCamera.cpp src/virtualcam/CameraRegistration.cpp)
+  target_link_libraries(veyra_engine PUBLIC veyra_virtualcam_transport advapi32)
+  add_dependencies(veyra_engine veyra_shader_virtual_camera_nv12)
   target_compile_options(veyra_engine PRIVATE /utf-8)
   target_compile_definitions(veyra_engine PUBLIC VEYRA_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" VEYRA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
   target_link_libraries(veyra_engine PUBLIC veyra_pipeline veyra_sources veyra_sinks veyra_ngx veyra_nvof)
   # PushFPS streaming mode sources: Media Foundation source reader (webcam, video file), GDI (windows).
   target_link_libraries(veyra_engine PRIVATE mfreadwrite mfplat mfuuid mf gdi32 user32 mmdevapi)
+  # PushFPS: PushFlow through the real enhancement graph, as the program runs it (the test 3.2.0 lacked:
+  # the graph never offered PushFlow a pair, and the tests that drive PushFlowBackend directly could not see it).
+  add_executable(veyra_push_flow_graph_tests tests/integration/PushFlowGraphTests.cpp)
+  target_compile_features(veyra_push_flow_graph_tests PRIVATE cxx_std_20)
+  target_compile_options(veyra_push_flow_graph_tests PRIVATE /utf-8)
+  target_include_directories(veyra_push_flow_graph_tests PRIVATE ${FFMPEG_INCLUDE_DIRS})
+  target_link_libraries(veyra_push_flow_graph_tests PRIVATE veyra_engine)
+  # PushFPS: PushFlow 2's Predict through the whole engine with a live source (a Frame Input channel fed by
+  # the test itself): the engine's side of Predict, which no graph test reaches.
+  add_executable(veyra_push_predict_engine_tests tests/integration/PushPredictEngineTests.cpp)
+  target_compile_features(veyra_push_predict_engine_tests PRIVATE cxx_std_20)
+  target_compile_options(veyra_push_predict_engine_tests PRIVATE /utf-8)
+  target_include_directories(veyra_push_predict_engine_tests PRIVATE ${FFMPEG_INCLUDE_DIRS})
+  target_link_libraries(veyra_push_predict_engine_tests PRIVATE veyra_engine)
+  target_link_options(veyra_push_predict_engine_tests PRIVATE /STACK:8388608)
   # PushFPS going live: RTMP/RTMPS outputs against a local MediaMTX (tests/data/stream/run-live-stream-tests.sh).
   add_executable(veyra_live_stream_tests tests/integration/LiveStreamTests.cpp src/engine/LiveStream.cpp)
   target_compile_features(veyra_live_stream_tests PRIVATE cxx_std_20)
@@ -1696,6 +2114,12 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   target_compile_options(veyra_mp4_finalize_tests PRIVATE /utf-8)
   target_include_directories(veyra_mp4_finalize_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${FFMPEG_INCLUDE_DIRS})
   target_link_libraries(veyra_mp4_finalize_tests PRIVATE ${FFMPEG_LIBRARIES})
+  # PushFPS: a recording in parts, cut without a gap: the files themselves (engine/PushPartWriter.h).
+  add_executable(veyra_push_part_writer_tests tests/unit/PushPartWriterTests.cpp src/engine/PushPartWriter.cpp src/engine/Mp4Finalize.cpp)
+  target_compile_features(veyra_push_part_writer_tests PRIVATE cxx_std_20)
+  target_compile_options(veyra_push_part_writer_tests PRIVATE /utf-8)
+  target_include_directories(veyra_push_part_writer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${FFMPEG_INCLUDE_DIRS})
+  target_link_libraries(veyra_push_part_writer_tests PRIVATE ${FFMPEG_LIBRARIES})
   add_executable(veyra_vfg_export_probe tests/integration/VfgExportProbe.cpp)
   target_compile_features(veyra_vfg_export_probe PRIVATE cxx_std_20)
   target_compile_options(veyra_vfg_export_probe PRIVATE /utf-8)
@@ -1802,6 +2226,11 @@ target_link_options(veyra_hdr_tuning_tests PRIVATE /STACK:33554432)
   target_compile_definitions(veyra_repair_preset_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_include_directories(veyra_repair_preset_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_executable(veyra_replay_buffer_tests tests/unit/ReplayBufferTests.cpp src/engine/ReplayBuffer.cpp src/sink/RecordingAudioTap.cpp)
+  add_executable(veyra_virtualcam_gpu_tests tests/integration/VirtualCameraGpuTests.cpp)
+  target_compile_features(veyra_virtualcam_gpu_tests PRIVATE cxx_std_20)
+  target_compile_options(veyra_virtualcam_gpu_tests PRIVATE /utf-8)
+  target_compile_definitions(veyra_virtualcam_gpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(veyra_virtualcam_gpu_tests PRIVATE veyra_engine)
   target_compile_features(veyra_replay_buffer_tests PRIVATE cxx_std_20)
   target_compile_options(veyra_replay_buffer_tests PRIVATE /utf-8)
   target_compile_definitions(veyra_replay_buffer_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -1905,9 +2334,18 @@ target_link_options(veyra_hdr_tuning_tests PRIVATE /STACK:33554432)
       target_link_libraries(veyra_qml_bridge PUBLIC $<TARGET_LINKER_FILE:SDL3::SDL3-static>)
       target_link_libraries(veyra_qml_bridge PRIVATE SDL3::Headers)
     endif()
+    add_executable(veyra_remoteplay_source_tests tests/remoteplay/SourceTests.cpp)
+    target_compile_features(veyra_remoteplay_source_tests PRIVATE cxx_std_20)
+    target_compile_options(veyra_remoteplay_source_tests PRIVATE /utf-8)
+    target_compile_definitions(veyra_remoteplay_source_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(veyra_remoteplay_source_tests PRIVATE ${FFMPEG_INCLUDE_DIRS})
+    target_link_libraries(veyra_remoteplay_source_tests PRIVATE veyra_sources veyra_gfx ${FFMPEG_LIBRARIES})
     add_executable(veyra_remoteplay_boundary_tests tests/remoteplay/ProductBoundaryTests.cpp src/remoteplay/ControllerInput.cpp)
     target_compile_features(veyra_remoteplay_boundary_tests PRIVATE cxx_std_20)
     target_link_libraries(veyra_remoteplay_boundary_tests PRIVATE veyra_sources SDL3::SDL3)
+    add_executable(veyra_remoteplay_trigger_filter_tests tests/remoteplay/TriggerFilterTests.cpp)
+    target_compile_features(veyra_remoteplay_trigger_filter_tests PRIVATE cxx_std_20)
+    target_include_directories(veyra_remoteplay_trigger_filter_tests PRIVATE include)
     add_executable(veyra_remoteplay_profile_tests tests/remoteplay/ProfileStoreTests.cpp)
     target_compile_features(veyra_remoteplay_profile_tests PRIVATE cxx_std_20)
     target_compile_definitions(veyra_remoteplay_profile_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -2009,14 +2447,19 @@ if(TARGET veyra_qml_ui)
 endif()
 configure_file(apps/veyra/resource.h ${CMAKE_CURRENT_BINARY_DIR}/veyra-resource.h COPYONLY)
 configure_file(assets/veyra.ico ${CMAKE_CURRENT_BINARY_DIR}/veyra.ico COPYONLY)
-target_sources(veyra PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/veyra-version.rc)
-set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/veyra-version.rc PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/veyra.ico;${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/resource.h")
+# The legacy executable is available only when the media targets are built.
+if(TARGET veyra)
+  target_sources(veyra PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/veyra-version.rc)
+  set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/veyra-version.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/veyra.ico;${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/resource.h")
+endif()
 if(TARGET veyra_qml_ui)
   set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/veyra-qml-version.rc PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/veyra.ico;${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/resource.h")
 endif()
-target_link_options(veyra PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/veyra.manifest")
+if(TARGET veyra)
+  target_link_options(veyra PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/apps/veyra/veyra.manifest")
+endif()
 # P4-c: the QML front end hosts the same layered child subtitle window.
 if(TARGET veyra_qml_ui)
   # Copied next to the link step and named relatively: a short link line keeps

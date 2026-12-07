@@ -1428,3 +1428,183 @@ zh:亮|Licht
 1425|Opname starten
 1426|Lengte
 1427|Vloeiende framepacing
+zh:令牌|Token
+zh:端口|Poort
+zh:标记|Markeringen
+zh:问题|Probleem
+zh:提示|Opmerking
+zh:已更改|Gewijzigd
+zh:特大|Grootst
+zh:高对比度|Hoog contrast
+zh:锐利缩放|Scherp schalen
+zh:本机控制|Lokale bediening
+zh:重新检查|Opnieuw controleren
+zh:建议更改|Aanbevolen
+zh:可以试试|Het proberen waard
+zh:复制令牌|Token kopiëren
+zh:换一个|Nieuw token
+zh:怎么用|Zo gebruik je het
+zh:打开说明|Handleiding openen
+zh:检查我的设置|Mijn instellingen controleren
+zh:标记这一刻|Dit moment markeren
+zh:画面读数大小|Grootte van de weergave op het scherm
+zh:同时录一份竖屏副本|Ook een verticale kopie opnemen
+zh:打开采集设置|Capture-instellingen openen
+zh:改用「高」|Hoog gebruiken
+zh:补帧没有开|Frame generation staat uit
+zh:没有选声音输入|Geen geluidsingang gekozen
+zh:试试「%1」|%1 proberen
+zh:标记 %1|Markering %1
+zh:已标记 %1|Gemarkeerd op %1
+zh:找出影响画质的设置|Vind wat beeldkwaliteit kost
+zh:正在读取数据…|Gegevens lezen…
+zh:没有发现需要改的地方|Niets gevonden dat anders moet
+zh:录制时标记这一刻|Dit moment markeren tijdens het opnemen
+zh:端口 %1 无法使用，可能被别的程序占用|Poort %1 kan niet worden gebruikt; mogelijk gebruikt een ander programma hem
+zh:已关闭：没有打开任何端口|Uit: er is geen poort geopend
+zh:正在监听 127.0.0.1:%1（仅本机）|Luistert op 127.0.0.1:%1 (alleen deze pc)
+zh:竖屏副本已保存：%1|Verticale kopie opgeslagen: %1
+zh:竖屏副本：%1|Verticale kopie: %1
+zh:补帧开着，但没有生成的画面显示出来|Frame generation staat aan, maar er komt geen gegenereerd beeld op het scherm
+zh:「保持 HUD 清晰」开着|Keep the HUD sharp staat aan
+zh:采集卡送来的是压缩画面|De capturekaart stuurt een gecomprimeerd beeld
+zh:上半部分|Bovenste helft
+zh:下半部分|Onderste helft
+zh:下面三分之一（字幕、对话）|Onderste derde (ondertitels, dialoog)
+zh:再读一次|Opnieuw lezen
+zh:去设置|Instellen
+zh:已复制|Gekopieerd
+zh:文字的语言|Taal van de tekst
+zh:正在翻译…|Vertalen…
+zh:正在读取…|Lezen…
+zh:翻译|Vertalen
+zh:自动（Windows 的语言）|Automatisch (je Windows-talen)
+zh:语言设置|Taalinstellingen
+zh:读到 %1 行|%1 regels gelezen
+zh:读取|Lezen
+zh:读取失败，请再试一次|Het lezen is mislukt. Probeer het opnieuw
+zh:读取画面上的文字|De tekst op het beeld lezen
+zh:读哪一部分|Deel van het beeld
+zh:本地翻译模型正在下载|Het lokale vertaalmodel wordt gedownload
+zh:自定义 API 还没有设置好|De aangepaste API is nog niet ingesteld
+zh:本地模型正在下载… %1%|Lokaal model wordt gedownload… %1%
+zh:按「读取」来读正在播放的画面|Druk op Lezen om het beeld dat speelt te lezen
+zh:先让画面播放起来，再来读取|Laat eerst een beeld spelen en lees het dan
+zh:Windows 没有可用的文字识别语言。在 Windows 的语言设置里添加一种语言（带「光学字符识别」）后再试|Windows heeft geen taal waarmee het tekst kan lezen. Voeg in de taalinstellingen van Windows een taal toe (met 'Optische tekenherkenning') en probeer het opnieuw
+zh:Windows 里没有装文字识别语言：在语言设置里添加语言（带「光学字符识别」）|Windows heeft geen taal voor tekstherkenning geïnstalleerd: voeg in de taalinstellingen een taal toe (met 'Optische tekenherkenning')
+zh:取一帧画面，由 Windows 在这台电脑上识别其中的文字，可以复制或翻译。快捷键 %1|Neemt één frame van het beeld en laat Windows de tekst erop lezen, op deze pc. De tekst kan worden gekopieerd of vertaald. Sneltoets: %1
+zh:取正在播放的一帧画面，由 Windows 在这台电脑上识别其中的文字。识别过程不联网，这一帧用完即删|Neemt één frame van het beeld dat speelt en laat Windows de tekst erop lezen, op deze pc. Het lezen gebruikt geen netwerk en het frame wordt daarna verwijderd
+zh:只能读 Windows 里装了文字识别的语言。要读日文、韩文等，先在 Windows 的语言设置里添加它|Alleen talen waarvoor Windows tekstherkenning heeft, kunnen worden gelezen. Voeg voor Japans, Koreaans enzovoort eerst de taal toe in de taalinstellingen van Windows
+zh:只读一部分时字更大，读得更准|Een deel van het beeld wordt groter gelezen en dus nauwkeuriger
+zh:在这台电脑上翻译，文字不会离开这台电脑。第一次需要一点时间加载模型|Wordt op deze pc vertaald: de tekst verlaat de pc niet. De eerste keer duurt het even terwijl het model laadt
+zh:打开后立即读取；窗口开着时再按一次，读现在的画面|Opent en leest meteen; nogmaals indrukken terwijl het open is, leest het beeld zoals het nu is
+zh:按下「翻译」后，读到的文字会发送给 %1|Als je op Vertalen drukt, wordt de gelezen tekst naar %1 gestuurd
+zh:文字太长，只翻译了开头的一部分|De tekst is te lang: alleen het begin is vertaald
+zh:本地模型还没有下载（约 %1 GB，只需一次）|Het lokale model is nog niet gedownload (ongeveer %1 GB, eenmalig)
+zh:正在保存截图或导出图片，请稍后再试|Er wordt een schermafbeelding of afbeeldingsexport opgeslagen. Probeer het zo opnieuw
+zh:没有拿到画面：现在没有画面在播放|Er kwam geen frame: er speelt nu geen beeld
+zh:这一帧里没有读到文字。试试只读画面的一部分，或换一种语言|In dit frame is geen tekst gevonden. Probeer alleen een deel van het beeld te lezen, of een andere taal
+zh:PushFlow 的模型每生成一帧，都要把前后两个真实帧各编码一遍。开启后，每个真实帧只编码一次，结果留给下一对画面和同一对里的其他时刻使用，所以 3× 和 4× 省得更多。画面应当和不开启时一样：启动时会在你的显卡上和完整模型对比，不一致就不使用。能省多少取决于你的显卡|Voor elk frame dat het genereert, codeert PushFlow's model weer beide echte frames. Met deze aan, wordt elk echt frame eenmaal gecodeerd en het resultaat wordt bewaard voor het volgende paar en voor de andere momenten van hetzelfde paar, dus 3× en 4× sla het meeste. Het beeld moet hetzelfde zijn als zonder het: in het begin wordt het vergeleken met het hele model op uw grafische kaart, en het wordt niet gebruikt als ze verschillen. Hoeveel het bespaart hangt af van uw grafische kaart
+zh:开启 Predict 后，屏幕上显示的是预测帧。录制、即时回放和直播记录的是屏幕上的画面，所以也会包含这些预测帧。Dual 让它们改用真实的画面：真实帧本身，以及同一对真实帧之间真实的中间帧（Predict 已经算出了它，几乎不增加开销），时间上比屏幕晚一帧。你看到的画面和延迟都不变。只在 Predict 正在运行并且倍率是 2X 时起作用；对比短片仍然记录屏幕上的画面；录下的声音会比画面早一帧（30 FPS 时约 33 毫秒）|Met Voorspelling op, toont het scherm voorspelling frames. Opnames, instant replay en streams nemen op wat er op het scherm staat, dus ze bevatten die voorspellingen ook. Dual geeft ze in plaats daarvan het ware beeld: de echte frames zelf, en het ware tussenframe van elk paar echte frames (Voorspel heeft het al uitgewerkt, dus het kost bijna niets), een frame achter het scherm. Wat je ziet en de vertraging ervan verandert niet. Het acteert alleen terwijl Predict op 2X draait; vergelijkingsclips nemen nog steeds op wat er op het scherm staat; opgenomen geluid is één frame voor het beeld (ongeveer 33 ms op 30 FPS)
+zh:普通补帧要等下一个真实帧到达，才能在两帧之间生成画面，所以真实画面会晚大约一帧才显示。Predict 不等：最新的真实帧处理完就显示，它之后的画面由已经到达的两帧预测出来。延迟更低，但预测可能出错：物体突然改变方向或新物体出现时，预测帧会和实际不同，直到下一个真实帧纠正。不可信的位置保持最新真实帧不动，不会凭空生成画面。只用于采集卡、串流等实时画面，不用于视频文件和导出。延迟降低多少、画面是否可以接受，取决于你的显卡和游戏，由你来判断|Gewone frame generatie moet wachten op de volgende echte frame voordat het kan maken van de frames tussen, zodat de echte foto wordt weergegeven ongeveer een frame laat. Voorspelt wacht niet: het nieuwste echte frame wordt getoond zodra het is verwerkt, en de frames nadat het zijn voorspeld van de twee echte frames die al zijn aangekomen. De vertraging is lager, maar een voorspelling kan fout zijn: wanneer iets plotseling van richting verandert of iets nieuws verschijnt, verschilt het voorspellingskader van wat er werkelijk gebeurt tot het volgende echte frame het corrigeert. Waar de motie niet wordt vertrouwd, blijft het nieuwste echte frame zoals het is; niets wordt uitgevonden. Alleen voor live beelden zoals een opnamekaart of een stream, niet voor videobestanden of exporteren. Hoeveel vertraging het bespaart en of het beeld aanvaardbaar is, hangt af van uw grafische kaart en uw spel: dat beoordeelt u zelf
+zh:Response 的设想是：在主机自己的画面到达之前，先根据右摇杆把画面转动一点。第一步只测量，不改动画面：画面自身的运动是否跟随右摇杆、有多强、晚多少。它只观察两样已经在 PushFPS 里的东西：PushFPS 自己发给主机的右摇杆（目前只有 PS5 Remote Play；接在主机上的手柄看不到），以及 Predict 运行时 PushFlow 算出的画面整体运动。不读取任何按键，不写入磁盘，不发送到任何地方；关闭开关或更换画面来源时全部清除。玩几分钟、多转动视角，这里就会显示结果，性能报告里也有|Het idee van Response is om de afbeelding een beetje van de rechter stick te draaien voordat het eigen frame van de console aankomt. De eerste stap meet alleen en verandert niets aan het beeld: volgt de eigen beweging van de foto de juiste stok, hoe sterk en hoe laat? Het observeert slechts twee dingen die al binnen zijn PushFPS: De rechter stick PushFPS zelf stuurt naar de console (alleen PS5 Remote Play voor nu; een controller aangesloten op de console is niet zichtbaar), en de hele beweging van de afbeelding die PushFlow werkt terwijl Predict loopt. Er wordt geen knop gelezen, er wordt niets naar de schijf geschreven, er wordt nergens naartoe gestuurd en het wordt allemaal gewist wanneer de schakelaar wordt uitgeschakeld of de bron verandert. Speel een paar minuten en draai de camera veel: het resultaat verschijnt hier en in het performance rapport
+zh:愿意的话请复制结果发给我们：真实显卡的数据都来自大家|Kopieer het resultaat als u wilt en stuur het ons: de cijfers van echte grafische kaarten komen allemaal van gebruikers
+zh:欢迎在 GitHub 上分享这张卡的使用结果|Deel op GitHub hoe deze kaart bij u werkt
+zh:本机控制保存的令牌无法读取，已生成新的令牌：请在设置里重新复制|Het opgeslagen token voor lokale bediening kon niet worden gelezen, dus er is een nieuw gemaakt: kopieer het opnieuw in Instellingen
+zh:FSR 4 ML 需要支持的 RX 9000 和驱动，不可用时自动改用 FSR 3.1|FSR 4 ML heeft een ondersteunde RX 9000 en driver nodig en schakelt naar FSR 3.1 indien niet beschikbaar
+zh:60→30：每两帧保留一帧，游戏不足30帧时跳过重复画面。自动去除：检测并跳过重复画面。|60→30 bewaart één op de twee frames en slaat herhaalde beelden over wanneer de game onder 30 FPS zakt. Automatisch verwijderen herkent dubbele beelden en slaat ze over.
+zh:欢迎使用 PushFPS|Welkom bij PushFPS
+zh:用一分钟看一遍：接上采集卡，选好帧率，开始游戏。按 Esc 可以随时退出，以后在首页还能再看。|Eén minuut om te zien hoe het gaat: sluit de capturekaart aan, kies de framerate en speel. Met Esc verlaat je de rondleiding wanneer je wilt, en je opent hem later opnieuw vanaf de startpagina.
+zh:主机的 HDMI 接到采集卡，采集卡接到这台电脑。点「采集卡」打开采集设置。|De HDMI van de console gaat naar de capturekaart, en de capturekaart naar deze pc. Klik op Capturekaart om de instellingen te openen.
+zh:选好设备和格式后，在这里连接。画面出现后，剩下的都在首页的「快速设置」里。|Heb je het apparaat en het formaat gekozen, maak dan hier verbinding. Zodra het beeld er is, staat al het andere in Snelle instelling op de startpagina.
+zh:告诉 PushFPS 你玩的是什么|Vertel PushFPS wat je speelt
+zh:选你的主机和游戏本身的帧率。多数主机游戏是 30 FPS；选对了，重复的画面才会被去掉，补帧才干净。|Kies je console en de framerate waarop de game zelf draait. De meeste consolegames draaien op 30 FPS. Met de juiste keuze worden herhaalde beelden verwijderd en blijft framegeneratie schoon.
+zh:选择目标帧率|Kies de doelframerate
+zh:60、120，或者跟随显示器。PushFPS 在游戏的每两帧之间生成新的画面，补到这个帧率。|60, 120, of wat je beeldscherm aankan. PushFPS maakt nieuwe frames tussen elke twee frames van de game om die framerate te halen.
+zh:想要更清晰、更有层次的画面，就打开它。风格和处理尺寸可以在下面调，不喜欢随时关掉。|Zet het aan voor een scherper beeld met meer diepte. De stijl en de werkgrootte stel je er net onder in, en je zet het uit wanneer je wilt.
+zh:常用工具都在这一排|De hulpmiddelen staan in deze rij
+zh:「为我的电脑优化」实测这台电脑并选出合适的设置；「检查我的设置」找出影响画质的地方；「游戏预设」让小地图和 HUD 保持清晰。这里还能录对比片段和开播。|Optimaliseren voor mijn pc meet deze pc en kiest instellingen die erbij passen. Mijn instellingen controleren vindt wat beeldkwaliteit kost. Gamepresets houden de minimap en de HUD scherp. Vergelijkingsclips en live gaan beginnen hier ook.
+zh:可以开始了|Je bent klaar
+zh:更细的设置在专业模式里，录制和直播各有自己的页面。想再看一遍引导，点首页下方的「查看新手引导」。|Fijnere instellingen staan in de Pro-modus, en opnemen en streamen hebben hun eigen pagina's. Wil je deze rondleiding nog eens zien, klik dan op Korte rondleiding openen onderaan de startpagina.
+zh:查看新手引导|Korte rondleiding openen
+zh:片段尺寸|Clipgrootte
+zh:近无损|Bijna verliesvrij
+zh:标准码率：文件较小，适合直接分享|Standaardbitrate: kleinere bestanden, handig om meteen te delen
+zh:固定画质编码：细节清楚、画面干净，文件大小随画面内容变化|Gecodeerd op vaste kwaliteit: duidelijke details en een schoon beeld. De bestandsgrootte volgt wat er op het scherm staat
+zh:几乎看不出和原画的差别。文件很大（4K 每分钟可达数 GB），建议录到固态硬盘|Nauwelijks te onderscheiden van wat er op het scherm stond. De bestanden zijn groot (een 4K-clip kan enkele GB per minuut zijn): neem op naar een SSD
+zh:长时间录制时每隔一段时间接着写入一个新文件；各段之间不丢画面也不丢声音，可以无缝接起来。单个文件更小，出问题时损失更少|Een lange opname gaat om de zoveel tijd verder in een nieuw bestand. Tussen de delen gaat geen beeld en geen geluid verloren, dus ze sluiten naadloos aan. Elk bestand is kleiner, en er gaat minder verloren als er iets misgaat
+zh:文件快到这个大小时，在关键帧处接着写入新文件；各段之间不丢画面也不丢声音。0 表示关闭，下次录制时生效|Nadert een bestand deze grootte, dan gaat de opname bij een keyframe verder in een nieuw bestand. Tussen de delen gaat geen beeld en geen geluid verloren. 0 schakelt het uit; geldt vanaf de volgende opname
+zh:交换两侧|Kanten wisselen
+zh:开启放大|Upscaling inschakelen
+zh:放大到屏幕|Upscalen naar mijn scherm
+zh:正在使用 %1|%1 in gebruik
+zh:画面是 %1p，屏幕是 %2p|Het beeld is %1p, je scherm is %2p
+zh:画面是 %1p，屏幕是 %2p：开启后全屏更清晰|Het beeld is %1p, je scherm is %2p: hiermee scherper op volledig scherm
+zh:左边增强后，右边原画|Verbeterd links, origineel rechts
+zh:在画面上按住左键拖动分割线：左边增强、右边原画。|Houd de linkerknop op het beeld ingedrukt en sleep de scheidingslijn: verbeterd links, origineel rechts.
+zh:全屏时画面只是被拉大到屏幕大小，所以看起来发软。开启放大后由显卡把画面放大到屏幕分辨率，更清晰，也更吃显卡；帧率掉了就关掉|Op volledig scherm wordt het beeld alleen uitgerekt tot de grootte van het scherm, daarom oogt het zacht. Met upscaling aan vergroot de grafische kaart het naar de resolutie van het scherm: scherper, en meer werk voor de kaart. Zet het weer uit als de framerate daalt
+zh:采集的画面比屏幕小时，全屏只是把它拉大，看起来发软。开启后由显卡把画面放大到屏幕分辨率，边缘和文字更清晰，也更吃显卡。放大方式可以在专业模式的「画质」里更换|Als het vastgelegde beeld kleiner is dan je scherm, wordt het op volledig scherm alleen uitgerekt en oogt het zacht. Hiermee schaalt de grafische kaart het op naar de resolutie van het scherm: randen en tekst zijn scherper, en de kaart moet harder werken. De upscaler kies je in de professionele modus onder Kwaliteit
+zh:把画面分成两半：一边是没有 AI 画面增强的原画，另一边是增强后的画面，方便边调边看。在专业模式的画面上或全屏时，按住鼠标左键可以拖动分割线；两侧可以交换|Splitst het beeld in tweeën: de ene kant is het origineel zonder AI-beeldverbetering, de andere het verbeterde beeld, zodat je kunt bijstellen terwijl je kijkt. Op het beeld van de professionele modus of op volledig scherm houd je de linkermuisknop ingedrukt om de scheidingslijn te slepen; de kanten kunnen worden gewisseld
+zh:开关、风格、微调和其他画面设置现在都在「画质」页|De schakelaar, de stijl, de fijnafstelling en de andere beeldinstellingen staan nu op het tabblad Kwaliteit
+zh:设计|Ontwerp
+zh:新版|Nieuw
+zh:旧版|Legacy
+zh:新版把导航、预览和全部快速设置放在同一个窗口里；旧版是 4.2 及更早版本的界面。两种设计的功能完全相同|Nieuw zet de navigatie, het voorbeeld en alle snelle instellingen in één venster. Legacy is de interface van 4.2 en eerder. Beide ontwerpen hebben precies dezelfde functies
+zh:更多外观设置|Meer weergave-instellingen
+zh:语言、启动方式和窗口选项在「设置」里|Taal, opstarten en vensteropties staan in Instellingen
+zh:打开 PushFPS 时播放约 2 秒的开场动画，单击或按任意键可跳过|Speelt een intro van 2 seconden af wanneer PushFPS opent; klik of druk op een toets om over te slaan
+zh:展开导航栏|Navigatie uitklappen
+zh:收起导航栏|Navigatie inklappen tot pictogrammen
+zh:显示右侧设置栏|Instellingenpaneel rechts tonen
+zh:隐藏右侧设置栏|Instellingenpaneel rechts verbergen
+zh:当前补帧方式自行估算运动，不使用此选项|Deze methode voor framegeneratie berekent de beweging zelf en gebruikt deze keuze niet
+zh:连接采集卡后打开专业模式|Pro-modus openen bij verbinden van een capturekaart
+zh:关闭时留在首页，画面显示在首页中间|Uit: je blijft op Start, waar het beeld in het midden speelt
+zh:“连接后自动全屏”已开启：连接后总是进入专业模式并全屏|"Volledig scherm bij verbinden" staat aan: verbinden opent altijd de Pro-modus op volledig scherm
+zh:准星保持|Crosshair Hold
+zh:准星静止而背后的画面在动时，补帧会把准星当成背景一起移动：它从原位消失，在两侧各出现一个较淡的重影。开启后，PushFPS 在屏幕中央找出准星，补帧前先把它从画面里取出，补帧后再原样放回。准星刚出现或其线条正在收放时，需要先静止片刻才会被识别。|Als het vizier stilstaat terwijl het beeld erachter beweegt, schuift framegeneratie het vizier met de achtergrond mee: het verdwijnt van zijn plek en aan weerszijden verschijnt een vagere kopie. Met deze optie aan zoekt PushFPS het vizier in het midden van het scherm, haalt het vóór de framegeneratie uit het beeld en zet het er daarna ongewijzigd weer in. Een vizier dat net is verschenen, of waarvan de lijnen nog in- of uitschuiven, moet eerst even stilstaan voordat het wordt herkend.
+zh:已关闭：画面移动时准星可能闪烁或出现重影|Uit: het vizier kan flikkeren of nabeelden geven als het beeld beweegt
+zh:已开启：准星不交给补帧，补出的每一帧里都原样放回|Aan: het vizier blijft buiten de framegeneratie en wordt in elk gegenereerd frame ongewijzigd teruggezet
+zh:当前补帧方式暂不支持：可用于 NVIDIA VFG、AMD FRC 和 PushFlow|Nog niet met deze framegeneratiemethode: het werkt met NVIDIA VFG, AMD FRC en PushFlow
+zh:正在运行：已找到准星，补出的每一帧里都原样放回|Actief: vizier gevonden. Het wordt in elk gegenereerd frame ongewijzigd teruggezet
+zh:正在运行：画面中央还没有找到准星（背后的画面动起来才会识别）|Actief: nog geen vizier gevonden in het midden van het beeld (het wordt herkend zodra het beeld erachter beweegt)
+zh:已开启：有画面播放并且补帧开启后开始运行|Aan: het begint zodra er beeld speelt met framegeneratie aan
+zh:这种补帧方式暂不支持，请换一种补帧方式|Nog niet met deze methode voor framegeneratie: kies een andere
+zh:统计|Statistieken
+zh:返回|Terug
+zh:延迟|Vertraging
+zh:画面尺寸|Beeldgrootte
+zh:输出帧率|Framerate van de uitvoer
+zh:声音延迟|Geluidsvertraging
+zh:去除的重复帧|Verwijderde dubbele frames
+zh:镜头切换|Scènewissels
+zh:没赶上的运动|Beweging niet op tijd klaar
+zh:这台电脑的额外等待|Extra wachttijd op deze computer
+zh:译文停留时间|Vertaling blijft staan
+zh:原字幕结束或换成下一句后，译文继续显示这么久，方便读完；下一句的译文一出来就换上。设为 0 就和原字幕一起消失|Nadat de oorspronkelijke regel eindigt of de volgende begint, blijft de vertaling zo lang staan dat je hem kunt uitlezen; de volgende vertaling vervangt hem zodra die er is. Bij 0 verdwijnt hij samen met de oorspronkelijke regel
+zh:正在停止播放…|Afspelen wordt gestopt…
+zh:停止播放并测试|Afspelen stoppen en testen
+zh:已测试：半精度在这块显卡上并不更快，继续使用全精度|Getest: halve precisie is op deze grafische kaart niet sneller, dus volledige precisie blijft in gebruik
+zh:先测试这块显卡；通过后才能开启。测试需要先停止播放|Test eerst deze grafische kaart; daarna kan het worden ingeschakeld. Voor de test moet het afspelen eerst stoppen
+zh:FSR 的运动估算可以更省|De bewegingsschatting voor FSR kan lichter
+zh:FSR 补帧前，PushFPS 先从画面里估算运动。改用更省的估算后每帧少占显卡，中低端显卡更容易跟上；物体边缘会粗一些，看起来变差就撤销|Voordat FSR een frame genereert, schat PushFPS de beweging uit het beeld. Een lichtere schatting vraagt per frame minder van de grafische kaart, waardoor midrange- en instapkaarten het makkelijker bijhouden; randen van objecten worden iets ruwer. Maak het ongedaan als het er slechter uitziet
+zh:改用更省的运动估算|Lichtere bewegingsschatting gebruiken
+zh:发给 PS5 的带宽请求，主机不保证达到。有线网络下 30 Mbps 或更高会更清晰；画面卡顿就调低|De bandbreedte die aan de PS5 wordt gevraagd; de console belooft niet die te halen. Op een bekabeld netwerk is 30 Mbps of meer scherper; zet het lager als het beeld hapert
+zh:有画面播放时开始放大|Upscalen begint zodra er beeld wordt afgespeeld
+zh:画面显示得不比原尺寸大，现在不需要放大|Het beeld wordt niet groter getoond dan het is: nu valt er niets te upscalen
+zh:这台电脑的图形接口不能运行放大：需要 Vulkan、Metal 或 OpenGL 4.3|De grafische interface van deze computer kan geen upscaling uitvoeren: daarvoor is Vulkan, Metal of OpenGL 4.3 nodig
+zh:放大没能在这块显卡上启动，画面照常显示|Upscaling kon niet starten op deze videokaart; het beeld wordt gewoon getoond
+zh:0 只放大不锐化；50 为 NVIDIA 默认。一次最多放大 2 倍，更大的倍数由普通缩放补足。|0 vergroot zonder te verscherpen; 50 is de standaard van NVIDIA. NIS vergroot per keer tot 2×; grotere factoren worden met gewone schaling afgemaakt.
+zh:帧节奏修复|Framepacing-herstel
+zh:Linux 和 macOS 预览版：补帧、帧节奏修复和实时 HUD 锁定都是 PushFPS 自己的技术，不需要 NVIDIA、AMD 或 Intel 的组件。|Linux- en macOS-preview: framegeneratie, Framepacing-herstel en Live HUD Lock zijn eigen technologie van PushFPS en hebben geen onderdelen van NVIDIA, AMD of Intel nodig.
+zh:一键打开所有不影响画质的低延迟设置：显卡只排队一帧（NVIDIA 显卡用 NVIDIA 低延迟），连接后进入全屏（绕过桌面合成，少等一次刷新），屏幕支持 G-SYNC/FreeSync 时用可变刷新同步（不撕裂、不跳帧）。补帧、AI 增强、HUD 锁定和帧节奏修复保持不变。关闭后恢复之前的设置|Zet in één keer alle instellingen voor lage latentie aan die geen beeldkwaliteit kosten: de videokaart zet maar één frame in de wachtrij (NVIDIA Low Latency op NVIDIA-kaarten), volledig scherm bij verbinden (slaat de bureaubladcompositor over, één verversing minder wachten) en variabele verversing op G-SYNC/FreeSync-schermen (geen tearing, geen overgeslagen frames). Framegeneratie, AI-verbetering, HUD-vergrendeling en Framepacing-herstel blijven zoals ze zijn. Uitzetten zet je vorige instellingen terug
+zh:已开启：运动估计用「快速」，帧节奏修复关闭。关闭后恢复原来的设置|Aan: beweging wordt op de snelle manier bepaald en Framepacing-herstel staat uit. Uitzetten zet terug wat eerder was ingesteld
+zh:帧节奏修复 · 已重排 %1%|Framepacing-herstel · %1% opnieuw getimed
+zh:帧节奏修复 · 等待去重测出帧率|Framepacing-herstel · wacht tot het verwijderen van dubbele frames de framerate heeft gemeten
+zh:引擎未接受帧节奏修复，原设置保留|De engine nam Framepacing-herstel niet aan; de vorige instelling blijft
+zh:黑边|Balken
+zh:裁切|Bijsnijden
+zh:拉伸|Uitrekken
+zh:裁剪和缩放|Bijsnijden en schalen
+zh:宽屏填充|Breedbeeldvulling
+zh:氛围填充|Ambient

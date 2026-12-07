@@ -3,6 +3,8 @@
 // PushFPS ground-truth frame-generation quality test, pure part: luma grids from capture and output
 // formats, PSNR, the straight-line tone fit, the blend baseline, HUD boxes, timing and the score.
 #include "veyra/engine/PushQuality.h"
+#include "veyra/engine/PushWriteCombined.h"
+#include <algorithm>
 
 #include <cmath>
 #include <cstdio>
@@ -56,6 +58,26 @@ int main() {
     check(perfect.psnr == 100.0 && perfect.blendPsnr < 60 && perfect.badShare == 0, "perfect generation beats the blend");
     const Sample repeat = measure(a, b, a, c, Fit{1, 0, true}, {});
     check(repeat.psnr < perfect.psnr && repeat.meanError > 0 && repeat.badShare > 0, "repeating the previous frame is scored as wrong");
+    // The worst place: an object missing from one tile is nearly invisible in the whole-picture PSNR
+    // and plain in that tile.
+    {
+        Luma scene = b, missing = b;
+        // A bright 16 x 16 object (a tenth of the picture's height) inside one tile, absent from `missing`.
+        for (uint32_t gy = 82; gy < 98; ++gy) for (uint32_t gx = 142; gx < 158; ++gx) scene.y[size_t(gy) * kGridW + gx] = 0.95f;
+        const double whole = psnr(missing, scene), place = worstTilePsnr(missing, scene);
+        check(whole > 24 && place < 12 && whole - place > 14, "a missing object: the picture " + std::to_string(whole) + " dB, its place " + std::to_string(place) + " dB");
+        check(worstTilePsnr(scene, scene) == 100.0, "identical pictures have no weak place");
+        check(worstTilePsnr(a, Luma{}) == 0, "an invalid grid gives no value");
+        Luma even = b; for (auto& v : even.y) v += 0.01f;
+        check(std::abs(worstTilePsnr(even, b) - psnr(even, b)) < 0.01, "an error spread evenly is the same in every tile");
+        const Sample lost = measure(missing, scene, a, c, Fit{1, 0, true}, {}), fine = measure(scene, scene, a, c, Fit{1, 0, true}, {});
+        check(lost.worstTile < 12 && fine.worstTile == 100.0, "each sample carries its worst place");
+        const Report both = summarize({fine, lost, fine, fine}, 60, 4, 4, 4);
+        check(std::abs(both.worstFramePsnr - lost.psnr) < 1e-9 && both.worstPlacePsnr < 20 && both.worstPlacePsnr > lost.worstTile && both.psnr > both.worstFramePsnr,
+              "the report keeps the worst frame, and the worst place averaged as error (" + std::to_string(both.worstPlacePsnr) + " dB)");
+        const Report one = summarize({fine}, 60, 1, 1, 1), two = summarize({fine, lost}, 60, 2, 2, 2);
+        check(one.score() == summarize({fine, fine}, 60, 2, 2, 2).score() && two.score() > 0, "the score is made from what it always was made from");
+    }
     // HUD boxes: an error only inside the box shows there, not much in the whole picture.
     Luma hudBroken = b;
     for (uint32_t gy = 0; gy < 18; ++gy) for (uint32_t gx = 0; gx < 32; ++gx) hudBroken.y[size_t(gy) * kGridW + gx] = 1.0f;
@@ -71,6 +93,34 @@ int main() {
     for (size_t i = 0; i < f16.size(); i += 4) f16[i] = f16[i + 1] = f16[i + 2] = toHalf(linear);
     check(lumaFromOutput(reinterpret_cast<const uint8_t*>(f16.data()), W * 8, W, H, OutputLayout::Rgba16fLinear, o16) &&
           std::abs(o16.y[0] - o8.y[0]) < 0.004f, "FP16 linear output is sRGB-encoded before comparing");
+    // 4.5.3 (issue 15): the probe copies only gridSourceRow's rows out of a capture's upload memory, so every
+    // row the grid reads must be among them. A picture whose other rows are garbage gives the same luma.
+    for (const uint32_t h : {1080u, 2160u, 720u, 1081u, 333u}) {
+        const uint32_t w = 640, pitch = w * 2;
+        std::vector<uint8_t> whole(size_t(pitch) * h), rows(size_t(pitch) * h, 0xEE);
+        for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < pitch; ++x) whole[size_t(y) * pitch + x] = uint8_t((x * 7 + y * 13) & 0xFF);
+        for (uint32_t gy = 0; gy < kGridH; ++gy) for (int sy = 0; sy < kGridTaps; ++sy) {
+            const uint32_t row = gridSourceRow(gy, sy, h);
+            std::copy_n(whole.begin() + size_t(row) * pitch, pitch, rows.begin() + size_t(row) * pitch);
+        }
+        SourcePlanes sp; sp.format = SourceFormat::Yuy2; sp.pitch0 = pitch; sp.width = w; sp.height = h;
+        Luma full, part;
+        sp.plane0 = whole.data(); const bool okFull = lumaFromSource(sp, full);
+        sp.plane0 = rows.data(); const bool okPart = lumaFromSource(sp, part);
+        check(okFull && okPart && full.y == part.y, "the copied rows are every row the grid reads (" + std::to_string(h) + " lines)");
+    }
+    // The streaming copy gives the bytes it was given, at every alignment and length.
+    {
+        std::vector<uint8_t> from(4096 + 64), to(4096 + 64);
+        for (size_t i = 0; i < from.size(); ++i) from[i] = uint8_t(i * 31 + 7);
+        bool same = true;
+        for (size_t offset : {0u, 1u, 15u, 16u, 33u}) for (size_t n : {0u, 1u, 63u, 64u, 65u, 1000u, 3840u}) {
+            std::fill(to.begin(), to.end(), uint8_t(0));
+            veyra::engine::copyFromWriteCombined(to.data(), from.data() + offset, n);
+            same = same && std::memcmp(to.data(), from.data() + offset, n) == 0 && (n == to.size() || to[n] == 0);
+        }
+        check(same, "the streaming copy copies exactly what it is given");
+    }
     // Timing and the report.
     check(onTime(166667, 170000) && !onTime(166667, 260000) && !onTime(0, 1), "on-time rule");
     const auto report = summarize({perfect, repeat}, 38.0, 4, 100, 95);

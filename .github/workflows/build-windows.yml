@@ -44,7 +44,16 @@ concurrency:
 
 env:
   UPSTREAM_REPO: Likely7/Veyra-NRVideo
-  UPSTREAM_TAG: v2.1.9
+  # The runtime package (Qt, FFmpeg, the vendors' runtimes) the installer downloads. 2.2.1's has the same
+  # vendor runtimes as 2.1.9's (upstream-inspect, 24 November 2026: every file under runtime\ has the same
+  # name and size) and FFmpeg 9.0.1 rebuilt with FFmpeg's fix for the d3d12va reference-only surface pool
+  # (bcd2c69e087a: PS5 hardware decoding stopped after about 71 frames on cards such as the RX 9070 XT).
+  # Its program sits under versions\2.2.1\; the installer finds the runtime by the program's folder.
+  UPSTREAM_TAG: v2.2.1
+  # PushFPS Native, the optional package for PC games (Native mode): the release the installer downloads.
+  # Keep NATIVE_TAG and brand::kNativeVersion (include/veyra/Brand.h) the same.
+  NATIVE_REPO: DosukaSOL/PushFPS-Native
+  NATIVE_TAG: v1.0.1
   VCPKG_COMMIT: 30ef65cad98f08e7197c9a1656fbd871bcb72f2d   # builtin-baseline in vcpkg.json: FFmpeg 9.0.1
   DLSS_TAG: v310.7.0
   NVCODEC_TAG: n13.0.19.0
@@ -203,13 +212,14 @@ jobs:
         run: |
           git config --global core.autocrlf false
           git config --global advice.detachedHead false
-          # Chiaki-ng: a clean pinned checkout, and a worktree with Veyra's two reviewed patches.
+          # Chiaki-ng: a clean pinned checkout, and a worktree with the reviewed patches (0003: four of
+          # chiaki-ng's own later commits for buttons that stayed pressed, checked to be exactly those).
           git clone -q https://github.com/streetpea/chiaki-ng.git chiaki-clean
           git -C chiaki-clean checkout -q $env:CHIAKI_COMMIT
           git -C chiaki-clean submodule update -q --init --recursive
           git -C chiaki-clean worktree add -q --detach "$env:DEPS\chiaki-stage" $env:CHIAKI_COMMIT
           git -C chiaki-stage submodule update -q --init --recursive
-          foreach ($p in '0001-chiaki-msvc-vla-compat.patch', '0002-chiaki-video-metadata.patch') {
+          foreach ($p in '0001-chiaki-msvc-vla-compat.patch', '0002-chiaki-video-metadata.patch', '0003-chiaki-feedback-history.patch', '0004-chiaki-pad-proc-no.patch', '0005-chiaki-socket-receive-buffer.patch') {
             git -C chiaki-stage apply "$env:GITHUB_WORKSPACE\scripts\remoteplay\patches\$p"
             if ($LASTEXITCODE -ne 0) { Write-Host "::error::$p does not apply"; exit 1 }
           }
@@ -276,11 +286,44 @@ jobs:
           & $py -I scripts/pushflow/prepare_runtime.py --out "$env:DEPS\pushflow"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # Dolby Vision metadata parsing (quietvoid/dovi_tool, MIT), built here from the pinned source: nothing of it is
+      # in the repository. When this step fails the program is built without it (Dolby Vision files then play through
+      # FFmpeg's own parsing, without the enhancement-layer cases) and the Configure step says so.
+      - name: Dolby Vision parsing library (libdovi 3.4.0, built from pinned source)
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = "$env:DEPS\dovi_tool"; $out = "$env:DEPS\libdovi"
+          git clone -q https://github.com/quietvoid/dovi_tool $src
+          git -C $src checkout -q d1abe0e27ff2c7ab3339614d06db9f8a058af6b2
+          Push-Location "$src\dolby_vision"
+          cargo rustc --release --features capi --crate-type cdylib
+          if ($LASTEXITCODE -ne 0) { throw 'libdovi did not build' }
+          cargo install cbindgen --version 0.29.4 --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cbindgen did not install' }
+          New-Item -ItemType Directory -Force "$out\include\libdovi", "$out\lib", "$out\bin" | Out-Null
+          cbindgen --config cbindgen.toml --crate dolby_vision --output "$out\include\libdovi\rpu_parser.h"
+          if ($LASTEXITCODE -ne 0) { throw 'the libdovi header was not generated' }
+          Pop-Location
+          $dll = Get-ChildItem $src -Recurse -File -Filter dolby_vision.dll | Where-Object FullName -match '\\release\\' | Select-Object -First 1
+          $lib = Get-ChildItem $src -Recurse -File -Filter dolby_vision.dll.lib | Where-Object FullName -match '\\release\\' | Select-Object -First 1
+          if (-not $dll -or -not $lib) { throw 'libdovi: the built library was not found' }
+          Copy-Item $dll.FullName "$out\bin"; Copy-Item $lib.FullName "$out\lib"
+          Copy-Item (Get-ChildItem $src -File -Filter 'LICENSE*' | Select-Object -First 1).FullName "$out\LICENSE"
+          Get-ChildItem $out -Recurse -File | Format-Table FullName, Length
+          Select-String -Path "$out\include\libdovi\rpu_parser.h" -Pattern 'dovi_parse|dovi_rpu' | Select-Object -First 5
+          "LIBDOVI_ROOT=$out" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Configure
         run: |
           $ffmpeg = "$env:DEPS\vcpkg\installed\x64-windows"
           $stream = "$env:DEPS\stream-installed\x64-windows-static"
           $env:PKG_CONFIG_PATH = "$stream\lib\pkgconfig"
+          $dovi = @('-DVEYRA_ENABLE_LIBDOVI=OFF')
+          if ($env:LIBDOVI_ROOT -and (Test-Path "$env:LIBDOVI_ROOT\bin\dolby_vision.dll") -and (Test-Path "$env:LIBDOVI_ROOT\include\libdovi\rpu_parser.h")) {
+            $dovi = @('-DVEYRA_ENABLE_LIBDOVI=ON', "-DVEYRA_LIBDOVI_ROOT=$env:LIBDOVI_ROOT")
+          } else { Write-Host '::warning::libdovi was not built: this build has no Dolby Vision enhancement-layer parsing' }
           cmake -S . -B $env:BUILD -G Ninja -DCMAKE_BUILD_TYPE=Release `
             "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR;$ffmpeg;$stream" `
             -DVEYRA_BUILD_QML_UI=ON -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON -DVEYRA_ENABLE_D3D12_DEBUG=OFF `
@@ -299,16 +342,22 @@ jobs:
             "-DVEYRA_FIDELITYFX2_ROOT=$env:DEPS\ffx2\Kits\FidelityFX" `
             "-DVEYRA_AMF_SDK_ROOT=$env:DEPS\amf\amf\public" `
             "-DVEYRA_NVOF_SDK_ROOT=$env:NVOF_SDK_ROOT" `
-            "-DVEYRA_ONNXRUNTIME_ROOT=$env:DEPS\pushflow\ort" "-DVEYRA_DIRECTML_ROOT=$env:DEPS\pushflow\dml"
+            "-DVEYRA_ONNXRUNTIME_ROOT=$env:DEPS\pushflow\ort" "-DVEYRA_DIRECTML_ROOT=$env:DEPS\pushflow\dml" @dovi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build PushFPS.exe
+        id: buildexe
         run: |
-          cmake --build $env:BUILD --target veyra_qml_ui --parallel
+          # -k 0: every compile error of a run in one log, not the first one only.
+          cmake --build $env:BUILD --target veyra_qml_ui --parallel -- -k 0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "$env:BUILD\PushFPS.exe" | Format-List Name, Length, VersionInfo
 
+      # Every check from here to the install test runs whenever the program was built, also after an earlier one
+      # failed: one run then shows everything that is wrong, instead of one fault an hour. The job still fails,
+      # and nothing is published from a failed job (the release steps keep their default condition).
       - name: Unit tests that need no GPU
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
           cmake --build $env:BUILD --target veyra_update_checker_tests veyra_update_verify_tests veyra_ui_i18n_tests --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -323,7 +372,7 @@ jobs:
             Write-Host "$t exit $code"
             if ($code -ne 0) { $failed++ }
           }
-          foreach ($t in 'veyra_sound_profile_tests', 'veyra_push_audio_mix_tests', 'veyra_push_studio_sources_tests', 'veyra_push_benchmark_tests', 'veyra_push_hud_tests', 'veyra_push_adaptive_fg_tests', 'veyra_push_pacing_repair_tests', 'veyra_push_archive_paths_tests', 'veyra_frame_input_tests', 'veyra_push_quality_tests', 'veyra_push_input_latency_tests', 'veyra_vrr_profile_tests') {
+          foreach ($t in 'veyra_sound_profile_tests', 'veyra_push_audio_mix_tests', 'veyra_push_studio_sources_tests', 'veyra_push_benchmark_tests', 'veyra_push_hud_tests', 'veyra_push_adaptive_fg_tests', 'veyra_push_pacing_repair_tests', 'veyra_push_archive_paths_tests', 'veyra_push_crash_note_tests', 'veyra_push_compare_plan_tests', 'veyra_push_fg_health_tests', 'veyra_push_half_rate_tests', 'veyra_push_record_parts_tests', 'veyra_push_capture_audio_suggest_tests', 'veyra_push_record_quality_tests', 'veyra_push_compare_name_tests', 'veyra_push_caption_hold_tests', 'veyra_push_display_cap_tests', 'veyra_push_remote_sync_tests', 'veyra_push_pairing_input_tests', 'veyra_push_psn_sign_in_tests', 'veyra_push_retry_wait_tests', 'veyra_push_stream_size_tests', 'veyra_push_packet_stamps_tests', 'veyra_push_kbm_tests', 'veyra_push_stream_pad_tests', 'veyra_push_wasapi_clock_tests', 'veyra_push_pad_remap_tests', 'veyra_push_audio_recovery_tests', 'veyra_push_pad_registration_tests', 'veyra_push_annexb_tests', 'veyra_push_free_sync_tests', 'veyra_push_log_limiter_tests', 'veyra_push_boost_limiter_tests', 'veyra_push_pair_phase_tests', 'veyra_push_capture_device_pick_tests', 'veyra_push_capture_sharper_tests', 'veyra_push_timed_probe_tests', 'veyra_push_gpu_load_tests', 'veyra_push_ocr_tests', 'veyra_push_ocr_windows_tests', 'veyra_push_discord_presence_tests', 'veyra_push_native_files_tests', 'veyra_push_discord_client_tests', 'veyra_push_control_tests', 'veyra_push_clip_markers_tests', 'veyra_push_present_scaling_tests', 'veyra_push_hud_still_tests', 'veyra_push_overlay_tests', 'veyra_push_audio_trim_tests', 'veyra_push_compare_line_tests', 'veyra_push_measure_clock_tests', 'veyra_push_display_peak_tests', 'veyra_push_dolby_vision_tests', 'veyra_remoteplay_core_tests', 'veyra_push_perf_report_tests', 'veyra_push_half_approval_tests', 'veyra_push_view_crop_tests', 'veyra_push_flow_motion_tests', 'veyra_push_flow2_tests', 'veyra_push_flow_guard_tests', 'veyra_push_flow_predict_tests', 'veyra_push_response_tests', 'veyra_remoteplay_feedback_wire_tests', 'veyra_frame_input_tests', 'veyra_push_quality_tests', 'veyra_push_input_latency_tests', 'veyra_vrr_profile_tests') {
             cmake --build $env:BUILD --target $t --parallel
             if ($LASTEXITCODE -ne 0) { Write-Host "::error::$t did not build"; $failed++; continue }
             $exe = Get-ChildItem $env:BUILD -Recurse -Filter "$t.exe" | Select-Object -First 1
@@ -334,6 +383,7 @@ jobs:
           if ($failed) { exit 1 }
 
       - name: NVIDIA Image Scaling on D3D12 (WARP when there is no GPU)
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
           cmake --build $env:BUILD --target veyra_nis_gpu_tests --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -352,6 +402,7 @@ jobs:
           if ($code -ne 0) { exit 1 }
 
       - name: PushFPS comparison clips and HUD sampling on D3D12 (WARP when there is no GPU)
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
           cmake --build $env:BUILD --target veyra_push_gpu_tests --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -399,9 +450,61 @@ jobs:
           if (Test-Path "$env:RUNNER_TEMP\pushflow-fp16.json") { Get-Content "$env:RUNNER_TEMP\pushflow-fp16.json" | Out-Host } else { Write-Host "::warning::fp16 probe wrote no result" }
           Get-Content "$env:RUNNER_TEMP\pushflow-bench.json" | Out-Host
 
+      # PushFlow through the engine's own graph, the way the program runs it: every pair must be offered to
+      # PushFlow and come back with its generated frames, at 2X and 3X. (The step above drives PushFlow on its
+      # own; 3.2.0 shipped with the graph never asking it for a frame, and only a test like this one sees that.)
+      - name: PushFlow through the enhancement graph, as the program runs it
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
+        run: |
+          cmake --build $env:BUILD --target veyra_push_flow_graph_tests --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_push_flow_graph_tests.exe' | Select-Object -First 1
+          if (-not $exe) { Write-Host "::error::veyra_push_flow_graph_tests.exe not built"; exit 1 }
+          $env:PATH = "$env:DEPS\vcpkg\installed\x64-windows\bin;$env:QT_ROOT_DIR\bin;$env:PATH"
+          & $exe.FullName "$env:RUNNER_TEMP\pushflow-graph" "$env:DEPS\pushflow\runtime" 2>&1 | Out-Host
+          $code = $LASTEXITCODE
+          Write-Host "veyra_push_flow_graph_tests exit $code"
+          if ($code -ne 0) {
+            Get-Content "$env:RUNNER_TEMP\pushflow-graph\engine.log" -Tail 60 -ErrorAction SilentlyContinue | Out-Host
+            Write-Host "::error::PushFlow did not generate frames through the enhancement graph"; exit 1
+          }
+
+      # PushFlow 2's Predict through the whole engine, with a live source (a Frame Input channel the test feeds
+      # itself): the engine's pair timing, admission and presentation order with Predict on, which the graph
+      # test cannot reach. The program finds PushFlow under <its folder>\runtime\experimental, so that folder
+      # is linked in for this step only and taken away again. Software renderer: it says the engine keeps
+      # playing and shows real frames sooner, nothing about a real graphics card.
+      - name: PushFlow 2 Predict through the engine, with a live source
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
+        run: |
+          cmake --build $env:BUILD --target veyra_push_predict_engine_tests --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_push_predict_engine_tests.exe' | Select-Object -First 1
+          if (-not $exe) { Write-Host "::error::veyra_push_predict_engine_tests.exe not built"; exit 1 }
+          $root = $exe.DirectoryName
+          $madeRuntime = -not (Test-Path "$root\runtime")
+          $madeData = -not (Test-Path "$root\runtime_local")
+          if ($madeData) { New-Item -ItemType Directory -Force -Path "$root\runtime_local" | Out-Null }
+          if ($madeRuntime) {
+            New-Item -ItemType Directory -Force -Path "$root\runtime" | Out-Null
+            New-Item -ItemType Junction -Path "$root\runtime\experimental" -Target "$env:DEPS\pushflow\runtime" | Out-Null
+          }
+          $env:PATH = "$env:DEPS\vcpkg\installed\x64-windows\bin;$env:QT_ROOT_DIR\bin;$env:PATH"
+          & $exe.FullName "$env:RUNNER_TEMP\pushflow-predict-engine" 2>&1 | Out-Host
+          $code = $LASTEXITCODE
+          Write-Host "veyra_push_predict_engine_tests exit $code"
+          # The link is taken away, not what it points to.
+          if ($madeRuntime) { (Get-Item "$root\runtime\experimental").Delete(); Remove-Item "$root\runtime" -Force }
+          if ($madeData) { Remove-Item "$root\runtime_local" -Recurse -Force -ErrorAction SilentlyContinue }
+          if ($code -ne 0) {
+            Get-Content "$env:RUNNER_TEMP\pushflow-predict-engine\engine.log" -Tail 80 -ErrorAction SilentlyContinue | Out-Host
+            Write-Host "::error::Predict did not play a live source through the engine as expected"; exit 1
+          }
+
       # Going live: two outputs at once (RTMP + RTMPS through Schannel) to a local MediaMTX, read back,
       # server restart, a closed port, key redaction. Proves the FFmpeg build has rtmp/rtmps.
       - name: Going-live tests (local RTMP/RTMPS server)
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         shell: bash
         run: |
           set -e
@@ -413,19 +516,41 @@ jobs:
           bash tests/data/stream/run-live-stream-tests.sh "$exe" windows_amd64.zip mediamtx.exe
 
       # Finished recordings are rewritten as standard MP4 (Vegas Pro and other editors refuse fragmented files).
+      # A recording in parts: the files a cut leaves, read back packet by packet (PushPartWriterTests.cpp).
       - name: Recording MP4 finishing test
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
-          cmake --build $env:BUILD --target veyra_mp4_finalize_tests --parallel
+          $failed = 0
+          foreach ($t in 'veyra_mp4_finalize_tests', 'veyra_push_part_writer_tests') {
+            cmake --build $env:BUILD --target $t --parallel
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::$t did not build"; $failed++; continue }
+            $exe = Get-ChildItem $env:BUILD -Recurse -Filter "$t.exe" | Select-Object -First 1
+            if (-not $exe) { Write-Host "::error::$t.exe not built"; $failed++; continue }
+            $env:PATH = "$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+            & $exe.FullName 2>&1 | Out-Host
+            $code = $LASTEXITCODE
+            Write-Host "$t exit $code"
+            if ($code -ne 0) { $failed++ }
+          }
+          if ($failed) { exit 1 }
+
+      # Capture cards without the hardware: media types, strides and colour of what a card delivers, the
+      # Blackmagic and Elgato controls (HDR detection, the 4K X included) against stand-in devices.
+      - name: Capture card format and colour tests
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
+        run: |
+          cmake --build $env:BUILD --target veyra_capture_color_tests --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_mp4_finalize_tests.exe' | Select-Object -First 1
-          if (-not $exe) { Write-Host "::error::veyra_mp4_finalize_tests.exe not built"; exit 1 }
-          $env:PATH = "$env:DEPS\vcpkg\installed\x64-windows\bin;$env:PATH"
+          $exe = Get-ChildItem $env:BUILD -Recurse -Filter 'veyra_capture_color_tests.exe' | Select-Object -First 1
+          if (-not $exe) { Write-Host "::error::veyra_capture_color_tests.exe not built"; exit 1 }
+          $env:PATH = "$env:DEPS\vcpkg\installed\x64-windows\bin;$env:QT_ROOT_DIR\bin;$env:PATH"
           & $exe.FullName 2>&1 | Out-Host
           $code = $LASTEXITCODE
-          Write-Host "veyra_mp4_finalize_tests exit $code"
+          Write-Host "veyra_capture_color_tests exit $code"
           if ($code -ne 0) { exit 1 }
 
       - name: QML component tests (PushFPS quick setup)
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
           cmake --build $env:BUILD --target veyra_qml_quick_tests veyra_qml_easing_tests --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -445,7 +570,7 @@ jobs:
           $env:QML_DISABLE_DISK_CACHE = '1'
           Push-Location $stage
           $failed = 0
-          foreach ($t in 'tst_push_quick_setup', 'tst_push_picture_sound', 'tst_push_nis', 'tst_push_optimize', 'tst_push_presets', 'tst_push_appearance', 'tst_push_hud', 'tst_push_plug_and_play', 'tst_push_intro', 'tst_push_stream', 'tst_push_ps5_pairing', 'tst_push_compare', 'tst_push_studio', 'tst_push_watch', 'tst_push_layout', 'tst_push_frame_input') {
+          foreach ($t in 'tst_push_quick_setup', 'tst_push_picture_sound', 'tst_push_nis', 'tst_push_optimize', 'tst_push_presets', 'tst_push_appearance', 'tst_push_hud', 'tst_push_plug_and_play', 'tst_push_intro', 'tst_push_stream', 'tst_push_ps5_pairing', 'tst_push_compare', 'tst_push_record', 'tst_push_kbm', 'tst_push_studio', 'tst_push_watch', 'tst_push_layout', 'tst_push_crop', 'tst_push_frame_input', 'tst_push_tools', 'tst_push_flow2', 'tst_push_diagnose', 'tst_push_read_text', 'tst_push_tour', 'tst_push_pro_panel', 'tst_push_design', 'tst_push_discord') {
             & .\veyra_qml_quick_tests.exe -platform offscreen -input "qml-tests\$t.qml" -o "$t.txt,txt" 2>&1 | Out-Host
             $code = $LASTEXITCODE
             Get-Content "$t.txt" -ErrorAction SilentlyContinue | Out-Host
@@ -457,6 +582,7 @@ jobs:
           if ($failed) { exit 1 }
 
       - name: QML component tests (whole Veyra suite)
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'qml-tests-stage'
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:PATH"
@@ -483,6 +609,7 @@ jobs:
           if ($failed) { exit 1 }
 
       - name: Imports must match the upstream runtime package
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
           python -m pip install --quiet pefile
           @'
@@ -503,11 +630,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Pin the upstream package hashes
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
           gh release download $env:UPSTREAM_TAG -R $env:UPSTREAM_REPO -p SHA256SUMS.txt -O upstream-sha256.txt
           Get-Content upstream-sha256.txt
+          gh release download $env:NATIVE_TAG -R $env:NATIVE_REPO -p SHA256SUMS.txt -O native-sha256.txt
+          Get-Content native-sha256.txt
+          # The installer's pinned PushFPS Native release is the one the program says it installs.
+          $brand = Get-Content include/veyra/Brand.h -Raw
+          if ($brand -notmatch ('kNativeVersion = "' + [regex]::Escape($env:NATIVE_TAG.TrimStart('v')) + '"')) { throw "NATIVE_TAG $env:NATIVE_TAG and brand::kNativeVersion differ" }
 
       - name: Package the PushFPS release zip
+        id: package
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         run: |
           # The licences of the SDK code built into PushFPS.exe travel with it (licenses\sdk in the zip).
           $sdk = 'licenses\sdk'
@@ -521,11 +656,13 @@ jobs:
           if (-not (Test-Path "$sdk\NVIDIA_RTX_SDKs_LICENSE_DLSS_310.7.0.txt")) { throw 'DLSS SDK licence missing' }
           ./packaging/make-release.ps1 -BuildDir $env:BUILD -Version $env:PUSHFPS_VERSION `
             -UpstreamRepo $env:UPSTREAM_REPO -UpstreamTag $env:UPSTREAM_TAG -UpstreamSums upstream-sha256.txt -OutDir dist `
+            -NativeRepo $env:NATIVE_REPO -NativeTag $env:NATIVE_TAG -NativeSums native-sha256.txt `
             -PushFlowDir "$env:DEPS\pushflow\runtime\pushflow"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist | Format-Table Name, Length
 
       - name: Install test (download Veyra runtime, add PushFPS, start it)
+        if: ${{ !cancelled() && steps.buildexe.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           $zip = (Get-ChildItem dist/PushFPS-*.zip)[0].FullName
@@ -533,11 +670,35 @@ jobs:
           & D:\pf-zip\Install-PushFPS.ps1 -Gpu NVIDIA -InstallDir D:\pf-install -NoShortcuts -NoLaunch -ExperimentalExtras No
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path D:\pf-install\PushFPS.exe)) { throw "PushFPS.exe missing after install" }
+          # The runtime package's own launcher and updater update Veyra, not PushFPS: never left in the folder.
+          foreach ($n in 'veyra_qml_ui.exe', 'veyra_update_worker.exe') { if (Test-Path "D:\pf-install\$n") { throw "$n was left in the install" } }
+          if (-not (Test-Path D:\pf-install\avcodec-63.dll)) { throw 'FFmpeg (avcodec-63.dll) missing after install' }
+          # The virtual camera's files are copied apart from the rest (Install-PushFPS.ps1): they have to arrive.
+          foreach ($f in @(Get-ChildItem D:\pf-zip\PushFPS-files\virtualcam -File -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path (Join-Path D:\pf-install\virtualcam $f.Name))) { throw "the virtual camera file $($f.Name) was not installed" }
+          }
           # Licensing check: every installed file that says it is from NVIDIA is an NVIDIA-signed original.
           $bad = Get-ChildItem D:\pf-install -Recurse -File -Include *.dll, *.exe | Where-Object { $_.VersionInfo.CompanyName -match 'NVIDIA' } |
             Where-Object { $sig = Get-AuthenticodeSignature $_.FullName; -not ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'NVIDIA') }
           if ($bad) { $bad | ForEach-Object { Write-Host "::error::not an NVIDIA-signed original: $($_.FullName)" }; throw 'modified NVIDIA files were installed' }
           Get-Content D:\pf-install\PushFPS-VERSION.txt | Out-Host
+          # PushFPS Native, the optional package for PC games (Native mode): not installed unless asked for. The copy of
+          # the installer beside PushFPS.exe is what Settings runs: -NativeOnly adds it (downloaded from its release and
+          # checked against the pinned SHA-256), -RemoveNative takes it out, and -Native Yes installs it with PushFPS.
+          if (Test-Path D:\pf-install\native) { throw 'PushFPS Native was installed without being asked for' }
+          if (-not (Test-Path D:\pf-install\Install-PushFPS.ps1)) { throw 'the installer was not left beside PushFPS.exe' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\pf-install\Install-PushFPS.ps1 -NativeOnly -InstallDir D:\pf-install
+          if ($LASTEXITCODE -ne 0) { throw "-NativeOnly exit $LASTEXITCODE" }
+          foreach ($f in 'PushFPS Native.exe', 'pushfps-native-dxgi.dll', 'PUSHFPS-NATIVE-VERSION.txt') { if (-not (Test-Path "D:\pf-install\native\$f")) { throw "native\$f missing after -NativeOnly" } }
+          $nativeLine = (Get-Content D:\pf-install\native\PUSHFPS-NATIVE-VERSION.txt)[0]
+          if ($nativeLine -ne "PushFPS Native $($env:NATIVE_TAG.TrimStart('v'))") { throw "wrong PushFPS Native version: $nativeLine" }
+          # Its app answers the check Native mode reads (JSON) for a program in this folder.
+          $j = (& "D:\pf-install\native\PushFPS Native.exe" --check D:\pf-install\PushFPS.exe --json | Out-String | ConvertFrom-Json)
+          if ($j.schema -ne 1 -or -not $j.x64) { throw "PushFPS Native's check: $($j | ConvertTo-Json -Compress)" }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\pf-install\Install-PushFPS.ps1 -RemoveNative -InstallDir D:\pf-install
+          if ($LASTEXITCODE -ne 0 -or (Test-Path D:\pf-install\native)) { throw '-RemoveNative did not take PushFPS Native out' }
+          & D:\pf-zip\Install-PushFPS.ps1 -Gpu NVIDIA -InstallDir D:\pf-install -NoShortcuts -NoLaunch -ExperimentalExtras No -Native Yes
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "D:\pf-install\native\PushFPS Native.exe")) { throw '-Native Yes did not install PushFPS Native' }
           # AMD package: installs, and carries no NVIDIA AI-enhancement runtime (licensed for NVIDIA graphics only).
           & D:\pf-zip\Install-PushFPS.ps1 -Gpu AMD -InstallDir D:\pf-install-amd -NoShortcuts -NoLaunch -ExperimentalExtras No
           if ($LASTEXITCODE -ne 0) { throw "AMD install exit $LASTEXITCODE" }
@@ -571,7 +732,7 @@ jobs:
           Write-Host "PushFPS started and loaded its interface with no QML errors."
           # Every main page and the capture dialog, each in a fresh profile: no QML errors either.
           $pages = @(@('--page', 'pro', '--tab', 'fg'), @('--page', 'pro', '--tab', 'quality'), @('--page', 'pro', '--tab', 'display'),
-                     @('--page', 'set'), @('--page', 'min'), @('--page', 'exp'), @('--page', 'live'), @('--page', 'watch'), @('--page', 'home', '--dialog', 'capture'))
+                     @('--page', 'set'), @('--page', 'min'), @('--page', 'exp'), @('--page', 'live'), @('--page', 'watch'), @('--page', 'native'), @('--page', 'home', '--dialog', 'capture'))
           $i = 0
           foreach ($pa in $pages) {
             $i++
@@ -597,6 +758,12 @@ jobs:
           if (-not (Test-Path D:\pf-update\files\Install-PushFPS.ps1)) { throw 'the installer is not at the top of the release zip' }
           Set-Content D:\pf-install\PushFPS-update-marker.txt 'kept'
           Set-Content D:\pf-update\empty.txt ''
+          # The virtual camera's file as it is while another program has it loaded: it cannot be written over, it
+          # can be renamed. Until 23 November 2026 that ended an install with "Copying files failed" and left the
+          # folder half old and half new (the owner's PC, with a browser open). The install must finish, with the
+          # new file under the old name and the old one moved aside.
+          $cam = 'D:\pf-install\virtualcam\pushfps-virtualcam64.dll'; $camHeld = $null
+          if (Test-Path $cam) { $camHeld = [System.IO.File]::Open($cam, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'Read, Delete') }
           $u = Start-Process powershell.exe -PassThru -Wait -RedirectStandardInput D:\pf-update\empty.txt -RedirectStandardOutput D:\pf-update\out.txt -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'D:\pf-update\files\Install-PushFPS.ps1',
             '-Gpu', 'NVIDIA', '-InstallDir', 'D:\pf-install', '-NoShortcuts', '-ExperimentalExtras', 'No', '-WaitForPid', "$($old.Id)", '-NoLaunch')
           Get-Content D:\pf-update\out.txt -ErrorAction SilentlyContinue | Out-Host
@@ -604,7 +771,48 @@ jobs:
           if (-not $old.HasExited) { throw 'the installer did not wait for the running PushFPS' }
           if (-not (Test-Path D:\pf-install\PushFPS-update-marker.txt)) { throw 'the update removed a file it should have kept' }
           if ((Get-Content D:\pf-install\PushFPS-VERSION.txt -Raw) -notmatch "PushFPS $([regex]::Escape($env:PUSHFPS_VERSION))") { throw 'PushFPS-VERSION.txt does not name this version after the update' }
+          if ($camHeld) {
+            $camHeld.Dispose()
+            if (@(Get-ChildItem D:\pf-install\virtualcam -Filter 'pushfps-virtualcam64.dll.replaced-*').Count -ne 1) { throw 'the virtual camera file that another program held was not moved aside' }
+            if ((Get-FileHash $cam -Algorithm SHA256).Hash -ne (Get-FileHash D:\pf-update\files\PushFPS-files\virtualcam\pushfps-virtualcam64.dll -Algorithm SHA256).Hash) { throw 'the virtual camera file was not replaced while another program held it' }
+            Write-Host 'Update path: a virtual camera file held by another program is moved aside and replaced; the install finishes.'
+          } else { Write-Host '::warning::no virtual camera file in this package: the held-file path of the installer was not run' }
           Write-Host 'Update path: tar unpack, install over the old copy while it closes, version record written.'
+          # A build that is not a release never installs over the PushFPS that is there (Install-PushFPS.ps1,
+          # $OwnFolder; 23 November 2026: a private test build, double-clicked, replaced the owner's own PushFPS).
+          # Run the way a double click runs it, with no folder named: its own folder, its own shortcuts, a copy of
+          # the settings, and the installed PushFPS's folder exactly as it was. A release build keeps the default.
+          if ($env:PUSHFPS_VERSION -notmatch '^\d+\.\d+\.\d+$') {
+            $main = "$env:LOCALAPPDATA\Programs\PushFPS"; $own = "$env:LOCALAPPDATA\Programs\PushFPS-test"
+            if ((Test-Path $main) -or (Test-Path $own)) { throw 'the runner already has a PushFPS folder: this test would not be its own' }
+            $desk = [Environment]::GetFolderPath('Desktop'); $menu = [Environment]::GetFolderPath('Programs')
+            New-Item -ItemType Directory -Force $desk, $menu, "$main\runtime_local\user-data-2.0.0" | Out-Null
+            Set-Content "$main\runtime_local\user-data-2.0.0\ci-settings.txt" 'from the installed PushFPS'
+            Set-Content "$main\ci-main.txt" 'the installed PushFPS'
+            & D:\pf-zip\Install-PushFPS.ps1 -Gpu NVIDIA -NoLaunch -ExperimentalExtras No
+            if ($LASTEXITCODE -ne 0) { throw "a test build's install into its own folder failed (exit $LASTEXITCODE)" }
+            if (-not (Test-Path "$own\PushFPS.exe")) { throw 'a test build did not install into its own folder' }
+            $mainFiles = @(Get-ChildItem $main -Recurse -File | ForEach-Object { $_.FullName.Substring($main.Length) } | Sort-Object)
+            if (($mainFiles -join '|') -ne '\ci-main.txt|\runtime_local\user-data-2.0.0\ci-settings.txt') { throw "a test build changed the folder of the installed PushFPS: $($mainFiles -join ', ')" }
+            if ((Get-Content "$own\runtime_local\user-data-2.0.0\ci-settings.txt" -Raw) -notmatch 'from the installed PushFPS') { throw 'a test build did not take a copy of the settings' }
+            foreach ($folder in $desk, $menu) {
+              if (Test-Path (Join-Path $folder 'PushFPS.lnk')) { throw "a test build wrote the installed PushFPS's shortcut in $folder" }
+              if (-not (Test-Path (Join-Path $folder 'PushFPS test.lnk'))) { throw "a test build has no shortcut of its own in $folder" }
+            }
+            # Installed again: the settings it has by then are its own and stay.
+            Set-Content "$own\runtime_local\user-data-2.0.0\ci-settings.txt" 'changed in the test build'
+            Set-Content "$main\runtime_local\user-data-2.0.0\ci-settings.txt" 'changed in the installed PushFPS'
+            & D:\pf-zip\Install-PushFPS.ps1 -Gpu NVIDIA -NoShortcuts -NoLaunch -ExperimentalExtras No
+            if ($LASTEXITCODE -ne 0) { throw "a test build's second install failed (exit $LASTEXITCODE)" }
+            if ((Get-Content "$own\runtime_local\user-data-2.0.0\ci-settings.txt" -Raw) -notmatch 'changed in the test build') { throw 'a second install replaced the test build''s own settings' }
+            & D:\pf-zip\Install-PushFPS.ps1 -Uninstall
+            if ($LASTEXITCODE -ne 0) { throw "a test build's uninstall failed (exit $LASTEXITCODE)" }
+            if (Test-Path $own) { throw 'the uninstall left the test build''s folder' }
+            if (-not (Test-Path "$main\ci-main.txt")) { throw 'a test build''s uninstall removed the installed PushFPS' }
+            foreach ($folder in $desk, $menu) { if (Test-Path (Join-Path $folder 'PushFPS test.lnk')) { throw "the uninstall left a shortcut in $folder" } }
+            Remove-Item $main -Recurse -Force
+            Write-Host 'Test build: its own folder and shortcuts, a copy of the settings once, the installed PushFPS untouched; uninstall removes only itself.'
+          }
 
       # Corresponding source of the streaming libraries compiled into PushFPS.exe: Chiaki-ng with
       # Veyra's patches applied (AGPL-3.0 with the OpenSSL exception), moonlight-common-c with ENet
@@ -633,7 +841,11 @@ jobs:
           (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  " + (Split-Path $zip -Leaf) | Set-Content "$zip.sha256" -Encoding ascii
           Get-Item $zip | Format-List Name, Length
 
+      # The package is kept whenever it was made, also from a run in which a check failed: the screenshot workflow
+      # can then show such a build (its run_id input). Nothing is released from a failed run: the release job
+      # needs this job to succeed.
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: PushFPS-${{ env.PUSHFPS_VERSION }}
           path: |
@@ -747,7 +959,9 @@ jobs:
           $zip = Get-ChildItem art -Recurse -Filter 'PushFPS-*-win64.zip' | Where-Object Name -notmatch 'OBS-Plugin' | Select-Object -First 1
           $obsZip = Get-ChildItem art -Recurse -Filter 'PushFPS-OBS-Plugin-*.zip' | Select-Object -First 1
           Expand-Archive $zip.FullName D:\pf-zip
-          & D:\pf-zip\Install-PushFPS.ps1 -Gpu NVIDIA -NoShortcuts -NoLaunch -ExperimentalExtras No
+          # The folder is named: a build that is not a release would otherwise go to its own folder (PushFPS-test),
+          # and the OBS plugin looks for PushFPS where a release installs it.
+          & D:\pf-zip\Install-PushFPS.ps1 -Gpu NVIDIA -InstallDir "$env:LOCALAPPDATA\Programs\PushFPS" -NoShortcuts -NoLaunch -ExperimentalExtras No
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "$env:LOCALAPPDATA\Programs\PushFPS\PushFPS.exe")) { throw 'PushFPS.exe not in the default folder' }
           Expand-Archive $obsZip.FullName D:\obs-pkg
@@ -756,7 +970,7 @@ jobs:
           ./obs-plugin/ci/obs-load-test.ps1 -PackageDir D:\obs-pkg -Seconds 150 -StopWhen 'found the PushFPS window' `
             -Expect '\[pushfps-obs\] source created', '\[pushfps-obs\] auto start: started', '\[pushfps-obs\] found the PushFPS window'
           $pf = Get-Process PushFPS -ErrorAction SilentlyContinue
-          $plog = Get-Content "$env:LOCALAPPDATA\Programs\PushFPS\logs\veyra-qml.log" -Raw -ErrorAction SilentlyContinue
+          $plog = Get-Content "$env:LOCALAPPDATA\Programs\PushFPS\logs\pushfps-qml.log" -Raw -ErrorAction SilentlyContinue
           ($plog -split "`n") | Where-Object { $_ -match 'obs|OBS|renderer|session started' } | Select-Object -First 30 | Out-Host
           if ($pf) { $pf | Stop-Process -Force }
           if ($plog -notmatch 'PushFPS QML session started') { throw 'PushFPS (started by OBS) did not reach its QML session' }

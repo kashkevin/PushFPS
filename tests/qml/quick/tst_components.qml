@@ -15,6 +15,19 @@ Item {
     VSwitch { id: sw; x: 10; y: 10; checked: root.swModel; onToggled: v => root.swModel = v }
     SignalSpy { id: swSpy; target: sw; signalName: "toggled" }
 
+    Component {
+        id: liveTranslationFixture
+        Item {
+            id: translationHost
+            width: 560
+            height: 440
+            property string dialog: "translation"
+            property real motionScale: 1
+            function close() { dialog = "" }
+            LiveTranslationDialog { dialogHost: translationHost; instantTransition: true }
+        }
+    }
+
     VSeg {
         id: seg
         x: 10; y: 50
@@ -149,6 +162,53 @@ Item {
     TestCase {
         name: "Components"
         when: windowShown
+
+        function test_liveTranslationChoicesFitNarrowDialog() {
+            const host = createTemporaryObject(liveTranslationFixture, root)
+            verify(host !== null)
+            const dialog = findChild(host, "live-translation-dialog")
+            const download = findChild(dialog, "live-translation-download")
+            const power = findChild(dialog, "live-translation-enabled")
+            tryCompare(dialog, "shown", true)
+            verify(dialog.width <= host.width && dialog.height <= host.height)
+            verify(dialog.bodyViewport.contentHeight > dialog.bodyViewport.height)
+            compare(power.checked, false)
+            download.clicked()
+            compare(dialog.translation.downloading, true)
+            download.clicked()
+            compare(dialog.translation.downloading, false)
+            const api = findChild(dialog, "live-translation-api-base")
+            dialog.translation.provider = 1
+            tryCompare(api, "visible", true)
+            tryCompare(download, "visible", false)
+            dialog.translation.supported = false
+            tryCompare(power, "enabled", false)
+            dialog.translation.provider = 0
+            dialog.translation.supported = true
+        }
+
+        // How long a translated line stays after its original went away: a slider in steps of a quarter second,
+        // 0 = gone with the original as before there was one.
+        function test_liveTranslationHoldIsChosen() {
+            const host = createTemporaryObject(liveTranslationFixture, root)
+            verify(host !== null)
+            const dialog = findChild(host, "live-translation-dialog")
+            tryCompare(dialog, "shown", true)
+            const row = findChild(dialog, "live-translation-hold-row"), slider = findChild(dialog, "live-translation-hold")
+            verify(row !== null && slider !== null)
+            const before = dialog.translation.holdMs
+            dialog.translation.holdMs = 1500
+            tryCompare(slider, "value", 1500)
+            const text = row.hint
+            verify(text.length > 0)
+            slider.moved(2600)
+            compare(dialog.translation.holdMs, 2500)
+            tryVerify(function() { return slider.value === 2500 && row.hint !== text }, 3000)
+            slider.moved(0)
+            compare(dialog.translation.holdMs, 0)
+            tryVerify(function() { return row.hint !== text && row.hint.length > 0 }, 3000)
+            dialog.translation.holdMs = before
+        }
 
         function initTestCase() { Theme.reduced = true }   // no waiting on transitions
 
@@ -511,6 +571,7 @@ Item {
             const enabled=findChild(card,"nr-correctionEnabled")
             compare(enabled.checked,false);mouseClick(enabled)
             compare(fixture.rows[0].correctionEnabled,true)
+            verify(waitForPolish(root.Window.window));wait(550)
             const mode=findChild(card,"nr-correctionAuto")
             compare(mode.current,"1")
             const amount=findChild(card,"nr-correctionAmount")

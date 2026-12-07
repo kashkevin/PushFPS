@@ -19,6 +19,9 @@ public:
         uint32_t hdrMode=0;              // 0 SDR, 1 scRGB (linear BT.709), 2 HDR10 (PQ BT.2020)
         float ditherStep=0;              // graph output dither step (RgbToNv12 reserved.y)
         bool generated=false;
+        // Upstream's fields stay directly after `generated`: its code fills a frame by position.
+        uint32_t nativeWidth=0,nativeHeight=0; // Source extent, independent of real-time internal resolution.
+        bool highQuality=false;
         // PushFPS comparison clips: the raw console picture of a real frame (the graph's
         // untouched linear BT.709 copy of the input, float RGBA at the source size; COMMON on
         // entry, must be left in COMMON), null when not kept. rawSdrInHdr: an SDR source shown
@@ -28,10 +31,18 @@ public:
         // PushFPS quality test (PushQualityProbe.h): the frame's presentation timestamp (100 ns, the
         // source clock; generated frames carry their in-between time), 0 when unknown.
         int64_t pts100ns=0;
+        // PushFlow 2's Dual: what a recording, the replay buffer and a stream take in place of `texture`:
+        // the true frame for this place in their own timeline, which runs one frame interval behind the
+        // screen (the screen shows a real frame: the real frame before it; the screen shows a forecast: the
+        // true in-between frame of the pair). Null = as played. COMMON on entry, left in COMMON, same
+        // format and size as `texture`. Comparison clips and every other consumer take `texture`.
+        ID3D12Resource* creator=nullptr;
+        bool creatorGenerated=false;
     };
     // Whether the next frames should carry `raw` (the graph keeps it only when asked).
     virtual bool wantsRawFrames() const { return false; }
     virtual ~PresentCapture()=default;
+    virtual bool needsFrame() const {return false;}
     // true: commands were recorded into `list`; submitted() or discarded() follows.
     virtual bool record(ID3D12GraphicsCommandList* list,const Frame& frame)=0;
     // The list was submitted; this fence point covers the recorded commands.
@@ -45,6 +56,7 @@ public:
 class PresentCaptureFanout final : public PresentCapture {
 public:
     PresentCaptureFanout(PresentCapture& first,PresentCapture& second):first_(first),second_(second){}
+    bool needsFrame()const override{return first_.needsFrame()||second_.needsFrame();}
     bool record(ID3D12GraphicsCommandList* list,const Frame& frame) override {
         const bool a=first_.record(list,frame);
         const bool b=second_.record(list,frame);

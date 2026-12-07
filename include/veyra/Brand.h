@@ -59,4 +59,19 @@ inline constexpr const char* kApexUrl = "https://apexcompute.com";
 // PushFPS is made by DosukaSOL; credited in About with a link to X.
 inline constexpr const char* kCreatorName = "DosukaSOL";
 inline constexpr const char* kCreatorUrl = "https://x.com/DosukaSOL";
+// The PushFPS community (the same invitation the README and the website show); About row about-open-discord.
+inline constexpr const char* kDiscordUrl = "https://discord.gg/N88znNpSgC";
+// PushFPS's website (the button of the Discord status points to it).
+inline constexpr const char* kWebsiteUrl = "https://dosukasol.github.io/PushFPS/";
+// PushFPS Native (4.7): the PC-game member of the family, installed as an optional package in
+// <PushFPS folder>\native. kNativeVersion is the release the installer downloads; its SHA-256 is pinned
+// into Install-PushFPS.ps1 at build time (NATIVE_TAG in build-windows.yml): change both together.
+inline constexpr const char* kNativeName = "PushFPS Native";
+inline constexpr const char* kNativeVersion = "1.0.1";
+inline constexpr const char* kNativeRepositoryUrl = "https://github.com/DosukaSOL/PushFPS-Native";
+inline constexpr const char* kNativeWebsiteUrl = "https://dosukasol.github.io/PushFPS-Native/";
+// Discord status (ui/PushDiscordPresence.h): the application the owner made in Discord's developer portal.
+// Its id is public (Discord shows it to anyone who looks at an activity); there is no secret for this.
+// Discord shows the application's name, PushFPS, after "Playing"; its art asset "pushfps" is the logo.
+inline constexpr const char* kDiscordApplicationId = "1575866445412433962";
 }

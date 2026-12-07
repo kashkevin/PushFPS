@@ -11,6 +11,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "PushOutputPresets.js" as OutputPresets
+import "PushCompareClip.js" as CompareClip
 
 VPage {
     id: root
@@ -37,12 +38,13 @@ VPage {
     }
     onSectionChanged: {
         capturingKey = ""
+        settingsFlick.contentY = settingsFlick.originY
         if (section === "ps5") veyra.ps5Load()
         // M32: the section's groups redraw one after another (pages-b.js
         // render(true): 480 ms, i*40 ms, y 12).
         Qt.callLater(() => stagger(sectionColumns[section] || null))
     }
-    readonly property var sectionColumns: ({ look: secLook, window: secWindow, play: secPlay, audio: secAudio, perf: secPerf, compat: secCompat, ps5: secPs5, keys: secKeys, comp: secComp, about: secAbout })
+    readonly property var sectionColumns: ({ look: secLook, window: secWindow, play: secPlay, rec: secRec, audio: secAudio, perf: secPerf, compat: secCompat, ps5: secPs5, keys: secKeys, comp: secComp, about: secAbout })
     Component { id: staggerComp; VRise.Stagger {} }
     function stagger(col) {
         if (Theme.reduced || !col) return
@@ -60,6 +62,7 @@ VPage {
         { id: "look",   label: qsTr("外观"), icon: "palette" },
         { id: "window", label: qsTr("启动与窗口"), icon: "appwin" },
         { id: "play",   label: qsTr("播放", "section"), icon: "play" },
+        { id: "rec",    label: qsTr("录制", "section"), icon: "video" },
         { id: "audio",  label: qsTr("音频"), icon: "vol" },
         { id: "perf",   label: qsTr("性能"), icon: "gauge" },
         { id: "compat", label: qsTr("兼容"), icon: "monitor" },
@@ -84,9 +87,22 @@ VPage {
         border.width: 1
         border.color: Theme.stroke
 
-        ColumnLayout {
+        Flickable {
+            id: navScroll
+            objectName: "settings-navigation"
             anchors.fill: parent
             anchors.margins: 10
+            contentWidth: width
+            contentHeight: navColumn.implicitHeight
+            flickableDirection: Flickable.VerticalFlick
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
+            ScrollBar.vertical: VScrollBar { }
+        }
+        ColumnLayout {
+            id: navColumn
+            parent: navScroll.contentItem
+            width: navScroll.width - (navScroll.contentHeight > navScroll.height ? 8 : 0)
             spacing: 2
             VH2 { text: qsTr("设置"); Layout.margins: 8 }
             Item { implicitHeight: 6 }
@@ -101,20 +117,23 @@ VPage {
                          : navHover.hovered ? Theme.ink(0.04) : "transparent"
                     Behavior on color { ColorAnimation { duration: Theme.d(200) } }
                     // .setnav button: icon, 10px, label.
-                    Row {
+                    RowLayout {
                         anchors.left: parent.left
+                        anchors.right: parent.right
                         anchors.leftMargin: 10
+                        anchors.rightMargin: 8
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 10
                         VIcon {
-                            anchors.verticalCenter: parent.verticalCenter
                             name: modelData.icon
                             size: 15
                             color: modelData.tint !== undefined ? modelData.tint : navLabel.color
                         }
                         Text {
                             id: navLabel
-                            anchors.verticalCenter: parent.verticalCenter
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            elide: Text.ElideRight
                             text: modelData.label
                             color: root.section === modelData.id ? Theme.t1 : Theme.t2
                             font.family: Theme.fontUi
@@ -122,11 +141,13 @@ VPage {
                             font.weight: Font.Medium
                         }
                     }
+                    ToolTip.visible: navHover.hovered && navLabel.truncated
+                    ToolTip.text: navLabel.text
+                    ToolTip.delay: 500
                     HoverHandler { id: navHover; cursorShape: Qt.PointingHandCursor }
                     TapHandler { onTapped: root.section = modelData.id }
                 }
             }
-            Item { Layout.fillHeight: true }
         }
     }
 
@@ -177,7 +198,139 @@ VPage {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                     }
+                    VH3 { text: qsTr("颜色"); Layout.topMargin: 6 }
                     VGroup {
+                        // PushFPS redesign: the design itself. The palette button's panel has the same switch
+                        // (PushAppearanceDialog.qml); both write preference pushDesign.
+                        VRow {
+                            objectName: "set-design-row"
+                            label: qsTr("设计")
+                            hint: qsTr("新版把导航、预览和全部快速设置放在同一个窗口里；旧版是 4.2 及更早版本的界面。两种设计的功能完全相同")
+                            hintBelow: true
+                            VSeg {
+                                objectName: "set-design"
+                                options: [{ id: "new", label: qsTr("新版") }, { id: "legacy", label: qsTr("旧版") }]
+                                current: Theme.modern ? "new" : "legacy"
+                                onPicked: id => veyra.setPreference("pushDesign", id)
+                            }
+                        }
+                        // PushFPS appearance: six backgrounds, each drawn as it looks with the chosen accent, and
+                        // seven accents. Every pair is checked for contrast (tst_push_appearance.qml).
+                        VRow {
+                            label: qsTr("主题")
+                            hint: qsTr("界面的底色。纯黑适合 OLED 屏幕，浅色在明亮环境中更易读")
+                            hintBelow: true
+                            RowLayout {
+                                id: themePicker
+                                spacing: 12
+                                readonly property var themes: [{ id: "default", tip: qsTr("石墨") }, { id: "black", tip: qsTr("纯黑") }, { id: "midnight", tip: qsTr("午夜蓝") },
+                                                               { id: "plum", tip: qsTr("深紫") }, { id: "forest", tip: qsTr("墨绿") }, { id: "light", tip: qsTr("浅色") },
+                                                               { id: "contrast", tip: qsTr("高对比度") }]
+                                // The theme on screen (an unknown name shows the dark grey).
+                                readonly property string shown: Theme.surfaces[Theme.mode] ? Theme.mode : "default"
+                                Text {
+                                    objectName: "set-theme-name"
+                                    text: (themePicker.themes.find(t => t.id === themePicker.shown) || themePicker.themes[0]).tip
+                                    color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12
+                                }
+                            Row {
+                                objectName: "set-theme"
+                                spacing: 8
+                                Repeater {
+                                    model: themePicker.themes
+                                    delegate: Rectangle {
+                                        id: themeTile
+                                        required property var modelData
+                                        readonly property var look: Theme.surfaceOf(modelData.id)   // (as this design draws it)
+                                        readonly property bool lightLook: modelData.id === "light"
+                                        readonly property bool on: themePicker.shown === modelData.id
+                                        objectName: "set-theme-" + modelData.id
+                                        width: 66; height: 44; radius: 9
+                                        color: look.bgMid
+                                        border.width: on ? 2 : 1
+                                        border.color: on ? Theme.accent : Theme.stroke2
+                                        // A card of that theme: two lines of text and a switch in the accent.
+                                        Rectangle {
+                                            x: 8; y: 8; width: parent.width - 16; height: parent.height - 16; radius: 5
+                                            color: themeTile.look.card2
+                                            // High contrast: a card is told from the background by its outline.
+                                            border.width: themeTile.modelData.id === "contrast" ? 1 : 0
+                                            border.color: "#FFFFFF"
+                                            Rectangle { x: 6; y: 7; width: 20; height: 3; radius: 1.5; color: themeTile.lightLook ? "#15171A" : "#F3F3F5"; opacity: 0.85 }
+                                            Rectangle { x: 6; y: 15; width: 13; height: 3; radius: 1.5; color: themeTile.lightLook ? "#15171A" : "#F3F3F5"; opacity: 0.4 }
+                                            Rectangle {
+                                                anchors.right: parent.right; anchors.rightMargin: 6; anchors.verticalCenter: parent.verticalCenter
+                                                width: 13; height: 8; radius: 4
+                                                color: themeTile.lightLook ? Theme.accentPair.light : Theme.accentPair.dark
+                                            }
+                                        }
+                                        scale: tileHover.hovered && !on ? 1.04 : 1
+                                        Behavior on scale { NumberAnimation { duration: Theme.d(180); easing.type: Easing.OutCubic } }
+                                        HoverHandler { id: tileHover; cursorShape: Qt.PointingHandCursor }
+                                        TapHandler { onTapped: veyra.setPreference("pushTheme", themeTile.modelData.id) }
+                                        ToolTip.visible: tileHover.hovered
+                                        ToolTip.text: modelData.tip
+                                        Accessible.role: Accessible.RadioButton
+                                        Accessible.name: modelData.tip
+                                        Accessible.checked: on
+                                    }
+                                }
+                            }
+                            }
+                        }
+                        VRow {
+                            label: qsTr("强调色")
+                            hint: qsTr("开关、进度、选中状态")
+                            // .swatch: one dot per accent, in the form it takes on this background; the chosen one ringed.
+                            RowLayout {
+                                id: accentPicker
+                                spacing: 12
+                                readonly property var accentList: [{ id: "orange", tip: qsTr("PushFPS 绿") }, { id: "white", tip: qsTr("白色光晕") }, { id: "ice", tip: qsTr("冰蓝") },
+                                                                   { id: "blue", tip: qsTr("蓝色") }, { id: "violet", tip: qsTr("紫色") }, { id: "rose", tip: qsTr("玫红") },
+                                                                   { id: "amber", tip: qsTr("琥珀") }]
+                                readonly property string shown: Theme.accents[Theme.accentName] ? Theme.accentName : "orange"
+                                Text {
+                                    objectName: "set-accent-name"
+                                    text: (accentPicker.accentList.find(a => a.id === accentPicker.shown) || accentPicker.accentList[0]).tip
+                                    color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12
+                                }
+                            Row {
+                                objectName: "set-accent"
+                                spacing: 10
+                                Repeater {
+                                    model: accentPicker.accentList
+                                    delegate: Rectangle {
+                                        id: swatch
+                                        required property var modelData
+                                        readonly property bool on: accentPicker.shown === modelData.id
+                                        objectName: "set-accent-" + modelData.id
+                                        width: 24; height: 24; radius: 12
+                                        color: Theme.light ? Theme.accents[modelData.id].light : Theme.accents[modelData.id].dark
+                                        border.width: 2
+                                        border.color: on ? Theme.t1 : "transparent"
+                                        // A gap between the dot and its ring, so the ring reads on every colour.
+                                        Rectangle {
+                                            visible: swatch.on
+                                            anchors.fill: parent; anchors.margins: 2
+                                            radius: width / 2
+                                            color: "transparent"
+                                            border.width: 2
+                                            border.color: Theme.card2
+                                        }
+                                        scale: on ? 1.12 : 1
+                                        Behavior on scale { NumberAnimation { duration: Theme.d(400); easing.bezierCurve: Theme.spring } }
+                                        HoverHandler { id: swHover; cursorShape: Qt.PointingHandCursor }
+                                        TapHandler { onTapped: veyra.setPreference("accent", swatch.modelData.id) }
+                                        ToolTip.visible: swHover.hovered
+                                        ToolTip.text: modelData.tip
+                                        Accessible.role: Accessible.RadioButton
+                                        Accessible.name: modelData.tip
+                                        Accessible.checked: on
+                                    }
+                                }
+                            }
+                            }
+                        }
                         // 日落 (the default) or the original black-grey 经典 palette.
                         // PushFPS: its own 主题 row below replaces Veyra's palette choice.
                         VRow {
@@ -191,8 +344,23 @@ VPage {
                                 onPicked: id => veyra.setPreference("palette", id)
                             }
                         }
+                        VRow {
+                            visible: !Theme.modern   // (the new design's background is one flat colour)
+                            label: qsTr("背景渐变强度")
+                            hint: Theme.dusk ? qsTr("日落天空的渐变强度，带抖动防色带") : qsTr("深黑底上的极轻渐变与抖动（防色带）")
+                            VSeg {
+                                objectName: "set-backdrop"
+                                options: [{ id: "0", label: qsTr("无") }, { id: "1", label: qsTr("轻") }, { id: "2", label: qsTr("中") }]
+                                current: String(veyra.preferences.backdrop !== undefined ? veyra.preferences.backdrop : 1)
+                                onPicked: id => veyra.setPreference("backdrop", Number(id))
+                            }
+                        }
+                    }
+                    VH3 { text: qsTr("首页与启动"); Layout.topMargin: 6 }
+                    VGroup {
                         // PushFPS Sunset City: the logo on the home page, the intro (PushIntro.qml) and the music.
                         VRow {
+                            visible: !Theme.modern   // (the logo of the legacy home page; the new design has the wordmark in its title bar)
                             label: qsTr("日落之城标志")
                             hint: qsTr("首页的 PushFPS 标志里是霓虹日落下的城市；关闭后显示经典标志")
                             VSwitch {
@@ -203,7 +371,8 @@ VPage {
                         }
                         VRow {
                             label: qsTr("启动动画")
-                            hint: qsTr("打开 PushFPS 时播放约 3 秒的日落之城开场，单击或按任意键可跳过")
+                            hint: Theme.modern ? qsTr("打开 PushFPS 时播放约 2 秒的开场动画，单击或按任意键可跳过")
+                                               : qsTr("打开 PushFPS 时播放约 3 秒的日落之城开场，单击或按任意键可跳过")
                             VSwitch {
                                 objectName: "set-intro"
                                 checked: veyra.preferences.introAnimation !== false
@@ -227,6 +396,9 @@ VPage {
                                 }
                             }
                         }
+                    }
+                    VH3 { text: qsTr("窗口与操作"); Layout.topMargin: 6 }
+                    VGroup {
                         VRow {
                             label: qsTr("页面切换栏")
                             hint: qsTr("平时隐藏；鼠标碰到窗口顶部时弹下来")
@@ -235,72 +407,6 @@ VPage {
                                 options: [{ id: "auto", label: qsTr("自动隐藏") }, { id: "always", label: qsTr("始终显示") }]
                                 current: veyra.preferences.dockPinned === true ? "always" : "auto"
                                 onPicked: id => veyra.setPreference("dockPinned", id === "always")
-                            }
-                        }
-                        VRow {
-                            label: qsTr("强调色")
-                            hint: qsTr("开关、进度、选中状态")
-                            // .swatch: two colour dots, the chosen one ringed and 1.12x.
-                            Row {
-                                objectName: "set-accent"
-                                spacing: 10
-                                Repeater {
-                                    model: [{ id: "orange", c: "#89F52A", tip: qsTr("PushFPS 绿"), duskTip: qsTr("PushFPS 绿") },
-                                            { id: "white", c: "#F3F3F5", tip: qsTr("白色光晕"), duskTip: qsTr("白色光晕") }]
-                                    delegate: Rectangle {
-                                        id: swatch
-                                        required property var modelData
-                                        readonly property bool on: (veyra.preferences.accent || "orange") === modelData.id
-                                        objectName: "set-accent-" + modelData.id
-                                        width: 24; height: 24; radius: 12
-                                        // The dusk palette shows what each choice paints: the sunset
-                                        // gradient, or the neon white (the ring stays on top).
-                                        color: Theme.dusk ? "#FFF6FB" : modelData.c
-                                        gradient: Theme.dusk && modelData.id === "orange" ? sunset : undefined
-                                        Gradient {
-                                            id: sunset
-                                            orientation: Gradient.Horizontal
-                                            GradientStop { position: 0.0; color: Theme.accentFrom }
-                                            GradientStop { position: 1.0; color: Theme.accentTo }
-                                        }
-                                        border.width: 2
-                                        border.color: on ? "#FFFFFF" : "transparent"
-                                        scale: on ? 1.12 : 1
-                                        Behavior on scale { NumberAnimation { duration: Theme.d(400); easing.bezierCurve: Theme.spring } }
-                                        HoverHandler { id: swHover; cursorShape: Qt.PointingHandCursor }
-                                        TapHandler { onTapped: veyra.setPreference("accent", modelData.id) }
-                                        ToolTip.visible: swHover.hovered
-                                        ToolTip.text: Theme.dusk ? modelData.duskTip : modelData.tip
-                                    }
-                                }
-                            }
-                        }
-                        VRow {
-                            label: qsTr("减少动画")
-                            hint: qsTr("关闭弹性与转场")
-                            VSwitch {
-                                checked: veyra.reducedMotion
-                                onToggled: checked => veyra.reducedMotion = checked
-                            }
-                        }
-                        VRow {
-                            label: qsTr("滑块键盘微调")
-                            hint: qsTr("点一下滑块后用 ← → 调整，每次的幅度；Esc 或单击画面交还方向键给快进快退")
-                            VSeg {
-                                objectName: "set-slider-step"
-                                options: [{ id: "1", label: "1" }, { id: "0.1", label: "0.1" }, { id: "0.01", label: "0.01" }]
-                                current: String(veyra.preferences.sliderKeyStep !== undefined ? veyra.preferences.sliderKeyStep : 0.1)
-                                onPicked: id => veyra.setPreference("sliderKeyStep", Number(id))
-                            }
-                        }
-                        VRow {
-                            label: qsTr("背景渐变强度")
-                            hint: Theme.dusk ? qsTr("日落天空的渐变强度，带抖动防色带") : qsTr("深黑底上的极轻渐变与抖动（防色带）")
-                            VSeg {
-                                objectName: "set-backdrop"
-                                options: [{ id: "0", label: qsTr("无") }, { id: "1", label: qsTr("轻") }, { id: "2", label: qsTr("中") }]
-                                current: String(veyra.preferences.backdrop !== undefined ? veyra.preferences.backdrop : 1)
-                                onPicked: id => veyra.setPreference("backdrop", Number(id))
                             }
                         }
                         VRow {
@@ -313,17 +419,39 @@ VPage {
                                 onPicked: id => veyra.setPreference("uiScale", Number(id))
                             }
                         }
-                        // PushFPS appearance: the design's dark grey, near-black, or light.
                         VRow {
-                            label: qsTr("主题")
-                            hint: qsTr("默认为深灰；纯黑适合 OLED 屏幕；浅色在明亮环境中更易读")
-                            VSeg {
-                                objectName: "set-theme"
-                                options: [{ id: "default", label: qsTr("默认") }, { id: "black", label: qsTr("纯黑") }, { id: "light", label: qsTr("浅色") }]
-                                current: veyra.preferences.pushTheme || "default"
-                                onPicked: id => veyra.setPreference("pushTheme", id)
+                            label: qsTr("减少动画")
+                            hint: qsTr("关闭弹性与转场")
+                            VSwitch {
+                                checked: veyra.reducedMotion
+                                onToggled: checked => veyra.reducedMotion = checked
                             }
                         }
+                        // PushFPS: the on-screen readout (latency and frame rate over the picture) in a larger size.
+                        VRow {
+                            objectName: "set-readout-size-row"
+                            label: qsTr("画面读数大小")
+                            hint: qsTr("画面上的延迟和帧率读数。坐得远或用手柄玩时，大一些更容易看清")
+                            VSeg {
+                                objectName: "set-readout-size"
+                                options: [{ id: "0", label: qsTr("标准") }, { id: "1", label: qsTr("大") }, { id: "2", label: qsTr("特大") }]
+                                current: String(Math.max(0, Math.min(2, Number(veyra.preferences.pushLatencySize || 0))))
+                                onPicked: id => veyra.setPreference("pushLatencySize", Number(id))
+                            }
+                        }
+                        VRow {
+                            label: qsTr("滑块键盘微调")
+                            hint: qsTr("点一下滑块后用 ← → 调整，每次的幅度；Esc 或单击画面交还方向键给快进快退")
+                            VSeg {
+                                objectName: "set-slider-step"
+                                options: [{ id: "1", label: "1" }, { id: "0.1", label: "0.1" }, { id: "0.01", label: "0.01" }]
+                                current: String(veyra.preferences.sliderKeyStep !== undefined ? veyra.preferences.sliderKeyStep : 0.1)
+                                onPicked: id => veyra.setPreference("sliderKeyStep", Number(id))
+                            }
+                        }
+                    }
+                    VH3 { text: qsTr("语言"); Layout.topMargin: 6 }
+                    VGroup {
                         VRow {
                             label: qsTr("界面语言")
                             hint: qsTr("立即生效；日志保持中文，方便反馈问题")
@@ -337,6 +465,7 @@ VPage {
                                     { id: "zh-TW", label: qsTr("繁體中文") },
                                     { id: "en", label: "English" },
                                     { id: "ja", label: qsTr("日本語") },
+                                    { id: "ko", label: "한국어" },
                                     // PushFPS: machine-translated (scripts/i18n/machine_translate.py).
                                     { id: "nl", label: "Nederlands" },
                                     { id: "de", label: "Deutsch" },
@@ -449,6 +578,7 @@ VPage {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                     }
+                    VH3 { text: qsTr("解码", "heading"); Layout.topMargin: 6 }
                     VGroup {
                         VRow {
                             label: qsTr("解码")
@@ -463,61 +593,40 @@ VPage {
                             }
                         }
                         VRow {
-                            label: qsTr("HDR 输出格式")
-                            hint: qsTr("HDR10 默认；补帧固定 HDR10，需要 Windows HDR 开启")
-                            VSeg { options: [{id:"0",label:"HDR10"},{id:"1",label:qsTr("scRGB 浮点")}]; current: String(veyra.hdrOutputMode); onPicked: id => veyra.hdrOutputMode = Number(id) }
-                        }
-                        VRow {
                             label: qsTr("自动去隔行")
                             hint: veyra.deinterlaceAvailable ? qsTr("只处理标记为隔行的视频，优先使用 GPU；软解使用兼容算法。下次打开视频生效。") : qsTr("当前软件包未包含去隔行组件")
                             VSwitch { enabled: veyra.deinterlaceAvailable; checked: veyra.preferences.deinterlace !== false; onToggled: checked => veyra.setPreference("deinterlace",checked) }
                         }
-                        // Network / server playback (#48). Read when a source opens.
                         VRow {
-                            label: qsTr("网络缓冲")
-                            hint: qsTr("网络地址、直播与服务器视频先攒一段再播放；服务器速度低于视频码率时暂停缓冲并说明原因，不会报错黑屏。下次打开网络视频生效")
-                            VSeg {
-                                objectName: "set-network-buffer"
-                                options: [{ id: "auto", label: qsTr("自动") }, { id: "off", label: qsTr("关闭", "off") },
-                                          { id: "small", label: qsTr("小") }, { id: "medium", label: qsTr("中") }, { id: "large", label: qsTr("大") }]
-                                current: veyra.preferences.networkBuffer || "auto"
-                                onPicked: id => veyra.setPreference("networkBuffer", id)
-                            }
-                        }
-                        VRow {
-                            label: qsTr("起播预缓冲")
-                            hint: qsTr("开始播放前先攒够的秒数；“跟随缓冲档”按上面的缓冲档位决定。下次打开网络视频生效")
-                            VSelect {
-                                objectName: "set-network-prebuffer"
-                                implicitWidth: 170
-                                options: [{ id: "-1", label: qsTr("跟随缓冲档") }, { id: "0", label: qsTr("不等待") },
-                                          { id: "3", label: qsTr("%1 秒").arg(3) }, { id: "5", label: qsTr("%1 秒").arg(5) },
-                                          { id: "10", label: qsTr("%1 秒").arg(10) }, { id: "20", label: qsTr("%1 秒").arg(20) },
-                                          { id: "30", label: qsTr("%1 秒").arg(30) }]
-                                value: (options.find(o => o.id === (veyra.preferences.networkPrebuffer === undefined ? "-1" : String(veyra.preferences.networkPrebuffer))) || options[0]).label
-                                onPicked: id => veyra.setPreference("networkPrebuffer", Number(id))
-                            }
-                        }
-                        VRow {
-                            label: qsTr("断线自动重连")
-                            hint: qsTr("网络中断后自动重连：点播从断点继续，直播重新连接；关闭后断线即停止。下次打开网络视频生效")
+                            objectName: "set-sharp-scaling-row"
+                            label: qsTr("锐利缩放")
+                            hint: veyra.preferences.pushSharpScaling !== false
+                                  ? qsTr("画面与窗口大小不同时更清晰：放大不发软，缩小不闪烁。大小相同时逐像素一致")
+                                  : qsTr("已关闭：按 4.1 之前的方式缩放")
                             VSwitch {
-                                objectName: "set-network-reconnect"
-                                checked: veyra.preferences.networkAutoReconnect !== false
-                                onToggled: checked => veyra.setPreference("networkAutoReconnect", checked)
+                                objectName: "set-sharp-scaling"
+                                checked: veyra.preferences.pushSharpScaling !== false
+                                onToggled: checked => veyra.setPreference("pushSharpScaling", checked)
                             }
                         }
+                        // PushFPS: the measurement clock drawn into the picture (engine/PushMeasureClock.h).
                         VRow {
-                            label: qsTr("损坏画面处理")
-                            hint: (veyra.preferences.networkCorrupt || "conceal") === "keyframe"
-                                  ? qsTr("等待关键帧 = 丢弃损坏的画面，停在上一帧直到下一个完好的关键帧；只对网络视频与 MPEG-TS 生效")
-                                  : qsTr("保持画面 = 显示解码器修补后的画面，动作不中断；只对网络视频与 MPEG-TS 生效")
-                            VSeg {
-                                objectName: "set-network-corrupt"
-                                options: [{ id: "conceal", label: qsTr("保持画面") }, { id: "keyframe", label: qsTr("等待关键帧") }]
-                                current: veyra.preferences.networkCorrupt || "conceal"
-                                onPicked: id => veyra.setPreference("networkCorrupt", id)
+                            objectName: "set-measure-clock-row"
+                            label: qsTr("测量时钟")
+                            hint: qsTr("在画面里画出毫秒时钟（测试信号时钟的左侧），用手机慢动作拍下即可量出全屏的实际延迟；平时请保持关闭")
+                            VSwitch {
+                                objectName: "set-measure-clock"
+                                checked: veyra.preferences.pushMeasureClock === true
+                                onToggled: checked => veyra.setPreference("pushMeasureClock", checked)
                             }
+                        }
+                    }
+                    VH3 { text: qsTr("HDR"); Layout.topMargin: 6 }
+                    VGroup {
+                        VRow {
+                            label: qsTr("HDR 输出格式")
+                            hint: qsTr("HDR10 默认；补帧固定 HDR10，需要 Windows HDR 开启")
+                            VSeg { options: [{id:"0",label:"HDR10"},{id:"1",label:qsTr("scRGB 浮点")}]; current: String(veyra.hdrOutputMode); onPicked: id => veyra.hdrOutputMode = Number(id) }
                         }
                         VRow {
                             label: qsTr("HDR 亮度曲线") + " / " + qsTr("HDR 元数据")
@@ -654,7 +763,61 @@ VPage {
                                     }
                                 }
                             }
+
                         }
+                    }
+                    VH3 { text: qsTr("网络串流"); Layout.topMargin: 6 }
+                    VGroup {
+                        // Network / server playback (#48). Read when a source opens.
+                        VRow {
+                            label: qsTr("网络缓冲")
+                            hint: qsTr("网络地址、直播与服务器视频先攒一段再播放；服务器速度低于视频码率时暂停缓冲并说明原因，不会报错黑屏。下次打开网络视频生效")
+                            VSeg {
+                                objectName: "set-network-buffer"
+                                options: [{ id: "auto", label: qsTr("自动") }, { id: "off", label: qsTr("关闭", "off") },
+                                          { id: "small", label: qsTr("小") }, { id: "medium", label: qsTr("中") }, { id: "large", label: qsTr("大") }]
+                                current: veyra.preferences.networkBuffer || "auto"
+                                onPicked: id => veyra.setPreference("networkBuffer", id)
+                            }
+                        }
+                        VRow {
+                            label: qsTr("起播预缓冲")
+                            hint: qsTr("开始播放前先攒够的秒数；“跟随缓冲档”按上面的缓冲档位决定。下次打开网络视频生效")
+                            VSelect {
+                                objectName: "set-network-prebuffer"
+                                implicitWidth: 170
+                                options: [{ id: "-1", label: qsTr("跟随缓冲档") }, { id: "0", label: qsTr("不等待") },
+                                          { id: "3", label: qsTr("%1 秒").arg(3) }, { id: "5", label: qsTr("%1 秒").arg(5) },
+                                          { id: "10", label: qsTr("%1 秒").arg(10) }, { id: "20", label: qsTr("%1 秒").arg(20) },
+                                          { id: "30", label: qsTr("%1 秒").arg(30) }]
+                                value: (options.find(o => o.id === (veyra.preferences.networkPrebuffer === undefined ? "-1" : String(veyra.preferences.networkPrebuffer))) || options[0]).label
+                                onPicked: id => veyra.setPreference("networkPrebuffer", Number(id))
+                            }
+                        }
+                        VRow {
+                            label: qsTr("断线自动重连")
+                            hint: qsTr("网络中断后自动重连：点播从断点继续，直播重新连接；关闭后断线即停止。下次打开网络视频生效")
+                            VSwitch {
+                                objectName: "set-network-reconnect"
+                                checked: veyra.preferences.networkAutoReconnect !== false
+                                onToggled: checked => veyra.setPreference("networkAutoReconnect", checked)
+                            }
+                        }
+                        VRow {
+                            label: qsTr("损坏画面处理")
+                            hint: (veyra.preferences.networkCorrupt || "conceal") === "keyframe"
+                                  ? qsTr("等待关键帧 = 丢弃损坏的画面，停在上一帧直到下一个完好的关键帧；只对网络视频与 MPEG-TS 生效")
+                                  : qsTr("保持画面 = 显示解码器修补后的画面，动作不中断；只对网络视频与 MPEG-TS 生效")
+                            VSeg {
+                                objectName: "set-network-corrupt"
+                                options: [{ id: "conceal", label: qsTr("保持画面") }, { id: "keyframe", label: qsTr("等待关键帧") }]
+                                current: veyra.preferences.networkCorrupt || "conceal"
+                                onPicked: id => veyra.setPreference("networkCorrupt", id)
+                            }
+                        }
+                    }
+                    VH3 { text: qsTr("字幕与截图"); Layout.topMargin: 6 }
+                    VGroup {
                         VRow {
                             label: qsTr("字幕默认字号")
                             hint: qsTr("双行不自动缩小；更多样式在字幕设置里")
@@ -667,6 +830,22 @@ VPage {
                             }
                         }
                         VRow {
+                            visible: (veyra.liveTranslation || null) !== null
+                            label: qsTr("实时翻译")
+                            VButton {
+                                objectName: "set-live-translation"
+                                text: qsTr("实时翻译设置…")
+                                onClicked: root.requestPage("translation")
+                            }
+                        }
+                        // PushFPS: read the text on the picture (PushReadTextDialog.qml).
+                        VRow {
+                            objectName: "set-readtext"
+                            label: qsTr("读取画面上的文字")
+                            hint: qsTr("取一帧画面，由 Windows 在这台电脑上识别其中的文字，可以复制或翻译。快捷键 %1").arg(String((veyra.shortcuts || ({})).readText || "") || qsTr("未设置"))
+                            VButton { objectName: "set-readtext-open"; text: qsTr("打开"); onClicked: veyra.navigate("readtext") }
+                        }
+                        VRow {
                             label: qsTr("截图保存位置")
                             hint: veyra.screenshotDirectory + qsTr("（SDR 存 PNG，HDR 存 JPEG XR）")
                             RowLayout {
@@ -675,6 +854,52 @@ VPage {
                                 VButton { objectName: "set-shotdir"; text: qsTr("更改…"); onClicked: veyra.chooseScreenshotDirectory() }
                             }
                         }
+                    }
+                    VH3 { text: "NVIDIA Smooth Motion"; Layout.topMargin: 6 }
+                    VGroup {
+                        objectName: "set-smooth-motion"
+                        VRow {
+                            label: qsTr("Smooth Motion 开启方法")
+                            hint: qsTr("NVIDIA 驱动级 AI 插帧，与软件内补帧二选一")
+                            VButton {
+                                text: smoothHelp.visible ? qsTr("收起") : qsTr("查看")
+                                ghost: true
+                                onClicked: smoothHelp.visible = !smoothHelp.visible
+                            }
+                        }
+                        Text {
+                            id: smoothHelp
+                            visible: false
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 12; Layout.rightMargin: 12; Layout.bottomMargin: 10
+                            text: qsTr("只用驱动补帧时：在专业模式的补帧页关闭补帧，再到 NVIDIA App 打开 Smooth Motion（AI 插帧）。") + "\n"
+                                  + qsTr("只用 DLSS / XeSS 补帧时：到 NVIDIA App 关闭 Smooth Motion。") + "\n"
+                                  + qsTr("软件不检测、不拦截两者叠加，也不修改驱动配置；AMD FSR 补帧暂不提供。")
+                            color: Theme.t2
+                            font.family: Theme.fontUi
+                            font.pixelSize: 12
+                            wrapMode: Text.WordWrap
+                            lineHeight: 1.3
+                        }
+                    }
+                }
+                // --- 录制 --- PushFPS: recordings, comparison clips, instant replay and the virtual camera have their own
+                // page. They stood inside the playback page, in one card of sixty rows (cards inside a card).
+                ColumnLayout {
+                    id: secRec
+                    Layout.fillWidth: true
+                    spacing: 12
+                    visible: root.section === "rec"
+                    VH1 { text: qsTr("录制", "section") }
+                    Text {
+                        text: qsTr("录制、对比片段、即时回放和虚拟摄像机的设置。")
+                        color: Theme.t2
+                        font.family: Theme.fontUi
+                        font.pixelSize: Theme.fsBody
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                    }
+                    VH3 { text: qsTr("文件", "heading"); Layout.topMargin: 6 }
                     VGroup {
                         objectName: "set-recording"
                         VRow {
@@ -686,6 +911,58 @@ VPage {
                                 VButton { objectName: "set-recdir"; text: qsTr("更改…"); onClicked: veyra.chooseRecordingDirectory() }
                             }
                         }
+                        // PushFPS 4.0: the record buttons show the choices first (PushRecordDialog.qml).
+                        VRow {
+                            label: qsTr("每次录制前都询问")
+                            hint: qsTr("点录制按钮时先选形状、大小和画质再开始。录制快捷键总是直接开始")
+                            VSwitch {
+                                objectName: "set-record-ask"
+                                checked: veyra.preferences.pushRecordAsk !== false
+                                onToggled: v => veyra.setPreference("pushRecordAsk", v)
+                            }
+                        }
+                        // PushFPS 4.1: a second file, 1080 x 1920, beside every wide recording (Recording.cpp).
+                        VRow {
+                            objectName: "set-rec-vertical-row"
+                            label: qsTr("同时录一份竖屏副本")
+                            hint: veyra.preferences.pushRecordVerticalCopy === true
+                                  ? qsTr("每次录制另存一份 1080 × 1920 的副本（文件名以 -vertical 结尾）。两个编码同时进行，更吃显卡")
+                                  : qsTr("关闭：只录一个文件。适合同时发 TikTok、Shorts 和 Reels 的人")
+                            VSwitch {
+                                objectName: "set-rec-vertical"
+                                checked: veyra.preferences.pushRecordVerticalCopy === true
+                                onToggled: v => veyra.setPreference("pushRecordVerticalCopy", v)
+                            }
+                        }
+                        VRow {
+                            label: qsTr("自动分段")
+                            hint: qsTr("长时间录制时每隔一段时间接着写入一个新文件；各段之间不丢画面也不丢声音，可以无缝接起来。单个文件更小，出问题时损失更少")
+                            VSeg {
+                                objectName: "set-recsplit"
+                                options: [{ id: "0", label: qsTr("关") }, { id: "30", label: qsTr("%1 分钟").arg(30) }, { id: "60", label: qsTr("%1 分钟").arg(60) }, { id: "120", label: qsTr("%1 分钟").arg(120) }]
+                                current: String([0, 30, 60, 120].indexOf(Number(veyra.preferences.recordSplitMinutes || 0)) >= 0 ? Number(veyra.preferences.recordSplitMinutes || 0) : 0)
+                                onPicked: id => veyra.setPreference("recordSplitMinutes", Number(id))
+                            }
+                        }
+                        // Split by size. Splitting by time is the row 自动分段 above (recordSplitMinutes). Both cut
+                        // without a gap: one encoder runs through every part (engine/PushRecordParts.h).
+                        VRow {
+                            label: qsTr("按大小分段")
+                            hint: qsTr("文件快到这个大小时，在关键帧处接着写入新文件；各段之间不丢画面也不丢声音。0 表示关闭，下次录制时生效")
+                            RowLayout {
+                                DialogHost.VTextField {
+                                    objectName: "record-split-mib"
+                                    implicitWidth: 88
+                                    text: String(veyra.preferences.recordSplitMiB || 0)
+                                    validator: IntValidator { bottom: 0; top: 1048576 }
+                                    onEdited: veyra.setPreference("recordSplitMiB", Number(text))
+                                }
+                                Text { text: "MiB"; color: Theme.t3; font.pixelSize: Theme.fsSmall }
+                            }
+                        }
+                    }
+                    VH3 { text: qsTr("画质"); Layout.topMargin: 6 }
+                    VGroup {
                         // PushFPS upload presets (PushOutputPresets.js): YouTube, Shorts, TikTok, Reels, X and
                         // editing, per resolution and frame rate. Every value below stays editable.
                         VRow {
@@ -721,6 +998,8 @@ VPage {
                                     if (!pr) { veyra.setPreference("recordProfile", ""); return }
                                     const prefs = OutputPresets.recordPrefs(pr)
                                     for (const k in prefs) veyra.setPreference(k, prefs[k])
+                                    // PushFPS 4.5.4: what is chosen here wins; the record window's "smaller files" share goes.
+                                    veyra.setPreference("pushRecordBitrateScale", 100)
                                 }
                             }
                         }
@@ -732,7 +1011,7 @@ VPage {
                                 implicitWidth: 180
                                 readonly property int w: Number(veyra.preferences.recordWidth || 0)
                                 readonly property int h: Number(veyra.preferences.recordHeight || 0)
-                                function sizeText(sw, sh) { return sw > 0 ? (sh > sw ? sw + " × " + sh + qsTr("（竖屏）") : sw + " × " + sh) : qsTr("画面原尺寸") }
+                                function sizeText(sw, sh) { return sw > 0 ? (sh > sw ? sw + " × " + sh + qsTr("（竖屏）") : sw * 9 > sh * 20 ? sw + " × " + sh + "（21:9）" : sw + " × " + sh) : qsTr("画面原尺寸") }
                                 options: OutputPresets.recordSizes.map(z => ({ id: z[0] + "x" + z[1], label: sizeText(z[0], z[1]) }))
                                 value: sizeText(w, h)
                                 onPicked: id => { const z = id.split("x"); veyra.setPreference("recordWidth", Number(z[0])); veyra.setPreference("recordHeight", Number(z[1])) }
@@ -751,7 +1030,11 @@ VPage {
                         }
                         VRow {
                             label: qsTr("录制码率")
-                            hint: qsTr("自动按画面尺寸和帧率选择；数字为 Mbps，越高越清晰、文件也越大")
+                            // PushFPS 4.5.4: the record window's "smaller files" (half the automatic rate) is said here too.
+                            hint: Number(veyra.preferences.recordBitrateKbps || 0) <= 0 && veyra.recordingBitrateMbps <= 0
+                                  && Number(veyra.preferences.pushRecordBitrateScale || 100) !== 100
+                                ? qsTr("自动码率的一半：录制窗口里选了“小文件”。在这里选“自动”就会用完整的自动码率")
+                                : qsTr("自动按画面尺寸和帧率选择；数字为 Mbps，越高越清晰、文件也越大")
                             VSeg {
                                 objectName: "set-recbitrate"
                                 readonly property int presetKbps: Number(veyra.preferences.recordBitrateKbps || 0)
@@ -764,17 +1047,9 @@ VPage {
                                     if (id === "k") return
                                     veyra.setPreference("recordBitrateKbps", 0)
                                     veyra.setPreference("recordBitrateMbps", Number(id))
+                                    // PushFPS 4.5.4: a rate chosen here is the rate recorded with, nothing hidden halves it.
+                                    veyra.setPreference("pushRecordBitrateScale", 100)
                                 }
-                            }
-                        }
-                        VRow {
-                            label: qsTr("自动分段")
-                            hint: qsTr("长时间录制时每隔一段时间开始一个新文件，不中断录制；单个文件更小，出问题时损失更少")
-                            VSeg {
-                                objectName: "set-recsplit"
-                                options: [{ id: "0", label: qsTr("关") }, { id: "30", label: qsTr("%1 分钟").arg(30) }, { id: "60", label: qsTr("%1 分钟").arg(60) }, { id: "120", label: qsTr("%1 分钟").arg(120) }]
-                                current: String([0, 30, 60, 120].indexOf(Number(veyra.preferences.recordSplitMinutes || 0)) >= 0 ? Number(veyra.preferences.recordSplitMinutes || 0) : 0)
-                                onPicked: id => veyra.setPreference("recordSplitMinutes", Number(id))
                             }
                         }
                         VRow {
@@ -785,37 +1060,6 @@ VPage {
                                 options: [{ id: "0", label: qsTr("跟随") }, { id: "30", label: "30" }, { id: "60", label: "60" }, { id: "120", label: "120" }]
                                 current: String(veyra.recordingFpsLimit)
                                 onPicked: id => veyra.setPreference("recordFps", Number(id))
-                            }
-                        }
-                        // PushFPS comparison clip: the same choices as its dialog (PushCompareDialog.qml).
-                        VRow {
-                            label: qsTr("对比片段")
-                            hint: {
-                                const n = Number(veyra.preferences.pushCompareLayout || 0)
-                                return n === 2 ? qsTr("竖屏 9:16，适合 TikTok、Shorts 和 Reels：上面是原帧率，下面是 PushFPS，各占半屏（取画面中间部分）")
-                                     : n === 1 ? qsTr("完整画面并排两份：左边是原帧率，右边是 PushFPS")
-                                     : qsTr("同一个画面从中间分开：左半边是原帧率，右半边是 PushFPS")
-                            }
-                            RowLayout {
-                                spacing: 8
-                                VSeg {
-                                    objectName: "set-compare-layout"
-                                    options: [{ id: "0", label: qsTr("分屏") }, { id: "1", label: qsTr("并排") }, { id: "2", label: qsTr("竖屏") }]
-                                    current: {
-                                        const n = Number(veyra.preferences.pushCompareLayout || 0)
-                                        return String(n === 1 || n === 2 ? n : 0)
-                                    }
-                                    onPicked: id => veyra.setPreference("pushCompareLayout", Number(id))
-                                }
-                                VSeg {
-                                    objectName: "set-compare-length"
-                                    options: [10, 15, 30, 60].map(n => ({ id: String(n), label: qsTr("%1 秒").arg(n) }))
-                                    current: {
-                                        const n = Number(veyra.preferences.pushCompareSeconds || 15)
-                                        return String([10, 15, 30, 60].indexOf(n) >= 0 ? n : 15)
-                                    }
-                                    onPicked: id => veyra.setPreference("pushCompareSeconds", Number(id))
-                                }
                             }
                         }
                         VRow {
@@ -952,6 +1196,9 @@ VPage {
                                 }
                             }
                         }
+                    }
+                    VH3 { text: qsTr("声音"); Layout.topMargin: 6 }
+                    VGroup {
                         VRow {
                             label: qsTr("录制声音")
                             hint: qsTr("录入所选音频输入，不受音量、静音和本机音频监听开关影响；采集卡需选择音频输入")
@@ -1011,6 +1258,95 @@ VPage {
                             }
                         }
                     }
+                    VH3 { text: qsTr("对比片段"); Layout.topMargin: 6 }
+                    VGroup {
+                        // PushFPS comparison clip: the same choices as its dialog (PushCompareDialog.qml).
+                        VRow {
+                            label: qsTr("对比片段")
+                            hint: {
+                                const n = CompareClip.layout(veyra.preferences)
+                                return n === 3 ? qsTr("整个画面：先是原帧率，一条线从左扫到右露出 PushFPS，停一会儿再扫回去，如此反复")
+                                     : n === 2 ? qsTr("竖屏 9:16，适合 TikTok、Shorts 和 Reels：上面是原帧率，下面是 PushFPS，各占半屏（取画面中间部分）")
+                                     : n === 1 ? qsTr("完整画面并排两份：左边是原帧率，右边是 PushFPS")
+                                     : qsTr("同一个画面从中间分开：左半边是原帧率，右半边是 PushFPS")
+                            }
+                            RowLayout {
+                                spacing: 8
+                                VSeg {
+                                    objectName: "set-compare-layout"
+                                    options: [{ id: "0", label: qsTr("分屏") }, { id: "1", label: qsTr("并排") }, { id: "2", label: qsTr("竖屏") }, { id: "3", label: qsTr("滑动揭示") }]
+                                    current: String(CompareClip.layout(veyra.preferences))
+                                    onPicked: id => veyra.setPreference("pushCompareLayout", Number(id))
+                                }
+                                VSeg {
+                                    objectName: "set-compare-length"
+                                    options: CompareClip.lengths.map(n => ({ id: String(n), label: qsTr("%1 秒").arg(n) }))
+                                    current: String(CompareClip.seconds(veyra.preferences))
+                                    enabled: !CompareClip.untilStop(veyra.preferences)
+                                    opacity: enabled ? 1 : 0.4
+                                    onPicked: id => veyra.setPreference("pushCompareSeconds", Number(id))
+                                }
+                            }
+                        }
+                        VRow {
+                            label: qsTr("录到我停止为止")
+                            hint: qsTr("对比片段不设时长：再点一次“对比片段”或按录制快捷键停止")
+                            VSwitch {
+                                objectName: "set-compare-until-stop"
+                                checked: CompareClip.untilStop(veyra.preferences)
+                                onToggled: v => veyra.setPreference("pushCompareUntilStop", v)
+                            }
+                        }
+                        // Split and Reveal clips fill the frame: the height they are recorded at.
+                        VRow {
+                            objectName: "set-compare-quality-row"
+                            visible: CompareClip.takesQuality(CompareClip.layout(veyra.preferences))
+                            label: qsTr("片段尺寸")
+                            hint: {
+                                const q = CompareClip.quality(veyra.preferences)
+                                return q === 2160 ? qsTr("最高按 4K 录制，每一帧都录：需要较强的显卡。若有帧没录下，录完会提示，请选低一档")
+                                     : q > 0 ? qsTr("最高按所选的高度录制（画面本身更小时保持原样，不放大），并用更高的码率")
+                                     : qsTr("按画面原本的大小录制，最高 1440p")
+                            }
+                            VSeg {
+                                objectName: "set-compare-quality"
+                                options: CompareClip.qualities.map(n => ({ id: String(n), label: n > 0 ? CompareClip.qualityName(n) : qsTr("自动") }))
+                                current: String(CompareClip.quality(veyra.preferences))
+                                onPicked: id => veyra.setPreference("pushCompareQuality", Number(id))
+                            }
+                        }
+                        // Every layout: how finely a clip is encoded.
+                        VRow {
+                            objectName: "set-compare-picture-row"
+                            label: qsTr("画质")
+                            hint: {
+                                const p = CompareClip.picture(veyra.preferences)
+                                return p === 2 ? qsTr("几乎看不出和原画的差别。文件很大（4K 每分钟可达数 GB），建议录到固态硬盘")
+                                     : p === 1 ? qsTr("固定画质编码：细节清楚、画面干净，文件大小随画面内容变化")
+                                     : qsTr("标准码率：文件较小，适合直接分享")
+                            }
+                            VSeg {
+                                objectName: "set-compare-picture"
+                                options: CompareClip.pictures.map(n => ({ id: String(n), label: n === 2 ? qsTr("近无损") : n === 1 ? qsTr("高") : qsTr("标准") }))
+                                current: String(CompareClip.picture(veyra.preferences))
+                                onPicked: id => veyra.setPreference("pushComparePicture", Number(id))
+                            }
+                        }
+                        // Reveal: how often the line sweeps.
+                        VRow {
+                            objectName: "set-compare-reveal-row"
+                            visible: CompareClip.layout(veyra.preferences) === 3
+                            label: qsTr("扫过间隔")
+                            hint: qsTr("线条每隔这么久扫过一次，在原帧率和 PushFPS 之间切换")
+                            VSeg {
+                                objectName: "set-compare-reveal"
+                                options: CompareClip.revealIntervals.map(n => ({ id: String(n), label: qsTr("%1 秒").arg(n) }))
+                                current: String(CompareClip.revealEvery(veyra.preferences))
+                                onPicked: id => veyra.setPreference("pushCompareRevealSeconds", Number(id))
+                            }
+                        }
+                    }
+                    VH3 { text: qsTr("即时回放与分享"); Layout.topMargin: 6 }
                     // Instant replay (#103): the last few seconds or minutes in memory.
                     VGroup {
                         objectName: "set-replay-group"
@@ -1060,32 +1396,148 @@ VPage {
                                 onEdited: t => veyra.setPreference("pushDiscordWebhook", t)
                             }
                         }
+                        // PushFPS: the Discord status (what friends see on the user's Discord profile).
+                        PushDiscordRow { part: "status" }
+                        PushDiscordRow { part: "game" }
                     }
-                    }
+                    VH3 { text: qsTr("虚拟摄像机"); Layout.topMargin: 6 }
                     VGroup {
-                        objectName: "set-smooth-motion"
+                        objectName: "set-virtual-camera-group"
                         VRow {
-                            label: qsTr("Smooth Motion 开启方法")
-                            hint: qsTr("NVIDIA 驱动级 AI 插帧，与软件内补帧二选一")
+                            label: qsTr("直播软件兼容组件")
+                            hint: {
+                                const c = veyra.virtualCameraState || {}
+                                if(c.installing) return qsTr("正在安装或卸载，请完成 Windows 管理员确认")
+                                if(c.setupError) return c.setupError
+                                if(c.systemOutdated) return qsTr("系统级组件是旧版本，管理员运行的 OBS 等直播软件会看不到画面；请点击“更新组件”")
+                                return c.systemInstalled ? qsTr("已安装系统级组件，支持管理员运行的直播软件")
+                                                         : qsTr("当前仅注册到本用户；管理员运行的 OBS 等直播软件需要安装系统级组件")
+                            }
                             VButton {
-                                text: smoothHelp.visible ? qsTr("收起") : qsTr("查看")
-                                ghost: true
-                                onClicked: smoothHelp.visible = !smoothHelp.visible
+                                objectName: "set-virtual-camera-install"
+                                primary: !!(veyra.virtualCameraState || {}).systemOutdated
+                                text: (veyra.virtualCameraState || {}).systemOutdated ? qsTr("更新组件")
+                                    : (veyra.virtualCameraState || {}).systemInstalled ? qsTr("修复组件") : qsTr("安装组件")
+                                enabled: !(veyra.virtualCameraState || {}).installing
+                                onClicked: veyra.installVirtualCamera()
                             }
                         }
-                        Text {
-                            id: smoothHelp
-                            visible: false
-                            Layout.fillWidth: true
-                            Layout.leftMargin: 12; Layout.rightMargin: 12; Layout.bottomMargin: 10
-                            text: qsTr("只用驱动补帧时：在专业模式的补帧页关闭补帧，再到 NVIDIA App 打开 Smooth Motion（AI 插帧）。") + "\n"
-                                  + qsTr("只用 DLSS / XeSS 补帧时：到 NVIDIA App 关闭 Smooth Motion。") + "\n"
-                                  + qsTr("软件不检测、不拦截两者叠加，也不修改驱动配置；AMD FSR 补帧暂不提供。")
-                            color: Theme.t2
-                            font.family: Theme.fontUi
-                            font.pixelSize: 12
-                            wrapMode: Text.WordWrap
-                            lineHeight: 1.3
+                        VRow {
+                            label: qsTr("虚拟摄像机")
+                            hint: qsTr("在直播软件的视频采集设备中选择 PushFPS Virtual Camera；输出处理后的完整画面，不需要全屏")
+                            VSwitch {
+                                objectName: "set-virtual-camera-toggle"
+                                checked: veyra.virtualCameraEnabled
+                                onToggled: enabled => veyra.setVirtualCameraEnabled(enabled)
+                            }
+                        }
+                        VRow {
+                            label: qsTr("摄像机输出帧率")
+                            hint: qsTr("自动：跟随直播软件为摄像机选的帧率（如 OBS 设 60 或 120），补帧 3X、4X 时按均匀时间挑帧；固定值为上限。SDR 视频输出，声音请单独采集；XeSS 显示端生成的帧不包含在内")
+                            VSeg {
+                                objectName: "set-virtual-camera-fps"
+                                options: [{id: "0", label: qsTr("自动")}, {id: "30", label: "30"}, {id: "60", label: "60"}, {id: "120", label: "120"}]
+                                current: String(veyra.virtualCameraFps)
+                                onPicked: id => veyra.setPreference("virtualCameraFps", Number(id))
+                            }
+                        }
+                        VRow {
+                            label: qsTr("摄像机状态")
+                            hint: {
+                                const c = veyra.virtualCameraState || {}
+                                if (c.error) return c.error
+                                if (!c.active) return qsTr("已关闭；每次启动软件后需手动启用")
+                                if (!(c.width > 0)) return qsTr("已启用，等待处理后的画面")
+                                const size = qsTr("%1 × %2 · 已输出 %3 帧 · 跳过 %4 帧").arg(c.width).arg(c.height).arg(c.frames).arg(c.dropped)
+                                           + (c.consumerFps > 0 ? qsTr(" · 直播软件请求 %1 帧/秒").arg(c.consumerFps) : "")
+                                return c.processingWidth !== c.width || c.processingHeight !== c.height
+                                     ? size + qsTr("（处理尺寸 %1 × %2）").arg(c.processingWidth).arg(c.processingHeight) : size
+                            }
+                            VButton { objectName: "set-virtual-camera-uninstall"; text: qsTr("卸载摄像机"); ghost: true; enabled: !(veyra.virtualCameraState || {}).installing; onClicked: veyra.uninstallVirtualCamera() }
+                        }
+                        // The consumer takes evenly spaced pictures: from a rate that is not a whole
+                        // multiple of its own (90 against 60: 3X on a 30 fps game) they cannot be even.
+                        VRow {
+                            objectName: "set-virtual-camera-rhythm"
+                            readonly property var cam: veyra.virtualCameraState || {}
+                            readonly property real ratio: cam.presentedFps > 0 && cam.consumerFps > 0
+                                ? Math.max(cam.presentedFps, cam.consumerFps) / Math.min(cam.presentedFps, cam.consumerFps) : 1
+                            visible: !!cam.active && Math.abs(ratio - Math.round(ratio)) > 0.1
+                            label: qsTr("直播画面节奏")
+                            hintColor: Theme.warn
+                            hint: qsTr("画面 %1 帧/秒不是直播软件 %2 帧/秒的整数倍，直播画面会一快一慢交替。请换成整数倍的补帧倍数，例如 30 帧游戏直播 60 帧时用 2X 或 4X")
+                                  .arg(cam.presentedFps).arg(cam.consumerFps)
+                        }
+                    }
+                    // PushFPS local control (ui/PushControl.h): a button box (Stream Deck) or a script on this PC
+                    // starts and stops a recording, saves the replay, marks a moment, switches a scene. Off unless
+                    // switched on; this PC only; a token for every request, which is copied here and never shown.
+                    VH3 { text: qsTr("本机控制"); Layout.topMargin: 6 }
+                    VGroup {
+                        id: controlGroup
+                        objectName: "set-control-group"
+                        // (Not named "state": every item already has a property of that name.)
+                        property var info: veyra.pushControlState ? veyra.pushControlState() : ({})
+                        property bool copied: false
+                        function refresh() { controlGroup.info = veyra.pushControlState ? veyra.pushControlState() : ({}) }
+                        Connections {
+                            target: veyra
+                            ignoreUnknownSignals: true
+                            function onPushControlChanged() { controlGroup.refresh() }
+                        }
+                        VRow {
+                            objectName: "set-control-row"
+                            label: qsTr("允许按钮盒和脚本控制")
+                            help: qsTr("开启后，Stream Deck、脚本或直播软件可以开始和停止录制、保存即时回放、标记这一刻、截图、切换场景，并读取是否正在播放和录制。只在这台电脑上监听（127.0.0.1），每个请求都要带令牌；网页发来的请求一律拒绝。它不能读取文件、改设置，也接触不到串流密钥。")
+                            hint: controlGroup.info.enabled !== true ? qsTr("已关闭：没有打开任何端口")
+                                : controlGroup.info.listening === true ? qsTr("正在监听 127.0.0.1:%1（仅本机）").arg(controlGroup.info.port)
+                                : qsTr("端口 %1 无法使用，可能被别的程序占用").arg(controlGroup.info.port)
+                            hintColor: controlGroup.info.enabled === true && controlGroup.info.listening !== true ? Theme.warn : Theme.t3
+                            VSwitch {
+                                objectName: "set-control"
+                                checked: controlGroup.info.enabled === true
+                                onToggled: checked => { veyra.pushSetControlEnabled(checked); controlGroup.copied = false; controlGroup.refresh() }
+                            }
+                        }
+                        VRow {
+                            objectName: "set-control-token-row"
+                            visible: controlGroup.info.enabled === true
+                            label: qsTr("令牌")
+                            hint: controlGroup.copied ? qsTr("已复制。把它当密码保管：有它就能控制录制")
+                                                      : qsTr("每个请求都要带上它。只能复制，不会显示在屏幕上")
+                            RowLayout {
+                                spacing: 8
+                                VButton {
+                                    objectName: "set-control-token-new"
+                                    ghost: true
+                                    text: qsTr("换一个")
+                                    tip: qsTr("生成新令牌；用旧令牌的设备会立刻失效")
+                                    onClicked: { veyra.pushNewControlToken(); controlGroup.copied = false }
+                                }
+                                VButton {
+                                    objectName: "set-control-token-copy"
+                                    text: qsTr("复制令牌")
+                                    onClicked: controlGroup.copied = veyra.pushCopyControlToken() === true
+                                }
+                            }
+                        }
+                        VRow {
+                            objectName: "set-control-port-row"
+                            visible: controlGroup.info.enabled === true
+                            label: qsTr("端口")
+                            hint: qsTr("默认 18766。被占用时换一个（1024 到 65535）")
+                            VSeg {
+                                objectName: "set-control-port"
+                                options: [{ id: "18766", label: "18766" }, { id: "28766", label: "28766" }, { id: "38766", label: "38766" }]
+                                current: String(controlGroup.info.port || 18766)
+                                onPicked: id => { veyra.setPreference("pushControlPort", Number(id)); controlGroup.refresh() }
+                            }
+                        }
+                        VRow {
+                            objectName: "set-control-docs-row"
+                            label: qsTr("怎么用")
+                            hint: qsTr("每个请求的写法，以及 PowerShell、curl 和 Stream Deck 的例子")
+                            VButton { objectName: "set-control-docs"; ghost: true; text: qsTr("打开说明"); trailingIcon: "external"; onClicked: veyra.pushOpenLink("controlDocs") }
                         }
                     }
                 }
@@ -1133,7 +1585,8 @@ VPage {
                             VSlider {
                                 objectName: "settings-volume"
                                 implicitWidth: 150
-                                from: 0; to: 1; value: veyra.volume; inputScale: 100
+                                from: 0; to: veyra.maximumVolume; value: veyra.volume; inputScale: 100
+                                valueFromModel: true; defaultValue: 1
                                 onMoved: veyra.volume = value
                             }
                         }
@@ -1369,7 +1822,7 @@ VPage {
                         }
                         VRow {
                             label: qsTr("请求码率")
-                            hint: qsTr("发给 PS5 的带宽请求，主机不保证达到")
+                            hint: qsTr("发给 PS5 的带宽请求，主机不保证达到。有线网络下 30 Mbps 或更高会更清晰；画面卡顿就调低")
                             VSelect {
                                 objectName: "set-ps5-bitrate"
                                 implicitWidth: 130
@@ -1381,11 +1834,11 @@ VPage {
                         }
                         VRow {
                             label: qsTr("PSN 账号")
-                            hint: qsTr("在 PSNTools 网页获取 Account ID，再到 PS5 串流窗口填写并配对。")
+                            hint: qsTr("“获取 Account ID”会打开 PS5 串流窗口，并在索尼自己的页面登录后替你填入 Account ID。")
                             hintBelow: true
                             RowLayout {
                                 spacing: 6
-                                VButton { objectName: "set-ps5-account-lookup"; text: qsTr("获取 Account ID"); ghost: true; onClicked: veyra.ps5OpenAccountChecker() }
+                                VButton { objectName: "set-ps5-account-lookup"; text: qsTr("获取 Account ID"); ghost: true; onClicked: { veyra.openPs5Dialog(); veyra.ps5OpenAccountChecker() } }
                                 VButton { objectName: "set-ps5-pairing"; text: qsTr("配对设置"); ghost: true; onClicked: veyra.openPs5Dialog() }
                             }
                         }
@@ -1430,7 +1883,14 @@ VPage {
                                 { id: "hold", a: qsTr("按住查看原画") },
                                 { id: "screenshot", a: qsTr("截图"), note: qsTr("游戏模式下在游戏里也能用") },
                                 { id: "record", a: qsTr("开始 / 停止录制"), note: qsTr("游戏模式下在游戏里也能用") },
-                                { id: "replay", a: qsTr("保存即时回放"), note: qsTr("需先在 设置 → 播放 开启即时回放；游戏模式下在游戏里也能用") },
+                                { id: "replay", a: qsTr("保存即时回放"), note: qsTr("需先在 设置 → 录制 开启即时回放；游戏模式下在游戏里也能用") },
+                                { id: "marker", a: qsTr("录制时标记这一刻"), note: qsTr("时间记在录像旁边的文本文件里，剪辑时好找") },
+                                { id: "readText", a: qsTr("读取画面上的文字"), note: qsTr("打开后立即读取；窗口开着时再按一次，读现在的画面") },
+                                { id: "latencyOverlay", a: qsTr("显示 / 隐藏延迟读数"), note: qsTr("全屏时也能用，不用退出全屏") },
+                                { id: "compareClip", a: qsTr("开始 / 停止对比片段"), note: qsTr("按 设置 → 录制 里对比片段的布局和长度录制；再按一次停止") },
+                                { id: "fgToggle", a: qsTr("开启 / 关闭补帧") },
+                                { id: "enhanceToggle", a: qsTr("开启 / 关闭 AI 画面增强") },
+                                { id: "micMute", a: qsTr("PS5 语音聊天：麦克风静音 / 打开"), note: qsTr("PS5 远程游玩开着“电脑麦克风”时；鼠标和键盘交给主机时也能用") },
                                 { id: "toggleMode", a: qsTr("切换极简 / 专业") },
                                 { id: "gamePanel", a: qsTr("游戏模式：调整画面"), note: qsTr("仅在游戏模式中接管按键；支持 Ctrl、Alt、Shift 组合") },
                                 { id: "gameExit", a: qsTr("游戏模式：退出鼠标穿透"), note: qsTr("退出全屏，恢复普通窗口操作") }
@@ -1440,31 +1900,59 @@ VPage {
                                 required property var modelData
                                 label: modelData.a
                                 hint: modelData.note || ""
-                                Rectangle {
-                                    objectName: "key-" + keyRow.modelData.id
-                                    readonly property bool capturing: root.capturingKey === keyRow.modelData.id
-                                    implicitWidth: Math.max(64, keyText.implicitWidth + 20)
-                                    implicitHeight: 26
-                                    radius: 7
-                                    color: capturing ? Theme.accentSoft : Theme.ink(0.06)
-                                    border.width: 1
-                                    border.color: capturing ? Theme.accent : Theme.stroke
-                                    Text {
-                                        id: keyText
-                                        anchors.centerIn: parent
-                                        text: parent.capturing ? qsTr("按下新按键…") : (veyra.shortcuts[keyRow.modelData.id] || qsTr("未设置"))
-                                        color: Theme.t1
-                                        font.family: Theme.fontMono
-                                        font.pixelSize: Theme.fsSmall
+                                // PushFPS (4.5.3): a key can be taken off an action (the game mode keys always keep one).
+                                readonly property bool clearable: keyRow.modelData.id !== "gamePanel" && keyRow.modelData.id !== "gameExit"
+                                RowLayout {
+                                    spacing: 6
+                                    VButton {
+                                        objectName: "key-clear-" + keyRow.modelData.id
+                                        visible: keyRow.clearable && !!veyra.shortcuts[keyRow.modelData.id] && root.capturingKey !== keyRow.modelData.id
+                                        ghost: true
+                                        text: qsTr("清除")
+                                        onClicked: veyra.clearShortcut(keyRow.modelData.id)
                                     }
-                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                    TapHandler { onTapped: { root.capturingKey = keyRow.modelData.id; keyCatcher.forceActiveFocus() } }
+                                    Rectangle {
+                                        objectName: "key-" + keyRow.modelData.id
+                                        readonly property bool capturing: root.capturingKey === keyRow.modelData.id
+                                        implicitWidth: Math.max(64, keyText.implicitWidth + 20)
+                                        implicitHeight: 26
+                                        radius: 7
+                                        color: capturing ? Theme.accentSoft : Theme.ink(0.06)
+                                        border.width: 1
+                                        border.color: capturing ? Theme.accent : Theme.stroke
+                                        Text {
+                                            id: keyText
+                                            anchors.centerIn: parent
+                                            text: parent.capturing ? qsTr("按下新按键…") : (veyra.shortcuts[keyRow.modelData.id] || qsTr("未设置"))
+                                            color: Theme.t1
+                                            font.family: Theme.fontMono
+                                            font.pixelSize: Theme.fsSmall
+                                        }
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                        TapHandler { onTapped: { root.capturingKey = keyRow.modelData.id; keyCatcher.forceActiveFocus() } }
+                                    }
                                 }
                             }
                         }
                         VRow {
                             label: qsTr("恢复默认")
                             VButton { text: qsTr("全部还原"); ghost: true; onClicked: veyra.resetShortcuts() }
+                        }
+                    }
+                    // PushFPS: the keyboard and mouse as a controller for the console (PushKbmDialog.qml).
+                    VGroup {
+                        VRow {
+                            objectName: "set-kbm"
+                            label: qsTr("鼠标和键盘")
+                            hint: qsTr("用鼠标和键盘玩主机游戏：GTA 6、GTA V 和 Red Dead Redemption 2 的键位，每个键都可以改")
+                            VButton { objectName: "set-kbm-open"; text: qsTr("按键设置"); onClicked: veyra.navigate("kbm") }
+                        }
+                        // PushFPS 4.6: the controller's buttons on other buttons (PushPadRemapDialog.qml).
+                        VRow {
+                            objectName: "set-padremap"
+                            label: qsTr("手柄按键")
+                            hint: qsTr("把手柄上的按键换到别的按键上：主机收到的是换过的按键")
+                            VButton { objectName: "set-padremap-open"; text: qsTr("更改"); onClicked: veyra.navigate("padremap") }
                         }
                     }
                     VGroup {
@@ -1522,6 +2010,55 @@ VPage {
                     visible: root.section === "comp"
                     onVisibleChanged: if (visible) { veyra.refreshComponentList(); root.anrState = veyra.pushAnrState() }
                     VH1 { text: qsTr("组件与许可") }
+                    // PushFPS 4.7: PushFPS Native, the optional package for PC games (Native mode). Installed by the copy
+                    // of the installer beside PushFPS.exe (ui/PushNativeMode.h); the page appears once it is there.
+                    VGroup {
+                        objectName: "set-native"
+                        VRow {
+                            objectName: "set-native-row"
+                            label: "PushFPS Native"
+                            hint: veyra.pushNative && veyra.pushNative.installed
+                                  ? qsTr("已安装。侧栏里的 Native 模式可以把它装进单人 PC 游戏并调整设置。")
+                                  : qsTr("PushFPS 家族的 PC 游戏版本：为单人 Direct3D 11 和 12 游戏提供补帧、HDR 和游戏内菜单，只用于没有反作弊的单人游戏。安装后侧栏会出现 Native 模式。约 1 MB，从它的 GitHub 发布页下载并校验 SHA-256。")
+                            VTag {
+                                objectName: "set-native-status"
+                                text: veyra.pushNative && veyra.pushNative.installed ? qsTr("已安装") : qsTr("未安装")
+                                kind: veyra.pushNative && veyra.pushNative.installed ? "ok" : ""
+                            }
+                        }
+                        VRow {
+                            label: veyra.pushNative && veyra.pushNative.installed ? qsTr("版本 %1").arg(veyra.pushNative.version) : qsTr("安装")
+                            hint: veyra.pushNative ? veyra.pushNative.message : ""
+                            hintColor: veyra.pushNative && veyra.pushNative.messageBad ? Theme.err : Theme.t3
+                            RowLayout {
+                                spacing: 6
+                                VButton {
+                                    objectName: "set-native-install"
+                                    primary: !(veyra.pushNative && veyra.pushNative.installed)
+                                    enabled: !!veyra.pushNative && veyra.pushNative.packageAvailable && !veyra.pushNative.packageBusy
+                                    text: veyra.pushNative && veyra.pushNative.packageBusy ? qsTr("请稍候…")
+                                          : veyra.pushNative && veyra.pushNative.installed
+                                            ? (veyra.pushNative.version === veyra.pushNative.pinnedVersion ? qsTr("修复") : qsTr("更新"))
+                                            : qsTr("下载并安装")
+                                    onClicked: veyra.pushNative.installPackage()
+                                }
+                                VButton {
+                                    objectName: "set-native-open"
+                                    visible: !!veyra.pushNative && veyra.pushNative.installed
+                                    text: qsTr("打开 Native 模式")
+                                    onClicked: root.requestPage("native")
+                                }
+                                VButton {
+                                    objectName: "set-native-remove"
+                                    visible: !!veyra.pushNative && veyra.pushNative.installed
+                                    ghost: true
+                                    enabled: !!veyra.pushNative && !veyra.pushNative.packageBusy
+                                    text: qsTr("从 PushFPS 中移除")
+                                    onClicked: veyra.pushNative.removePackage()
+                                }
+                            }
+                        }
+                    }
                     // PushFPS: Apex Neural Rendering. ANR may not be redistributed, so PushFPS links to
                     // Apex's releases and installs the package the user downloaded on this PC.
                     VGroup {
@@ -1726,6 +2263,9 @@ VPage {
                                   ? (veyra.updates.canInstall ? qsTr("发现新版本 %1，已签名，可以一键安装").arg(veyra.updates.latestVersion)
                                                               : qsTr("发现新版本 %1").arg(veyra.updates.latestVersion))
                                   : qsTr("启动时自动检查，有更新时提示")
+                            // (PushFPS 4.2.2) A row lays out one control: the three buttons stood on top of each other ("View update" over "Install update").
+                            RowLayout {
+                            spacing: 8
                             VButton {
                                 text: veyra.updates.checking ? qsTr("检查中…") : qsTr("检查")
                                 enabled: !veyra.updates.checking
@@ -1744,21 +2284,45 @@ VPage {
                                 text: qsTr("查看更新")
                                 onClicked: veyra.updates.openRelease()
                             }
+                            }
                         }
                         VRow {
                             label: qsTr("反馈问题")
                             hint: qsTr("打开 GitHub Issues，诊断信息已自动复制")
                             VButton { text: qsTr("打开"); onClicked: veyra.openFeedbackPage() }
                         }
+                        // PushFPS: its own community. (The row used to point at group QR codes in a README that has none.)
                         VRow {
-                            label: qsTr("交流群")
-                            hint: qsTr("群二维码在项目主页 README 里")
-                            VButton { text: qsTr("查看"); onClicked: veyra.openProjectPage() }
+                            objectName: "about-discord-row"
+                            label: qsTr("社区")
+                            hint: qsTr("PushFPS 的 Discord：提问、分享设置和片段")
+                            VButton { objectName: "about-open-discord"; iconName: "external"; text: qsTr("加入 Discord"); onClicked: veyra.pushOpenLink("discord") }
                         }
                         VRow {
                             label: qsTr("诊断信息")
                             hint: qsTr("复制后附在反馈里")
                             VButton { text: qsTr("复制"); onClicked: veyra.copyDiagnostics() }
+                        }
+                        // PushFPS: what the session playing now really does, to copy (engine/PushPerfReport.h).
+                        VRow {
+                            objectName: "set-perfreport"
+                            label: qsTr("性能报告")
+                            hint: qsTr("复制这次播放的实际数据：显卡和驱动、设置、游戏帧率、补出的帧率和软件延迟。里面没有任何个人信息，可以附在反馈或硬件报告里")
+                            VButton { objectName: "set-perfreport-copy"; text: qsTr("复制"); onClicked: veyra.pushCopyPerformanceReport() }
+                        }
+                        // PushFPS: Check my setup (PushDiagnoseDialog.qml).
+                        VRow {
+                            objectName: "set-diagnose"
+                            label: qsTr("检查我的设置")
+                            hint: qsTr("看看正在运行的画面里，是什么在影响清晰度、流畅度和声音，每一项都有一键更改")
+                            VButton { objectName: "set-diagnose-open"; text: qsTr("检查"); onClicked: veyra.navigate("diagnose") }
+                        }
+                        // PushFPS: PushFlow's benchmark on this PC's graphics card (PushCardTestDialog.qml).
+                        VRow {
+                            objectName: "set-cardtest"
+                            label: qsTr("测试我的显卡")
+                            hint: qsTr("测出 PushFlow 在这块显卡上的速度，结果可以复制发给我们。大约一分钟，测试时不能有画面在播放")
+                            VButton { objectName: "set-cardtest-open"; text: qsTr("测试"); onClicked: veyra.navigate("cardtest") }
                         }
                         VRow {
                             label: qsTr("日志")

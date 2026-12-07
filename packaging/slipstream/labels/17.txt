@@ -1,0 +1,605 @@
+# START-HERE.txt of a package with this label (slipstream_package.py label_text): the text before
+# the separator line replaces @SHORTEST_AND_NEW@, the text after it @NEURAL_INSTALL@.
+# Lines starting with # are left out. ASCII only.
+THE SHORTEST WAY
+  1. Double-click  Install-Slipstream.cmd          10 to 20 minutes. Then play as you do now:
+                                                   capture card, 4K, 30 FPS game, 90 FPS.
+     Nothing to edit, no test to run. Sections 2 and later of this file (the measuring kit)
+     are optional.
+  2. Two switches are meant for you to try, one at a time, and to judge with your own eyes.
+     Both are in the quick setup panel of PROFESSIONAL mode (Home shows only the first):
+       "Live HUD Lock"          now also protects a still crosshair, text and HUD edges from
+                                the trailing copies that frame generation draws (see A).
+       "Steadier fine detail"   a correct way to shrink the 4K picture to your 1440p screen:
+                                thin lines, small text and the crosshair keep their brightness
+                                (see B). Try it together with Live HUD Lock, not alone.
+     "Steadier fine detail" starts OFF. "Live HUD Lock" keeps the state you left it in: if it
+     is ON, the new protection runs at once (about 0.5 to 0.9 ms more per frame, estimated).
+     Your "Lower delay" setting is also kept as it was.
+  3. For the smoothest picture: put PushFPS in full screen (F11; Esc leaves it) and click the
+     game picture once, so PushFPS is the window in front. (Why: see C.)
+  NOTHING NEW IN THIS PACKAGE HAS RUN ON YOUR PC OR ON ANY REAL GRAPHICS CARD. Nothing is called
+  fixed. Whether you SEE a difference is the test; this package makes no promise about it.
+
+AT A GLANCE: WHAT RUNS BY ITSELF, WHAT NEEDS A SWITCH, WHAT IS PROVEN
+  Runs by itself after step 1 (changes no picture; details in C, D, E):
+    - true status texts, the "running now" block and a grey line under rows that cannot act
+    - the log's new measurements: time on screen, frame-by-frame thumbnails, what each
+      setting really does ([cadence], [frame-probe], [settings-effect])
+    - the reminder to click the picture when PushFPS is full screen but not in front
+    - the 2X repair (acts only while duplicate removal is on)
+  Needs a switch (Professional mode's quick setup):
+    - "Live HUD Lock"           crosshair and HUD protection (A). Keeps the state you left.
+    - "Steadier fine detail"    the corrected shrink to 1440p (B). Starts off.
+    - "Lower delay"             kept as it was, no longer developed. Leave it off.
+  Proven on real hardware: NOTHING NEW. Every new part is unit-tested and ran on the build
+  machine's software renderer; the two picture switches were also computed on test pictures.
+  Whether you see a difference, and what they cost on your card, only your play can show.
+  THE BUILD'S LAST TEST DID NOT PASS, and the cause is this package (see "WHAT HAS BEEN
+  CHECKED" in this file): an engine test on the build machine's software renderer failed 19
+  of 536 checks. Cause found: with Live HUD Lock ON the new crosshair protection is extra
+  graphics work that the software renderer cannot do in time (the engine then skips frame
+  pairs, as it should). With the row OFF, or with the undo line, the same test keeps up as in
+  Package 16. What that work costs on a real card is estimated (0.5 to 0.9 ms), not measured.
+
+RECOMMENDED SETTINGS FOR THIS PC  (30 FPS console game by capture card, 4K HDR10 in, 3X, 1440p
+                                   180 Hz screen; each line says what it rests on)
+  Frame generation       NVIDIA VFG, "Smoothness mode" 90 (that is 3X).        [your log]
+  VFG quality            "Medium" instead of "Medium+Low": both generated frames from the
+                         better model. Costs about 2 ms of delay.   [code + your log; untested]
+  Live HUD Lock          ON (crosshair protection).                 [simulated; untested]
+  Steadier fine detail   ON together with Live HUD Lock, if the test below shows no cost you
+                         can feel.                                  [computed; untested]
+  Window                 full screen (F11) and PushFPS in front: click the picture once after
+                         starting. In a window Windows shows frames unevenly.     [your log]
+  Adaptive multiplier, Frame Pacing Repair, duplicate removal
+                         OFF. Nothing to do on your even 30 FPS signal; they add about 2 ms
+                         and 2X was broken with them.                              [your log]
+  Anti-aliasing (SMAA), AI picture enhancement
+                         OFF. A console picture is already anti-aliased; enhancement works
+                         at 1920x1080 inside and cost about 8 ms a layer.          [your log]
+  NVIDIA Low Latency     either way: no measured effect in your log.               [your log]
+  Lower delay            OFF.
+  Performance profile    not "ultra-low-latency": it switches frame generation off. [your log]
+  On the console         4K, HDR on; if the game has a motion blur setting, try it low or off
+                         (blur inside the 30 FPS frames is the one thing no frame generator
+                         can remove).                                [simulated, unreviewed]
+
+"WHEN I TURN THE CAMERA IT DOES NOT LOOK LIKE 90 FPS": WHAT THIS PACKAGE RECORDS ABOUT IT
+  A steady "90 FPS" on the counter only says that 90 frames a second were HANDED OVER. It does
+  not say they were different pictures, placed at even steps of the turn, or shown for even
+  times. The log now keeps these three apart, every 10 seconds, by itself:
+    handed over   [frame-rate] / [display-stats]: the number the counter shows
+    really new    [frame-probe]: a small copy of every frame is compared with its neighbours.
+                  nearDuplicatePct = generated frames that are (nearly) a copy of a real one;
+                  blendLike near 0 = a cross-fade of two pictures instead of a moved picture;
+                  stepShare = how far each frame moved the turn along (even thirds at 3X,
+                  halves at 2X); all of it separately for the first and second generated frame
+    really shown  [cadence]: how many screen refreshes each frame stayed up, and frames that
+                  were replaced before they were shown (in a window or when PushFPS is not in
+                  front; in full screen with PushFPS in front Windows does not report this,
+                  and the log gives the evenness of the hand-over instead)
+  Which line answers which suspicion:
+    copies or too-similar generated frames        [frame-probe] nearDuplicatePct, byPosition
+    the generator failing in a turn                [frame-probe] blendLike, stepShare, evenness
+    a turn mistaken for a scene cut (the pair is   [scene] cutCandidate lines; [frame-probe]
+      then shown as copies of the real frame)        nearDuplicatePct in the same seconds
+    skipped frame pairs, fallbacks                 [live-fg-admission] rejectedPairs,
+                                                   [fg-drops], [fg-validity], [settings-effect]
+    uneven time on screen, repeated refreshes      [cadence]
+    wrong order or timing of generated frames      [frame-probe] stepShare, brokenGroups
+    Smoothness mode lowering the multiplier        [slipstream-smooth], [settings-effect]
+                                                   (asked, running, and why)
+    blur inside the console's own 30 FPS frames    NOT measured by the log. Step 6 below (a
+                                                   15-second recording) is the way to measure it
+  Not in this package: a repair. The cause is not known yet; this test is how it gets known.
+
+ONE TEST SESSION, ABOUT 20 MINUTES   (no tools, no notes: the log records every switch and every
+                                      measurement by itself; all switches are in Professional mode)
+  Each switch pauses the picture for 1 to 3 seconds: that is normal. Stay in ONE place in the
+  game with a detailed background and a visible crosshair, same time of day if the game lets
+  you. Stand still for 5 seconds between steps: the log uses the still moments as markers.
+  1. Full screen (F11), click the picture once. Settings as in the list above, but Live HUD
+     Lock OFF and Steadier fine detail OFF. "Smoothness mode" 90 (3X).
+  2. THE TURNS AT 3X. Turn the camera steadily in one direction, 30 seconds each, with a
+     5-second stop between: slow (stick about a third), medium (about two thirds), fast
+     (full stick). Watch: does the turn look like 90 FPS, like 60, like 30? Copies of the
+     crosshair?
+  3. THE SAME TURNS AT 2X. "Smoothness mode" 60, then the same three turns, same place.
+     Which of the six looked smoothest? Did any look as if frame generation had stopped?
+  4. Back to "Smoothness mode" 90. Live HUD Lock ON. One slow circle and one fast turn, then
+     a minute of play. Look for: crosshair copies gone or fewer? a light outline or shimmer
+     around the crosshair? a smear over the picture just when a turn starts? text, minimap?
+  5. Steadier fine detail ON (Live HUD Lock stays on). A minute of play; pan slowly past thin
+     things (wires, fences, small HUD text). Look for: thin lines and small text steadier and
+     brighter? picture softer? controls feel heavier?
+  6. Optional, for the blur question and as a picture record: with PushFPS's own record
+     button, record 15 seconds of the FAST turn at 3X, then tell us where the file is.
+  Then tell us in one line per step what you SAW, and leave the PushFPS folder connected. From
+  that one session the log gives, for every step: the delay and its parts, the three kinds of
+  FPS above for slow, medium and fast turns at 2X and at 3X, skipped pairs and fallbacks, what
+  Smoothness mode did, the cost of each switch on your card (gpuHudGuardMs, gpu_blit), and
+  whether the crosshair was found (aimProtectPx). You do not need to write down numbers or
+  repeat single-setting tests.
+
+WHAT YOUR PACKAGE 16 LOG SHOWED  (25 November, the session in which you tried every setting;
+                                  MEASURED = the program's own timers on your PC, not a camera)
+  - "Lower delay" did not run in Package 16 either: its motion check failed on your card.
+    Likely cause (SIMULATED, not proven): our own check used a striped test picture that the
+    motion search cannot follow. This package checks with a natural-looking picture and logs
+    what it found. You switched the row off again after it was refused; leave it off: big
+    delay cuts are no longer the aim.
+  - The delay readout is right and it does react (MEASURED): frame generation off 2.3 ms, 2X
+    27 ms, 3X 30 to 31 ms, 4X 34 to 35 ms (one 14-second stretch). At 3X about 22 ms of it is
+    the real frame waiting behind two generated frames. None of the optional rows of the Frame
+    Generation tab can change that; only the multiplier (or frame generation off) does.
+  - Why the settings seemed dead (MEASURED): 4X and 6X ran as 3X almost all the time
+    (Smoothness Mode with target 90 decides last) while the status text showed what you had
+    asked for; several rows cannot do anything with NVIDIA's generator on a clean 30 FPS
+    signal; the performance profile "ultra-low-latency" switched frame generation OFF twice.
+  - NVIDIA Low Latency (MEASURED): no difference in a window (30.5 to 30.7 ms on, 30.4 to
+    31.0 ms off); the driver reported it in effect only in full screen with PushFPS in front
+    (35 seconds of that session). Not counterproductive, not helpful; unmeasured in full screen.
+  - At your quality setting "Medium+Low" and 3X, the program asks NVIDIA for the first
+    generated frame of every pair from its Low model and the second from its Medium model
+    (from the code; the MEASURED times, 1.9 and 4.2 ms, fit that). At 2X the single
+    generated frame is Medium.
+  - Windows showed the picture through its compositor whenever PushFPS was in a window or not
+    the window in front. Frames were then handed over evenly but reached the screen unevenly:
+    about 10 ms typical, 19 ms at the slow end (MEASURED). That very likely means frames stay
+    on screen for 1, 2 or 3 refreshes instead of an even 2 (INFERRED, not proven per frame).
+  - 2X with "duplicate removal" on was broken (36 to 61 FPS). The Adaptive multiplier and
+    Frame Pacing Repair switches turn duplicate removal on silently.
+
+WHAT PACKAGE 17 CHANGES   (capture card, 4K in, 30 FPS source; picture size untouched)
+  How far each line is proven: SIMULATED = computed on synthetic pictures with a stand-in for
+  the frame generator (NOT NVIDIA's); TESTED = unit tests and the Windows build machine's
+  software renderer (logic and safety only: never timing, cost or how it looks); BUILT = part
+  of the installed program; HARDWARE-VERIFIED = nothing in this package.
+  A. Crosshair and HUD ghosting   (inside the existing "Live HUD Lock" row; OFF unless on)
+     - Why you saw about five crosshairs (our model; it gives exactly your count): the
+       generator moves every pixel with the motion of
+       the area around it. A crosshair is far smaller than such an area, so in each generated
+       frame it is dragged along with the background. At 3X that gives the real crosshair plus
+       two pairs of fainter copies along the camera's path; at 2X three images.
+     - What the row does now: it finds small still parts of the picture while the picture
+       around them moves (from past real frames only), removes them from the copy the
+       generator works on, and puts the console's own pixels back, sharp, in every generated
+       frame. Your crosshair is never hidden or replaced. 2X, 3X and 4X.
+     - SIMULATED: trailing-copy pixels per generated frame for a 2-pixel crosshair in a
+       circular camera move: 160 without, 28 with (3X); 175 to 30 (2X); in HDR10 163 to 31.
+       Text 162 to 33. A minimap only 694 to 409. TESTED: the graphics passes equal the
+       computer model pixel for pixel, also in HDR10; the engine test ran it at 2X, 3X, 4X.
+     - Limits, all real: it needs some texture moving behind the crosshair, so over plain sky,
+       fog, darkness or night scenery it may not act; see-through crosshairs and HUD parts are
+       left as they are; soft crosshair edges are kept only partly; it starts about 0.2 s
+       after the picture begins to move and again after a scene cut, a settings change, or a
+       crosshair that keeps changing shape (one that widens while you move or fire); with
+       "Lower delay" on, the copies are not removed. Where a thin dark object passes right
+       behind the crosshair, a few pixels next to it can show the wrong picture for a frame
+       (SIMULATED: 3 to 18 pixels).
+     - Cost with the row on: every frame is shown an estimated 0.5 to 0.9 ms later (not
+       measured; your log will show it as gpuHudGuardMs). With the row off: nothing runs.
+     - The row also got a repair of its own: it now reads its own copies of the real frames
+       (a fault check of the graphics system had flagged the old way; pixels are identical).
+  B. "Steadier fine detail"   (a new row in quick setup; OFF unless on)
+     - The defect in every package so far: your 4K picture is shrunk to 2560x1440 with one
+       sample per screen pixel. One 4K column in three hardly counts. A 1-pixel bright line on
+       such a column is shown at about 1/50 of its level, thin moving lines grow brighter and
+       dimmer, and thin bright highlights lose most of their light (COMPUTED from the filter).
+     - With the row on every 4K pixel counts by the area it covers, in true light for HDR, with
+       a mild sharpening.
+       COMPUTED for full screen at 1440p in HDR10: sharpness of fine detail unchanged; the
+       brightness pulsing of a thin moving line gone (1.4 to 0.03); a thin 1000-nit highlight
+       586 nits on average instead of 168. TESTED: the real shader equals that computation.
+     - Costs, stated plainly: an estimated 0.5 to 1 ms per frame before each frame is shown
+       (not measured; your log shows it as gpu_blit); in a small window the picture is
+       slightly softer than before; and the trailing crosshair copies of A become slightly
+       MORE visible unless Live HUD Lock is on, because the old way happened to dim them
+       (SIMULATED, partly with a bench not yet independently reviewed).
+  C. Is 90 really smoother than 60: the program now measures it   (ON; it only measures)
+     - Every 10 seconds the log says how long frames really stayed on screen (when Windows
+       reports it), and for every frame shown a tiny thumbnail is compared with its
+       neighbours: are generated frames real new pictures, do they sit at even steps of the
+       motion, is one a cross-fade; separately for NVIDIA's first and second generated frame.
+     - Professional mode's quick setup shows, under "Fullscreen on connect", "On screen:
+       N-M % of frames shown for an even time" when that can be measured closely enough; at 3X it
+       may stay hidden. In full screen with PushFPS in front it shows the evenness of the
+       hand-over instead and says so.
+     - When PushFPS is full screen but another window is in front and frames are shown
+       unevenly, a short reminder asks you to click the picture (at most once in 10 minutes;
+       it has its own off switch in Professional mode's quick setup). PushFPS never takes the
+       focus by itself.
+  D. Settings that tell the truth   (ON; text and log only)
+     - The status text shows what RUNS, for example "Frame generation 3X (set 4X, limited by
+       Smoothness Mode target 90 FPS)". A "running now" block at the top of the Frame
+       Generation card and in quick setup: generator, multiplier and why, generated frames
+       shown per real frame, NVIDIA's model per generated frame, and the delay in words.
+     - Under each row a grey line says when it cannot act and why ("no effect with NVIDIA
+       VFG", "already in force", "nothing to repair: the capture is an even 30 FPS", "the
+       driver reports it off"). "Running" is only said when it was counted in the last
+       seconds; otherwise "unknown" or "cannot be measured". Unit-tested only: no such line
+       has been seen in a log of yours yet.
+     - Wrong texts corrected: NVIDIA Low Latency no longer promises less input delay;
+       "variable refresh is on" is no longer claimed while display sync is Vsync.
+  E. Repairs   (ON)
+     - 2X with duplicate removal: frame pairs were judged against a deadline about 16 ms too
+       early (found in the code, reproduced with your numbers in a simulation). Changed so the
+       check uses the same deadline as the display; TESTED only, not yet seen on your PC.
+     - The motion check of "Lower delay" (see above). Only runs if you switch that row on.
+
+WHAT TO EXPECT, HONESTLY
+  - With nothing switched on, the picture is made and shown as in Package 16, with three
+    exceptions: the repair in E (only while duplicate removal is on), a tiny thumbnail of
+    each frame made on the graphics card just before it is shown (its time is part of
+    gpu_blit), and one extra read of the screen timing between frames (only when it ends at
+    least 1 ms before the next frame; its worst time is logged). By reading the code and by
+    the build machine's tests, not on your PC. What you gain at once: texts that are true and
+    a log that answers "is 90 smoother than 60 here" from normal play.
+  - Even when everything works, 90 FPS can only be about a third less smeared than 60 FPS on
+    a screen that holds each frame (physics). And the blur a console game puts into its own
+    30 FPS frames cannot be removed by any frame generator: if your game has a motion blur
+    setting, lowering it is the single change most likely to show (SIMULATED ranking, not yet
+    independently reviewed).
+  - Our own frame generator is not in this package. It is built and under review; it depends
+    on the motion estimation whose check failed on your card, so this package's log decides
+    whether it can run there at all.
+
+TO UNDO  (one line in slipstream.ini next to the experimental copy's PushFPS.exe,
+          %LOCALAPPDATA%\Programs\PushFPS-slipstream-exp)
+       VEYRA_TEST_RP_LEGACY_PACKAGE16 = 1
+  puts back Package 16's behaviour for: the crosshair protection and the row's own frame
+  copies (A), the fine-detail filter (B, also simply its switch), the thumbnail comparison and
+  the extra screen-timing reading (C), and the 2X repair (E). It does NOT remove the new
+  status texts and log lines (D), the [cadence] log line, the check for windows over the
+  picture (every 2.5 s, its own thread), the click reminder (switch it off with its own row)
+  or the new check picture of "Lower delay" (only with that row on). None of these changes
+  the picture. The older undo lines
+  (..._PACKAGE15, ..._PACKAGE14, ..._PACKAGE13) still work and include this one. Step 1 replaces
+  Package 16 in the experimental copy; Packages 16, 15, 14, 13, 12A and 7 stay downloadable,
+  and Package 7's copy stays installed in its own folder.
+
+NEW IN PACKAGE 16 (also in this package; read with the corrections in the lines below)
+  How far each line is proven: MEASURED = from your own log; TESTED = unit tests and the
+  Windows build machine (a software renderer: it proves that the logic and the safety guards
+  work, NOT timing or stability on a real card); nothing new is HARDWARE-VERIFIED yet.
+  A. "Lower delay" can now run with your settings   (OFF until you switch it on)
+     - It runs together with Smoothness Mode (target 90) and with Live HUD Lock and exclusion
+       boxes. In a predicted frame the locked HUD pixels are taken from the real frame itself
+       (TESTED: bit-identical). If Smoothness Mode lowers the multiplier below 3X the mode
+       pauses and resumes by itself when 3X is back.
+     - What it does: per pair of real frames it shows one NVIDIA-generated frame, then the
+       real frame ONE DISPLAYED FRAME EARLIER than today, then one frame predicted from the
+       motion. On the build machine (a software renderer, a small picture, a stand-in for
+       NVIDIA's generator and no real motion) the engine with your settings entered the mode
+       and, in the pairs that ran predicted, presented the real frame about one displayed frame
+       earlier. That test has NOT passed as a whole: in the build of this package 564 of its
+       checks passed and 5 failed (four timing comparisons the slow software renderer missed
+       and one fault of the test's own set-up); in no run was the graphics device lost. It
+       proves that the logic and the safety guards work, nothing about timing or stability.
+       Whether, how often and how steadily the mode runs on your card is unknown until your
+       log shows it.
+     - The motion for the predicted frame now comes from AMD's FidelityFX optical flow (it runs
+       on NVIDIA cards too), and ONLY after it passed a self-check on your own card at the first
+       switch-on: known motions in both directions are run through the real predicted-frame
+       path and compared with the exact answer. If the check fails, takes longer than its
+       3 seconds, or faults, the row says "Cannot run on this PC or with these settings"
+       (the log has the reason) and nothing else of it runs; a fault at the check, or a lost
+       graphics device twice in a row while the predicted frames were running, is remembered
+       until the next program update (or until you delete runtime_local\lowdelay-flow-check.txt
+       next to PushFPS.exe). This estimator's motion could NOT be tested on the build machine
+       (it needs a real graphics card), so your card's self-check is its first real run; its
+       numbers go into the log.
+       Package 15's own motion pass is switched off.
+     - If NVIDIA's frame generation refuses the new request, the program tries two other ways
+       of asking (one costs about one extra generated frame) before it gives up; a refusal
+       of these requests is built never to switch frame generation off (not yet seen on a real
+       card).
+     - It protects itself: it leaves the mode when predicted frames come too late, when the
+       predicted frame costs more than one displayed frame on your card, when most predictions
+       are unusable, or when it interrupts frame pairs often itself; after three stops for
+       the same reason it stays off until the playback ends or you switch the row off and on.
+       A single skipped pair or a capture stall no longer ends it. A real frame does not wait
+       for the predicted frame that follows it; that frame's GPU work does come before the next
+       real frame's, which is why a slow one ends the mode.
+     - One shown frame in three is a prediction. You may see: slight judder in fast camera
+       turns, smoke, rain, explosions, flashes and fades; front edges of moving objects and
+       thin lines bending or jittering slightly. How visible, nobody knows yet. In an offline
+       test on synthetic 4K pictures, a predicted frame made like this one scored about 3 dB
+       below an in-between frame from our own or an open-source interpolator (not NVIDIA's),
+       and about 3.5 dB above simply repeating the real frame; NVIDIA's frames and your card's
+       motion estimation were not part of that test.
+     - Switching the row rebuilds the picture pipeline only the first time (your log showed
+       0.65 to 1.5 s freezes at every switch in Package 15).
+  B. Evidence, collected by itself while you play   (ON; it only measures and writes the log)
+     - Every 10 seconds: the real frame's delay as average / median / P95 / P99, frame spacing,
+       frames handed over late and why (this is meant to show the cause of your 95 % instead
+       of 99 % steadiness: about 2 frames a second go out 1 to 2 ms late), dropped and repeated
+       frames, GPU time per stage including the parts of "picture" that were not timed yet.
+     - "To screen": the time from PushFPS handing a frame to Windows until the screen refresh
+       that shows it (MEASURED in your Package 15 sessions: median about 10 ms, with G-SYNC
+       not active for PushFPS). It is shown as its own line in the badge's hover
+       text and in quick setup, never added into the delay number you compare.
+     - With "Lower delay" on: predicted frames shown, late, unusable; why and when the mode
+       stopped; the cost of the predicted frame by stage; the self-check's numbers.
+     - At every start one line with the driver's answer about G-SYNC for PushFPS. (It also
+       says whether PushFPS asked for variable refresh at all: with smooth frame pacing off it
+       does not.)
+  C. The quarter-hour stutter: a witness, no masking   (ON; it records, it changes nothing)
+     - MEASURED in 6.3 hours of your logs: a pair of capture stalls about 17 s apart a few
+       seconds after every quarter hour of the clock (about 200 ms of frames missing or late
+       each), plus a few others. PushFPS's own threads keep running through them; the cause is
+       most likely outside PushFPS (it has no quarter-hour timer) and not identified.
+     - While the capture card runs, a lowest-priority thread now samples once a second what an
+       ordinary program may see (interrupt and DPC time per processor, context switches,
+       memory, PushFPS's own processor time, other programs' processor time) and at a stall
+       writes the seconds around it to the log. No buffering was added and nothing about how
+       frames are shown was changed for this. The log then NAMES THE BUSIEST PROGRAMS at a
+       stall: treat a copied log as private; the diagnostics zip of the kit leaves those names
+       out unless you ask for them.
+     - The mode in A rides through such a stall as one interruption instead of leaving.
+  D. In the box but switched off (developers' switches, not for normal use): a different order
+     of the last steps before a frame is handed over (meant for the 2 frames a second that are
+     late; off until your log confirms the cause), a calmer clock after a capture stall (not
+     proven never-later), a window without any region in fullscreen.
+  CORRECTIONS to this older text: part A ("Lower delay") did not run on your PC in Package
+  16: its motion check failed there (see the top of this file); its mode is kept, off unless
+  switched on, and no longer developed. Parts B and C (the evidence lines and the stall witness)
+  are in this package unchanged. The undo line for them is VEYRA_TEST_RP_LEGACY_PACKAGE15 = 1.
+  (The "564 passed, 5 failed" figures below are Package 16's build, not this package's.)
+
+NEW IN PACKAGE 15 (also in this package; read with the corrections in the lines below)
+  Each line says how far it is proven: SIMULATED = our scheduling code run with made-up 4K-like
+  timings; TESTED = unit tests / the Windows build machine's software renderer; nothing is
+  HARDWARE-VERIFIED yet.
+  A. "Lower delay" mode   (OFF until you switch it on; only NVIDIA VFG at 3X on a capture card)
+     - Today each real frame waits until BOTH generated frames before it have been shown: by
+       the schedule's arithmetic that is 22 ms of your 31 ms (part D shows your own split). With
+       the mode on, the real frame is shown one displayed frame earlier: one generated frame,
+       then the real frame, then one frame PREDICTED from the motion so far. The wait drops
+       from 22 to 11 ms. 90 FPS and the 4K size stay.
+     - What to expect on the readout: 11 ms less by the schedule's arithmetic, about 9 ms less
+       in the simulation, so roughly 20 to 22 ms where you read 31 ms now, when the GPU has
+       room. That is an expectation, not a measurement and not a promise. SIMULATED over 16
+       kinds of GPU load (the simulator's own figures run higher than your readout; only the
+       difference counts): average 37.6 -> 28.3 ms, a narrower spread, and more frames on the
+       90 FPS grid (99.1 against 91.1 %), because a pair needs one NVIDIA generation run, not
+       two. It is NOT the 15 ms you asked for: see "What 15 ms needs" below.
+     - The price, honestly: one shown frame in three is a prediction, not a frame generated
+       between two real ones. Where the app does not trust the motion it keeps the real
+       picture in that part of the frame. You may see: a slight judder in fast camera turns,
+       smoke, rain, explosions, flashes and fades; front edges of moving objects and thin lines
+       (wires, railings) bending or jittering slightly; that frame a little softer where it
+       moved. How visible this is, nobody knows yet: no simulation shows the picture.
+     - It protects itself: it leaves the mode by itself when most predictions are unusable (45
+       of the last 60, about 2 seconds) or when more than 2 of the last 60 predicted frames come
+       too late, and tries again after 10 to 60 seconds. A third exit (three seconds in a row
+       below 98 % on the 90 FPS grid) acts only after normal frame generation was measured at
+       98 % or better for a whole second in the same session; with the row already on at start
+       it usually has not been, so that exit does not act. A predicted frame in which more than
+       half of the moving parts cannot be trusted is replaced by the real picture as a whole.
+       It pauses during the app's own tests and comparison clips. It does not run with Live HUD
+       Lock, exclusion boxes or Smoothness Mode, or whenever the multiplier in use is not 3X
+       (adaptive multiplier or an output cap); the row says why. When the GPU is very busy some
+       frames can have MORE delay than with the mode off (SIMULATED: where the old method would
+       have skipped the pair; about 9 % of pairs near the GPU's limit, about half far over it).
+     - The biggest unknown: the mode asks NVIDIA's frame generation for the second in-between
+       frame without the first. That request has never run on a graphics card. If yours
+       refuses it, the row says so, the mode stops for that run (the switch still shows on;
+       off and on tries once more) and frame generation goes on as before. Only that decision
+       and the row's text are TESTED; the refusal itself has never run (it needs a real card).
+     - With the row off, every frame takes Package 14's path (an independent review of every
+       changed line; the simulator agrees, but it runs this package's code, not Package 14's).
+  B. The delay badge no longer blocks the fast display path   (ON)
+     - The badge and the statistics overlay used to be cut out of the video window, which makes
+       the window's shape complex. In your earlier Remote Play logs (120 FPS), frames reached
+       the screen a median 7 to 9 ms after PushFPS handed them over while the shape was complex,
+       with variable refresh reported off, and about 1 ms when it was one rectangle. That is a
+       pattern in logs, not proof. Hovering the badge (part D) cuts its tip out again meanwhile.
+     - Now they are drawn inside the picture itself, so while nothing else is over the picture
+       the window stays one rectangle. By reading the code they are not in recordings, clips or
+       streams (no test checks that yet). The readout number does NOT show this change: it
+       stops where the frame is handed to Windows. Whether it helps on your screen, and whether
+       G-SYNC then engages, is not known until your PC shows it.
+  C. NVIDIA low latency can no longer keep holding back captured frames   (ON)
+     - With "NVIDIA low latency" on, the app asks the driver to pause before each frame is read.
+       On a capture card the console sets the pace, so a pause that runs past a frame's arrival
+       can only add delay to that frame. The app now measures that, and if it keeps happening
+       (not for a hiccup at start-up) it switches NVIDIA low latency off for that playback. The
+       app's own settings (short queue, one frame waiting at most, sync, G-SYNC) stay.
+  D. The readout says what it is made of   (ON, display and log only)
+     - Hover the delay badge: picture processing + first generated frame + waiting for the
+       frames shown before it + margin. The waiting part is calculated from the schedule.
+       The number never includes the game, the console, the capture card or the display.
+     - The log now always carries how the picture reaches the screen ([present-path]) and,
+       every 10 seconds, delay average / median / P95 / P99, frame pacing, dropped and repeated
+       frames and GPU time per stage ([fg-health]).
+  E. In the box but switched off: finishing a frame's last copy early and handing it to Windows
+     exactly on time (steadier timing, estimate). It cannot be proven never to delay the next
+     frame's work, so it stays off (developers' switch VEYRA_EXP_RP_PRESENT_BLIT_AHEAD).
+  CORRECTIONS to this older text: part A ("Lower delay") is described at the top of this file as
+  it is NOW; Package 15's own version never ran on the owner's PC, its figures marked SIMULATED
+  were never confirmed, and its motion pass is switched off. Parts B, C and D are in this package
+  unchanged; part E (the early last copy) is still switched off. The undo line for B and C is
+  VEYRA_TEST_RP_LEGACY_PACKAGE14 = 1.
+
+NEW IN PACKAGE 14 (also in this package; installed by step 1, nothing to switch)
+  Each line says how far it is proven: SIMULATED = our scheduling code run with made-up 4K-like
+  timings; TESTED = unit tests / the Windows build machine; nothing is HARDWARE-VERIFIED yet.
+  A. The Package 13 test switches can no longer hurt.
+     - Every part of the low-latency scheduling test (VEYRA_EXP_RP_FG_ULL) and the GPU priority
+       test now does nothing. SIMULATED: under load they dropped generated frames, made the
+       picture jump and pause, or delayed real frames. Whether they caused your lag is not known.
+     - slipstream.ini can no longer set anything that changes frame scheduling (input, network,
+       audio, the undo lines below and Package 15's VEYRA_TEST_RP_LOWDELAY_LEAVE_ON_UNUSABLE
+       still work). Each start logs which switches are in force.
+  B. Frame generation that does not drop out (ON for capture cards).
+     - Before: a few slow generated frames could switch generation off for up to 2 seconds at a
+       time (30 FPS stretches inside 90 FPS play). Now a few slow frames no longer do that.
+       SIMULATED with one slow pair in twenty: generated frames shown 15 -> 58 of 60 a second,
+       longest gap 77 -> 33 ms, frames on the 90 FPS grid 48 -> 93 %. At the GPU's very limit:
+       35 -> 49 of 60. Unchanged when the GPU has room. If late frames keep coming it stops
+       itself for a few seconds. In every hard simulated case it shows more frames than Package
+       13 on average; a single longest gap can now and then be a few ms longer.
+     - A real frame whose generated frames are skipped is shown on the earliest slot of the 90 FPS
+       grid instead of waiting the whole delay. The grid is never left.
+     - A real frame is shown as soon as ITS OWN GPU work is done; it no longer waits for
+       generated frames that are not going to be shown (TESTED on the build machine's software
+       renderer; benefit not measured).
+     - A 60 Hz capture of a 30 FPS game: after a change of the game's rate (a 60 FPS menu, then
+       the 30 FPS game) the old code gave about 1.5 s of uneven steps, and after a still picture
+       the timing drifted. Both changed; steady play gives exactly the old timing (TESTED).
+  C. The neural ("DLSS 5") layer can no longer switch itself on when its runtime file appears.
+     Your saved choice is kept; one switch in the app turns it on. This does not change a setup
+     that already runs the layer.
+  D. Steadiness is now measured in normal play: the log's [capture-timing] line carries the share
+     of frames on the 90 FPS grid and the share of frames shown, every second, with no switch.
+     Your target is 99 %. SIMULATED: 99.2 % or more when the GPU has room; 96.8 to 98.8 % with
+     occasional GPU spikes (a generated frame that finishes a few ms late is shown late rather
+     than dropped, because dropping it showed fewer frames). Your real figure is unknown.
+  Undo line for these parts: VEYRA_TEST_RP_LEGACY_PACKAGE13 = 1 (slipstream.ini, as above).
+  Where part B acts (the GPU now and then too slow) the readout can read HIGHER than with
+  Package 13, because 30 FPS stretches whose real frames were shown early are gone (SIMULATED).
+
+NEW IN PACKAGE 13 (also in this package; its test switches for scheduling are now disabled, see A)
+  NOTE for this and the older sections below: since Package 14 the test switches they name
+  (VEYRA_EXP_RP_STATS, FG_ULL, GRAPH_QUEUE_PRIORITY, UPLOAD_EARLY_RELEASE, NR_ADAPT and the like)
+  can no longer be set from slipstream.ini; the test kit sets what it needs itself. The mouse and
+  keyboard, network and audio lines (for example VEYRA_EXP_RP_KBM_CONTROL) still work there.
+  Package 15 builds one predicted frame (its part A, off until you switch it on): lines below
+  that say predicted frames or extrapolation are not built describe those older packages.
+  - What the code says about your setup (docs\DELAY_90.md; arithmetic, not measurements): the
+    4K setting applies to every stage. Frame generation and the output work at 3840x2160 and
+    the result is scaled to your screen at the very end. A real frame's delay at 3X is: its
+    own processing + the first generated frame + 22.2 ms (the wait for the next real frame:
+    a property of today's method, which shows the newer real frame last, not of your hardware)
+    + small margins. With the developers' own figures for an RTX 5070 that is about 28 to 33
+    ms, so your 30 ms is close to what today's method allows at 4K. What can still be removed
+    without changing the picture is small on a capture card (about 0 to 3 ms by estimate) and
+    larger over Remote Play (about 4 to 7 ms).
+  - Always in the log now: [slipstream-sizes], the real size of every stage (source, upscaler,
+    frame generation, output, the window). It changes nothing.
+  - With VEYRA_EXP_RP_STATS = 1: the delay of real frames split into waiting to be picked up,
+    their own processing, the first generated frame, the interpolation wait, the scheduler's
+    margin and late presents, plus the GPU time of the first generated frame alone. Software
+    times inside the PC, not the delay from your hand to the screen.
+  - Three switches to try at 4K, none changes the picture:
+      VEYRA_EXP_RP_FG_ULL = hold,phase,grace     Package 12's low-latency scheduling without its
+                                                  headroom part (that part could drop 90 to 60)
+      VEYRA_EXP_RP_GRAPH_QUEUE_PRIORITY = high   the picture work gets GPU priority (could make
+                                                  showing frames wait: the test checks evenness)
+      VEYRA_EXP_RP_UPLOAD_EARLY_RELEASE = 1      capture card: avoids a second copy of the 4K
+                                                  picture when one happens (the log counts them)
+  - Over Remote Play, 30 -> 90 needs the experimental duplicate removal of the stream
+    (VEYRA_EXP_RP_STREAM_DEDUP = 1, still off by default); the test's Remote Play runs set it.
+  - Not built, and why (docs\DELAY_90.md): anything that lowers the size or the quality; a
+    cheaper model for the first generated frame only (it changes that frame's picture);
+    predicted frames (your earlier rule: not before the current path is measured on your PC).
+  - Next, once this package's results are in: other ways of scheduling frame generation that
+    could shorten the 22.2 ms wait itself at 4K and an even 90 FPS.
+NEW IN PACKAGE 12 (also in this package)
+  - Where frame generation's delay comes from: docs\FG_LATENCY.md. The three largest parts: the
+    wait for the next real frame (inherent to any interpolation); a real frame held for the whole
+    frame generation delay even when no generated frame is shown (avoidable); and Remote Play's
+    fixed delay instead of a measured one (avoidable, about 4 ms at 60 -> 120 by arithmetic).
+  - Low-latency frame generation, switch VEYRA_EXP_RP_FG_ULL = 1 (or only some parts: hold, phase,
+    headroom, grace). It removes the two avoidable parts. It can only show frames earlier, never
+    later; it may drop a few more generated frames, and the picture jumps forward once when a hold
+    starts and stands still once when it ends. There is no menu entry yet: nothing is measured.
+  - Predicting frames instead of waiting for the next one (extrapolation) was studied and not
+    built: NVIDIA's frame generation only interpolates, and it could not beat frame generation off
+    for responsiveness.
+  - The "DLSS 5" stutter: docs\NR_STUTTER.md. The option is NVIDIA's own neural runtime run on the
+    decoded video, not NVIDIA's DLSS 5 built into games. Most likely cause (from the code, the size
+    is an estimate): when a frame's work takes longer than one frame of the game, decoded frames are
+    replaced before they are used and late frames lose their generated frames. The four-way test of
+    Package 12 measures it on your PC.
+  - Switch VEYRA_EXP_RP_NR_ADAPT = 1: when time runs short, the neural layer reuses its last result
+    on the next frames instead of running again. No buffer and no wait; its own motion pass adds a
+    little GPU time to each real frame. Judge the picture by eye: a reused result is one frame old.
+  - To try a switch in normal play: put its line in a file named slipstream.ini next to the
+    experimental copy's PushFPS.exe (%LOCALAPPDATA%\Programs\PushFPS-slipstream-exp), one switch
+    per line, then restart it. Delete the line to switch it off. The test kit ignores this file.
+NEW IN PACKAGE 11 (also in this package)
+  - Capture card frame generation: docs\CAPTURE_FG.md says what to expect (60 -> 120 at 2X should
+    fit; 30 -> 120 needs 4X; 180 is a stretch; frame generation always waits for the next real
+    frame: at least about 25 ms at 4X for a 30 FPS game, plus processing). NVIDIA's in-game DLSS
+    frame generation cannot work on a captured picture; the session's DLSS-path arms feed NVIDIA's
+    frame generation with motion estimated from the pictures. The capture session measures real
+    and generated frames apart; repeated frames are never counted as new ones.
+  - GTA V-style keys (button "Apply GTA V-style keys"): WASD, mouse camera, left click fire, right
+    click aim, Shift run, Space jump, F vehicle, R melee, Q cover, Ctrl crouch, Tab weapon wheel,
+    mouse wheel quick-swaps the weapon while aiming, E interact, Esc pause; on foot, aiming,
+    vehicle and menu keys. GTA VI's reload button is not published: if it is another button in the
+    game, put R on it. Every key can be changed. The button also sets the lowest-latency mouse
+    handling (no smoothing window, no carry, report timing, 8-bit stick steps) and keeps your own
+    sensitivities. This is a controller emulated from mouse and keyboard, not native mouse
+    support: the PS5 only ever sees a controller.
+  - Camera feel (switches, measured by the input session): mouse speed from the mouse's own report
+    times, a stop that never keeps the stick moving after your hand stops, whole 8-bit stick
+    steps. Your existing profiles send exactly what they sent before (tested on 1.6 million
+    events).
+  - Mouse and keyboard beside a capture card: add the line VEYRA_EXP_RP_KBM_CONTROL = 1 to a file
+    named slipstream.ini next to the experimental copy's PushFPS.exe
+    (%LOCALAPPDATA%\Programs\PushFPS-slipstream-exp), then in the capture card dialog switch the
+    PS5 controller control on. The picture comes from the card; only the buttons go over Remote
+    Play. Veyra users reported the controller control working on real consoles; whether the PS5
+    keeps its HDMI picture (resolution, HDR) meanwhile is not known: check it on your card.
+  - Guides: docs\KEYBOARD_MOUSE.md (last sections), docs\KBM_AUDIT.md.
+ON WITHOUT A CHOICE  (experimental build only; Package 7 and your own PushFPS unchanged)
+  - New in Package 17: C, D and E of "WHAT PACKAGE 17 CHANGES" (A and B are off until you switch
+    them on).
+  - New in Package 16: B and C of "NEW IN PACKAGE 16" (A is off until you switch it on).
+  - New in Package 15: B, C and D of "NEW IN PACKAGE 15" (A is off until you switch it on).
+  - New in Package 14: A to D of "NEW IN PACKAGE 14" (undo lines above).
+  - Still on, from Package 10 and earlier:
+  - Fixes taken from Veyra: the controller queue drops inputs that are too old, the neural layer's
+    clean shutdown, and the loader fix for its DLL.
+  - chiaki-ng fixes: reorder-queue drop, send-buffer teardown, HTTP header bounds, PIN log line.
+  - The FPS readout says "N FPS shown" or "N FPS submitted" (and "uneven" when it is); "shown" is
+    worked out from the present times, not read from the screen.
+  - The variable-refresh state is read again 5 s and 15 s after the picture starts. If G-SYNC
+    engages only then, variable-refresh presentation starts mid-session (before, at the next
+    display change).
+  - Neural runtime: at an update, an unchosen packaged copy is removed (see section 1). When the
+    file is present, its signature and SHA-256 are checked at start (about 1 s, an estimate); the
+    NVIDIA runtime choice is offered only for a verified original, and a neural layer you never
+    changed moves to the verified original once one is installed. New log lines [nr-runtime-status]
+    and [nr-runtime-check].
+  - Package 10, three fixes that can only remove delay or wasted work (each has a test switch to
+    compare with the old behaviour; tested on Linux and GitHub only):
+    * Sound now follows each picture's real arrival. In Package 9 it waited for an estimated
+      video clock that falls behind when the PS5 sends fewer than 60 frames a second, up to 1.5 s.
+    * A queued frame that arrived after the app's clock reading is no longer thrown away as
+      stale (the rule Veyra and PushFPS themselves use).
+    * Under a frame cap, frame generation no longer makes frames the cap throws away (e.g. 2X
+      instead of 3X under a 120 FPS cap with a 59.94 FPS stream). It only ever lowers the
+      multiplier; with variable refresh confirmed the counter can read below the cap (115, not 120).
+  - Always logged: the PS5's real frame rate ([remoteplay-clock] wireFps=, about every 10 s), the
+    expiry rule and the causes of each keyframe wait ([remoteplay-ingress]), the audio rule in use
+    ([remoteplay-audio] pictureTerm=), each cap-fit change ([push-cap-fit]) and the share of dated
+    presents (scanoutKnownPct=).
+KNOWN ISSUES IN 17
+  - Nothing new in Package 17 has run on a gaming PC or a real graphics card. The build
+    machine's software renderer proves logic and safety guards, not timing, cost or looks.
+  - Crosshair protection: no effect over plain backgrounds, on see-through HUD parts, or with
+    "Lower delay" on; soft crosshair edges only partly; whether NVIDIA's generator draws its
+    copies the way our stand-in does is unknown until you look.
+  - "Steadier fine detail": cost on a real card unmeasured; slightly softer in a small window.
+  - The on-screen timing cannot be measured in full screen with PushFPS in front (Windows
+    stops reporting it there); the log then reports the hand-over timing instead.
+  - "Lower delay" has never produced a predicted frame on your PC.
+  - The cause of the quarter-hour capture stalls is not identified.
+----- the install question (section 1) -----
+   THE ONE QUESTION: the neural layer needs NVIDIA's own runtime file. The installer keeps it only
+   when you say yes, and only when the file is an NVIDIA-signed original; it never installs a
+   modified file. Without it everything else works, and the neural arms of the kit say
+   "not installed: skipped". To answer in advance:
+       Install-Slipstream.cmd -NeuralRuntime Yes       (or No; Ask is the default)
+   UPDATING an earlier experimental copy (Package 7, 8A or 8B): an NVIDIA runtime copy that came with
+   an earlier package without your yes is removed at this update, and a layer saved on it becomes
+   unavailable. Answering no removes every copy, also one you added in Settings. Answer yes, or add
+   it later in that copy's Settings, Components and licenses.
+   THE OTHER THREE COPIES (original, stable, Package 7) use their older installers: on an NVIDIA PC
+   they keep the NVIDIA-signed runtime file from Veyra's package without asking, as PushFPS 3.2.1
+   does. Their neural layer still stays off until you turn it on.

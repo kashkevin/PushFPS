@@ -1,5 +1,6 @@
 #include "veyra/sink/VideoEncoder.h"
 #include "veyra/sink/MfLiveEncoder.h"
+#include "veyra/sink/PushAnnexB.h"
 #include "veyra/pipeline/EnhanceGraph.h"
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/gfx/D3D12DeviceContext.h"
@@ -175,6 +176,7 @@ public:
 
 private:
     bool setupTypes();
+    bool renegotiateOutput();
     bool applyRateControl();
     bool readExtradata();
     bool createOutputSample(IMFSample** sample);
@@ -443,17 +445,48 @@ bool MfVideoEncoder::readExtradata(){
         return false;
     }
     UINT32 size=0;
-    if(FAILED(current->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&size))||size==0){
-        log::error("mf-encoder","the MFT did not publish MF_MT_MPEG_SEQUENCE_HEADER (SPS/PPS)");
+    const HRESULT sizeHr=current->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&size);
+    if(FAILED(sizeHr)||size==0){
+        // PushFPS 4.6.1: Intel's Quick Sync MFT publishes no sequence header when it is opened (the
+        // encoder was refused, so recording and export failed on Intel cards). The parameter sets are in
+        // the first keyframe: writeSample takes them from there (sink/PushAnnexB.h).
+        if(extradata_.empty())log::info("mf-encoder",std::format("no sequence header published yet (hr={} size={}); it is taken from the first keyframe",hrName(sizeHr),size));
+        return true;
+    }
+    std::vector<uint8_t> bytes(size);
+    const HRESULT blobHr=current->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER,bytes.data(),size,nullptr);
+    if(FAILED(blobHr)){
+        log::error("mf-encoder",std::format("GetBlob(sequence header) failed hr={}",hrName(blobHr)));
         return false;
     }
-    extradata_.resize(size);
-    if(FAILED(current->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER,extradata_.data(),size,nullptr))){
-        log::error("mf-encoder","GetBlob(sequence header) failed");
-        return false;
-    }
+    extradata_=std::move(bytes);
     log::info("mf-encoder",std::format("sequence header bytes={}",extradata_.size()));
     return true;
+}
+
+// A stream change asks for a new output type only (Microsoft's MFT contract). Setting the input type again
+// as well, as setupTypes does, is refused mid-stream by some encoders (Intel Quick Sync), which ended the
+// recording at its first stream change.
+bool MfVideoEncoder::renegotiateOutput(){
+    const GUID wanted=hevc_?MFVideoFormat_HEVC:MFVideoFormat_H264;
+    HRESULT last=MF_E_NO_MORE_TYPES;
+    for(DWORD index=0;index<64;++index){
+        ComPtr<IMFMediaType> type;
+        const HRESULT got=transform_->GetOutputAvailableType(outputId_,index,&type);
+        if(got==MF_E_NO_MORE_TYPES)break;
+        if(FAILED(got)||!type){last=got;break;}
+        GUID subtype{};
+        if(SUCCEEDED(type->GetGUID(MF_MT_SUBTYPE,&subtype))&&subtype!=wanted)continue;
+        const HRESULT set=transform_->SetOutputType(outputId_,type.Get(),0);
+        if(FAILED(set)){last=set;log::info("mf-encoder",std::format("stream change: output type {} refused hr={}",index,hrName(set)));continue;}
+        outputType_=type;
+        if(!check(transform_->GetOutputStreamInfo(outputId_,&outputInfo_),L"GetOutputStreamInfo"))return false;
+        outputProvidesSamples_=(outputInfo_.dwFlags&(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))!=0;
+        return readExtradata();
+    }
+    log::error("mf-encoder",std::format("stream change: no output type accepted hr={}",hrName(last)));
+    error_=std::format(L"StreamChange SetOutputType HRESULT=0x{:08X}",unsigned(last));
+    return false;
 }
 
 bool MfVideoEncoder::createOutputSample(IMFSample** sample){
@@ -525,7 +558,19 @@ bool MfVideoEncoder::writeSample(IMFSample* sample){
     // Export: the ordinal frame index. Live recorder: microseconds.
     const int64_t index=liveTimestamps_?int64_t(time/10):llround(double(time)*double(fpsNum_)/double(fpsDen_)/double(kTicksPerSecond));
     UINT32 clean=0;
-    const bool key=SUCCEEDED(sample->GetUINT32(MFSampleExtension_CleanPoint,&clean))&&clean!=0;
+    bool key=SUCCEEDED(sample->GetUINT32(MFSampleExtension_CleanPoint,&clean))&&clean!=0;
+    if(extradata_.empty()){
+        readExtradata();   // published by now?
+        if(extradata_.empty()){
+            auto sets=annexb::parameterSets(data,length,hevc_);
+            if(!sets.empty()){
+                extradata_=std::move(sets);
+                log::info("mf-encoder",std::format("parameter sets taken from the encoded stream bytes={}",extradata_.size()));
+            }
+        }
+    }
+    // Some MFTs leave out the clean-point flag; an IDR slice is a keyframe whatever the flag says.
+    if(!key&&annexb::containsIdr(data,length,hevc_))key=true;
     const bool accepted=writer_(data,length,index,key);
     buffer->Unlock();
     if(!accepted)log::error("mf-encoder",std::format("mux rejected the encoded frame index={} bytes={}",index,length));
@@ -563,8 +608,8 @@ bool MfVideoEncoder::drainOutputs(bool waitForOutput){
         }
         if(hr==MF_E_TRANSFORM_STREAM_CHANGE){
             if(provided)provided->Release();
-            log::info("mf-encoder","stream change requested; renegotiating types");
-            if(!setupTypes()||!readExtradata())return false;
+            log::info("mf-encoder","stream change requested; renegotiating the output type");
+            if(!renegotiateOutput())return false;
             continue;
         }
         if(FAILED(hr)){

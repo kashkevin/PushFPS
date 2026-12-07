@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <vector>
 
@@ -16,15 +17,49 @@ public:
     // takes part of it back on callback-anchored capture.
     static constexpr int64_t kMargin100ns=5000;
     void reset(){samples_.clear();selected_=0;}
+    // PushFPS: a pair whose real frames A and B stand further apart than the content interval (a console
+    // game that held a picture one refresh longer: 50 ms instead of 33 at 30 fps) places a generated frame
+    // at `pts` that much further before B, so that pair alone needs more phase: 8.3 ms at 2X. Counted in
+    // the readings, two such pairs in a second lifted the 95th percentile, and the phase of every pair for
+    // that second (GTA VI on a PS5, 29 November 2026: 30 real frames at 34-36 ms instead of 25-28 after
+    // two hitches in a second, 218 of 236 times). This is the part of a pair's need that comes from its own
+    // spacing; readings and the kept phase leave it out, and only that pair is given it.
+    static int64_t spacingExcess(int64_t a,int64_t b,int64_t pts,int64_t interval){
+        const auto spacing=b-a;
+        if(interval<=0||spacing<=interval+interval/8||spacing>2*interval||pts<=a||pts>=b)return 0;
+        const auto lead=b-pts;
+        return lead-lead*interval/spacing;
+    }
     void observe(int64_t now,int64_t requiredDelay){
         if(requiredDelay<=0||requiredDelay>20000000)return;
         while(!samples_.empty()&&(samples_.size()>=64||samples_.front().time<now-10000000))samples_.pop_front();
         samples_.push_back({now,requiredDelay});
     }
+    // PushFPS 4.5.1 (admission floor): a pair whose own deadline would come before it can be ready raises
+    // the phase to what it needs, never past the limit select() keeps, instead of being turned away. A kept
+    // phase that is too small (after a pause with no readings) is corrected by the very next pair.
+    int64_t enforceAdmissionFloor(int64_t need,int64_t limit){
+        selected_=std::min(std::max(selected_,need),limit);
+        return selected_;
+    }
     int64_t select(int64_t now,int64_t legacyDelay,int64_t interval,unsigned multiplier,int64_t samplingAllowance=0){
         std::vector<int64_t> current;
         for(const auto& sample:samples_)if(sample.time>=now-10000000)current.push_back(sample.delay);
-        if(current.size()<8||interval<=0||multiplier<2){selected_=legacyDelay;return selected_;}
+        if(interval<=0||multiplier<2){selected_=0;return legacyDelay;}
+        const auto limit=legacyDelay+samplingAllowance;
+        // PushFPS 4.5.1: fewer than 8 readings in the last second (a still picture or a menu has no pairs,
+        // skipped pairs are not read) keeps the phase already learned, within the limit. It went back to
+        // the whole legacy delay (a frame interval and the processing allowance, 35 to 45 ms at 30 FPS)
+        // and came down again by at most half a millisecond a pair, so every pause added that much delay
+        // for over a second after the picture moved again. Only reset() (a new source, settings, a hard
+        // reset) starts from the legacy delay again. A reading above the kept phase raises it at once, as before.
+        if(current.size()<8){
+            if(!selected_){selected_=legacyDelay;return selected_;}
+            int64_t highest=0;
+            for(const auto delay:current)highest=std::max(highest,delay+kMargin100ns);
+            selected_=std::min(std::max(selected_,highest),limit);
+            return selected_;
+        }
         const auto index=(current.size()*95+99)/100-1;
         std::nth_element(current.begin(),current.begin()+index,current.end());
         // 0.5 ms covers wake-up jitter with MMCSS. The allowance lets readiness
@@ -32,11 +67,30 @@ public:
         // later sample can move readiness past a deadline on the continuous
         // content clock, and FG whose own interpolation does not fit in the
         // legacy delay (FgRecoveryBudget::phaseAllowance).
-        const auto limit=legacyDelay+samplingAllowance;
         const auto target=std::min(limit,current[index]+kMargin100ns);
         const auto step=std::min<int64_t>(5000,interval/multiplier/8);
         selected_=std::clamp(selected_?selected_-step:legacyDelay,target,limit);
         return selected_;
+    }
+};
+// PushFPS: the content interval a pair's spacing is compared with. A capture pair's own interval is its
+// spacing, so a hitch pair (50 ms at 30 fps) reports 50 and can never be seen as wider than usual. This
+// keeps the steady interval: a value within an eighth of it confirms it; a different one is taken only
+// after kAdopt pairs in a row agree on it (a game that really changes its frame rate), never for one pair.
+class LiveSteadyInterval {
+    int64_t steady_=0,candidate_=0;
+    unsigned run_=0;
+    static bool withinEighth(int64_t a,int64_t b){return a>0&&b>0&&std::abs(a-b)*8<=b;}
+public:
+    static constexpr unsigned kAdopt=8;
+    void reset(){*this=LiveSteadyInterval{};}
+    int64_t steady()const{return steady_;}
+    int64_t observe(int64_t interval){
+        if(interval<=0)return steady_;
+        if(!steady_||withinEighth(interval,steady_)){if(!steady_)steady_=interval;run_=0;candidate_=0;return steady_;}
+        if(withinEighth(interval,candidate_))++run_;else{candidate_=interval;run_=1;}
+        if(run_>=kAdopt){steady_=candidate_;run_=0;candidate_=0;}
+        return steady_;
     }
 };
 // Extra time on a capture-card FG pair's deadlines, on top of the learned phase,

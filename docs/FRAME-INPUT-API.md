@@ -21,6 +21,10 @@ every application sending on the usual channels (`default`, `1`-`8`); click **Us
 channel name, type it under **Other channel**. Opened this way, the picture behaves like any other
 source: Professional mode, the quick setup, recording and streaming all apply.
 
+Since 3.2.2 PushFPS can also be started on a channel: `PushFPS.exe frameinput:default` (or
+`frameinput:<channel>`) opens it as soon as the window is up, so a sending program can launch PushFPS
+on its own picture.
+
 ## Quick start (C++)
 
 ```cpp
@@ -81,6 +85,8 @@ then three pixel slots of `slotBytes` each.
 | 32 | u64 | `frameIndex`: your own counter (shown in diagnostics) |
 
 Slot *i*'s pixels start at `4096 + i × slotBytes`, top row first.
+
+Alpha is ignored: PushFPS shows every pixel opaque, so a swap chain's back buffer whose alpha is 0 can be sent as it is (until PushFPS 4.5.3 such a picture showed black, and the alpha had to be set to 255 before sending).
 
 ### Sending a frame
 

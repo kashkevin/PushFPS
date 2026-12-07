@@ -2,7 +2,7 @@
 // minimal page and the fullscreen control window (G2.5). Only the pill: where it
 // sits and how it enters belong to the owner.
 //
-// .cine-bar: 3 columns (230px | 1fr | 230px), 92px tall, radius 30. The design's
+// .cine-bar: three columns, 92px tall, radius 30. The design's
 // frosted glass cannot sample a native video window, so the fill is the opaque
 // approximation rgba(22,22,26,.86) (D5).
 import QtQuick
@@ -29,6 +29,7 @@ Rectangle {
     readonly property bool menuOpen: presetMenu.visible || ccMenu.visible || audioMenu.visible || loadMenu.visible || playbackRate.menuOpen
     // The pointer is over the pill.
     readonly property bool hovered: barHover.hovered
+    readonly property bool compact: width < 820
     readonly property bool seekPreviewOpen: seekMouse.enabled && (seekMouse.containsMouse || seekArea.scrubbing)
     readonly property bool editing: volumeSlider.editing
     // Keep the control window active until a seek releases its mouse grab, too.
@@ -58,11 +59,11 @@ Rectangle {
         anchors.fill: parent
         anchors.leftMargin: 16
         anchors.rightMargin: 16
-        spacing: 18
+        spacing: 12
 
-        // --- left: artwork + title (230px) ---------------------------
+        // --- left: artwork, title and playlist -----------------------
         RowLayout {
-            Layout.preferredWidth: 230; Layout.minimumWidth: 140; Layout.maximumWidth: 230
+            Layout.preferredWidth: 230; Layout.minimumWidth: 112; Layout.maximumWidth: 230
             Layout.fillHeight: true
             spacing: 10
             // The file's own cover art when it carries one (MP4 covr, MKV image
@@ -131,12 +132,14 @@ Rectangle {
         // --- middle: transport + seek --------------------------------
         ColumnLayout {
             Layout.fillWidth: true
+            Layout.minimumWidth: transport.implicitWidth
             Layout.alignment: Qt.AlignVCenter
             spacing: 4
 
             RowLayout {
+                id: transport
                 Layout.alignment: Qt.AlignHCenter
-                spacing: 10
+                spacing: bar.compact ? 4 : 6
 
                 // .cbtn: 32px round, muted, brightens on hover.
                 component CBtn: Item {
@@ -222,6 +225,9 @@ Rectangle {
                     // that moved every tick made it present ~50 times a second, more often than
                     // a film plays, so OBS game capture could lock onto the pill.
                     property real shownProgress: veyra.progress
+                    // Where the last scrub seek was sent, so a release that lands on
+                    // the same spot does not interrupt it with a duplicate.
+                    property real lastSeekTarget: -1
                     Timer {
                         interval: 500; repeat: true; running: bar.visible
                         onTriggered: seekArea.shownProgress = veyra.progress
@@ -236,13 +242,23 @@ Rectangle {
                     }
                     Timer {
                         id: scrubSeek
-                        interval: 120
-                        onTriggered: if (seekArea.scrubbing) veyra.seekTo(seekArea.scrubFrac * veyra.duration)
+                        // Restarted on every pointer move (see the MouseArea below), so it
+                        // fires only once the drag settles. Seeking mid-drag makes two
+                        // seeks overlap and they interrupt each other: a network source
+                        // re-opens its read on each one, which is what made a drag look
+                        // like a freeze. newBV defers the same way (1 s there).
+                        interval: 250
+                        onTriggered: {
+                            if (!seekArea.scrubbing) return
+                            const target = veyra.timelineSeconds(seekArea.scrubFrac)
+                            seekArea.lastSeekTarget = target
+                            veyra.seekTo(target)
+                        }
                     }
                     Timer {
                         id: thumbnailDelay
                         interval: 120
-                        onTriggered: seekArea.thumbnailBucket = Math.floor(seekArea.hoverFrac * veyra.duration / 2)
+                        onTriggered: if (!veyra.liveTimeshift.enabled) seekArea.thumbnailBucket = Math.floor(seekArea.hoverFrac * veyra.duration / 2)
                     }
                     Rectangle {
                         id: rail
@@ -282,8 +298,8 @@ Rectangle {
                     // over .4s --spring from its bottom centre.
                     Rectangle {
                         visible: opacity > 0.01
-                        width: 144
-                        height: 104
+                        width: veyra.liveTimeshift.available ? 84 : 144
+                        height: veyra.liveTimeshift.available ? 26 : 104
                         radius: 8
                         color: "#000000"
                         border.width: 1
@@ -305,7 +321,8 @@ Rectangle {
                             asynchronous: true
                             cache: true
                             fillMode: Image.PreserveAspectFit
-                            source: (seekMouse.containsMouse || seekArea.scrubbing) && seekArea.thumbnailBucket >= 0
+                            source: !veyra.liveTimeshift.enabled &&
+                                    (seekMouse.containsMouse || seekArea.scrubbing) && seekArea.thumbnailBucket >= 0
                                     ? "image://veyra-thumb/" + veyra.thumbnailGeneration + "/" + (seekArea.thumbnailBucket * 2000)
                                     : ""
                         }
@@ -324,7 +341,9 @@ Rectangle {
                             height: 23
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
-                            text: veyra.formatTime(seekArea.hoverFrac * veyra.duration)
+                            text: veyra.liveTimeshift.enabled
+                                  ? "−" + veyra.formatTime(veyra.liveTimeshift.end - veyra.timelineSeconds(seekArea.hoverFrac))
+                                  : veyra.formatTime(veyra.timelineSeconds(seekArea.hoverFrac))
                             color: Theme.t1
                             font.family: Theme.fontMono
                             font.pixelSize: 11
@@ -341,7 +360,7 @@ Rectangle {
                         anchors.fill: parent
                         hoverEnabled: true
                         preventStealing: true
-                        enabled: veyra.duration > 0 && !veyra.isCapture
+                        enabled: veyra.timelineSeekable
                         onEnabledChanged: if (!enabled && seekArea.scrubbing) {
                             scrubSeek.stop()
                             seekArea.scrubbing = false
@@ -353,24 +372,33 @@ Rectangle {
                             seekArea.thumbnailBucket = -1
                         }
                         onPressed: mouse => {
+                            seekArea.lastSeekTarget = -1
                             seekArea.scrubFrac = seekArea.fractionAt(mouse.x)
                             seekArea.scrubbing = true
                         }
                         onPositionChanged: mouse => {
                             if (seekArea.scrubbing) {
                                 seekArea.scrubFrac = seekArea.fractionAt(mouse.x)
-                                // Scrubbing seeks as it goes, 120 ms apart.
-                                if (!scrubSeek.running) scrubSeek.start()
+                                // restart(), not start(): each move pushes the deadline
+                                // back, so the seek waits for the pointer to settle.
+                                scrubSeek.restart()
                             }
                             thumbnailDelay.restart()
                         }
                         onReleased: mouse => {
-                            const target = seekArea.fractionAt(mouse.x) * veyra.duration
+                            const target = veyra.timelineSeconds(seekArea.fractionAt(mouse.x))
                             scrubSeek.stop()
                             seekArea.shownProgress = seekArea.fractionAt(mouse.x)
                             seekArea.scrubbing = false
                             veyra.logUi("ui-seek", "targetSeconds=" + target.toFixed(3))
-                            veyra.seekTo(target)
+                            // The timer may have fired on the last move and already
+                            // started a seek to (very nearly) this position. A second
+                            // request would interrupt that one and cost another full
+                            // re-position, so a near-identical target is dropped.
+                            if (Math.abs(target - seekArea.lastSeekTarget) > 0.5) {
+                                seekArea.lastSeekTarget = target
+                                veyra.seekTo(target)
+                            }
                         }
                         onCanceled: {
                             scrubSeek.stop()
@@ -380,16 +408,25 @@ Rectangle {
                 }
                 Text {
                     text: veyra.durationText
+                    visible: !veyra.liveTimeshift.available
                     color: Theme.t3
                     font.family: Theme.fontMono
                     font.pixelSize: 10
                 }
+                VButton {
+                    objectName: "cine-return-live"
+                    visible: veyra.liveTimeshift.available
+                    ghost: true
+                    text: qsTr("回到直播")
+                    onClicked: veyra.returnToLive()
+                }
             }
         }
 
-        // --- right: preset, volume, fullscreen (230px) ---------------
+        // --- right: preset, volume, picture and bar controls ----------
         RowLayout {
-            Layout.preferredWidth: 308; Layout.minimumWidth: 308; Layout.maximumWidth: 308
+            Layout.fillWidth: false
+            Layout.minimumWidth: implicitWidth
             Layout.alignment: Qt.AlignVCenter | Qt.AlignRight
             spacing: 6
 
@@ -398,6 +435,7 @@ Rectangle {
             VPill {
                 key: ""
                 value: veyra.currentPresetName
+                maximumValueWidth: bar.compact ? 52 : 80
                 onClicked: presetMenu.openAt(this, "up")
                 Rectangle {
                     width: 7; height: 7; radius: 3.5
@@ -405,25 +443,26 @@ Rectangle {
                 }
             }
 
-            Item {
-                implicitWidth: 104
-                implicitHeight: 32
-                Layout.minimumWidth: 104
-                RowLayout {
-                    anchors.fill: parent
-                    spacing: 6
-                    VIcon { name: "vol"; color: Theme.t2 }
-                    VSlider {
-                        id: volumeSlider
-                        objectName: "cine-volume"
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        Layout.minimumWidth: 72
-                        from: 0; to: 1; value: veyra.volume; inputScale: 100
-                        valueFromModel: true
-                        fullKnobHitArea: true
-                        onMoved: moved => veyra.volume = moved
-                    }
+            RowLayout {
+                Layout.preferredHeight: 32
+                spacing: 6
+                VIcon { name: "vol"; color: Theme.t2 }
+                VSlider {
+                    id: volumeSlider
+                    objectName: "cine-volume"
+                    Layout.preferredWidth: bar.compact ? 48 : 68
+                    Layout.fillHeight: true
+                    from: 0; to: veyra.maximumVolume; value: veyra.volume; inputScale: 100
+                    defaultValue: 1
+                    valueFromModel: true
+                    fullKnobHitArea: true
+                    onMoved: moved => veyra.volume = moved
+                }
+                VSliderValue {
+                    Layout.preferredWidth: 30
+                    slider: volumeSlider
+                    text: Math.round(veyra.volume * 100) + "%"
+                    color: Theme.t2; pixelSize: 10
                 }
             }
 
@@ -436,7 +475,11 @@ Rectangle {
                     name: "max"
                     color: Theme.t2
                 }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                HoverHandler { id: fullHover; cursorShape: Qt.PointingHandCursor }
+                // PushFPS 4.5.4: says what it does; the window's own maximise is in the top bar.
+                ToolTip.visible: fullHover.hovered
+                ToolTip.delay: 500
+                ToolTip.text: qsTr("全屏（只显示画面）")
                 // The design's "全屏" button (title="全屏"). It used to call an
                 // undefined root.requestPage("pro").
                 TapHandler { onTapped: bar.requestFullscreen() }

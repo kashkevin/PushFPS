@@ -21,6 +21,7 @@
 #include <format>
 #include <sstream>
 #include <mutex>
+#include <thread>
 #include <utility>
 extern "C" {
 #include <libavutil/frame.h>
@@ -35,6 +36,38 @@ namespace {
 int64_t host100ns(){return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()/100;}
 int64_t qpc100ns(){LARGE_INTEGER q{},f{};QueryPerformanceCounter(&q);QueryPerformanceFrequency(&f);return int64_t(static_cast<long double>(q.QuadPart)*10000000/f.QuadPart);}
 void check(HRESULT hr,const char* op){if(FAILED(hr)){log::error("screen",std::format("{} hr=0x{:08X}",op,uint32_t(hr)));winrt::check_hresult(hr);}}
+// PushFPS 4.6.1: the Windows capture item for a window or a screen. Made on this thread first, as always;
+// when Windows refuses it here (CreateForWindow can answer E_ACCESSDENIED on the engine's multithreaded
+// apartment), once more on a short-lived single-threaded apartment, where Microsoft's capture sample makes
+// it. The item is agile, so it is handed back through an agile reference.
+HRESULT createCaptureItem(HWND window,HMONITOR monitor,GraphicsCaptureItem& item){
+    try{
+        auto interop=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+        return window?interop->CreateForWindow(window,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item))
+                     :interop->CreateForMonitor(monitor,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item));
+    }catch(const winrt::hresult_error& e){return HRESULT(e.code());}
+}
+HRESULT createCaptureItemOnSta(HWND window,HMONITOR monitor,GraphicsCaptureItem& out){
+    HRESULT hr=E_FAIL;
+    winrt::agile_ref<GraphicsCaptureItem> agile;
+    std::thread sta([&]{
+        try{
+            winrt::init_apartment(winrt::apartment_type::single_threaded);
+            {
+                GraphicsCaptureItem item{nullptr};
+                hr=createCaptureItem(window,monitor,item);
+                if(SUCCEEDED(hr)&&item)agile=winrt::make_agile(item);
+                else if(SUCCEEDED(hr))hr=E_FAIL;
+            }
+            winrt::uninit_apartment();
+        }catch(const winrt::hresult_error& e){hr=HRESULT(e.code());}
+        catch(...){hr=E_FAIL;}
+    });
+    sta.join();
+    if(FAILED(hr))return hr;
+    out=agile.get();
+    return out?S_OK:E_FAIL;
+}
 struct NativeHandle {HANDLE value=nullptr;~NativeHandle(){if(value)CloseHandle(value);}};
 // A window on a hidden virtual desktop is still composed and captured, but many
 // programs stop drawing while their desktop is not shown (Chromium browsers treat it
@@ -404,9 +437,17 @@ bool ScreenCaptureSource::open(const SourceOpenDesc& desc){
             p.startDuplication();DXGI_OUTDUPL_DESC d{};p.duplication->GetDesc(&d);p.poolSize={int(d.ModeDesc.Width),int(d.ModeDesc.Height)};
         }else{
             if(!GraphicsCaptureSession::IsSupported())throw winrt::hresult_error(E_NOTIMPL,L"系统不支持 Windows Graphics Capture");
-            auto interop=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
-            if(window)check(interop->CreateForWindow(window,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(p.item)),"CreateForWindow");
-            else check(interop->CreateForMonitor(monitor,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(p.item)),"CreateForMonitor");
+            {
+                const char* op=window?"CreateForWindow":"CreateForMonitor";
+                HRESULT made=createCaptureItem(window,monitor,p.item);
+                if(FAILED(made)||!p.item){
+                    log::warn("screen",std::format("{} hr=0x{:08X} on this thread; trying a single-threaded apartment",op,uint32_t(made)));
+                    p.item=nullptr;
+                    made=createCaptureItemOnSta(window,monitor,p.item);
+                    if(SUCCEEDED(made))log::info("screen",std::format("{} made on a single-threaded apartment",op));
+                }
+                check(SUCCEEDED(made)&&p.item?S_OK:(FAILED(made)?made:E_FAIL),op);
+            }
             ComPtr<IDXGIDevice> dxgi;check(device.As(&dxgi),"DXGI device");winrt::com_ptr<IInspectable> inspectable;
             check(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(),inspectable.put()),"WinRT device");p.wrapped=inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
             p.poolSize=p.item.Size();p.pool=Direct3D11CaptureFramePool::CreateFreeThreaded(p.wrapped,DirectXPixelFormat(p.format),2,p.poolSize);

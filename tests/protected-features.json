@@ -1,0 +1,2739 @@
+{
+ "about": "What must keep working whenever PushFlow or anything near it changes, and the automated test that guards each part. scripts/checks/protected_features.py (run by the checks workflow on every push) fails when a file named here is gone, when its test is no longer run by a workflow, or when a text it must hold is gone: a guard cannot be deleted or unplugged without this file saying so. 'needs_hardware' is what no automated test here can show. docs/PUSHFLOW2.md explains the rules.",
+ "features": [
+  {
+   "id": "F01",
+   "what": "Capture cards: formats, the mode asked for and the mode agreed, compressed decoding, colour range, HDR detection, the capture card list",
+   "guards": [
+    {
+     "file": "tests/unit/CaptureColorContractTests.cpp",
+     "ci": "veyra_capture_color_tests"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_presets.qml",
+     "ci": "tst_push_presets"
+    },
+    {
+     "file": "qml/Veyra/PushCaptureCards.js"
+    }
+   ],
+   "needs_hardware": "A real capture card. Nothing in CI opens one; a card works when the owner or a user's report says so."
+  },
+  {
+   "id": "F02",
+   "what": "PS5 Remote Play: pairing, reconnect, controller forwarding (buttons that stayed pressed), sound",
+   "guards": [
+    {
+     "file": "tests/remoteplay/feedback-history/wire.c",
+     "ci": "veyra_remoteplay_feedback_wire_tests"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_ps5_pairing.qml",
+     "ci": "tst_push_ps5_pairing"
+    },
+    {
+     "file": "scripts/remoteplay/verify-chiaki-stage.py",
+     "ci": "verify-chiaki-stage.py"
+    }
+   ],
+   "needs_hardware": "A PS5. The wire test runs against a loopback, never a console."
+  },
+  {
+   "id": "F03",
+   "what": "Moonlight / Sunshine, Xbox streaming with damaged-frame recovery, window and screen capture, files, the frame input API",
+   "guards": [
+    {
+     "file": "tests/unit/FrameInputTests.cpp",
+     "ci": "veyra_frame_input_tests"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_frame_input.qml",
+     "ci": "tst_push_frame_input"
+    },
+    {
+     "file": "scripts/moonlight/verify-moonlight-stage.py",
+     "ci": "verify-moonlight-stage.py"
+    },
+    {
+     "file": "include/pushfps/FrameInput.h"
+    }
+   ],
+   "needs_hardware": "A Sunshine host and an Xbox for the streaming sources."
+  },
+  {
+   "id": "F04",
+   "what": "Every frame generation method stays selectable and really generates: none may be selected and silently do nothing",
+   "guards": [
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests"
+    },
+    {
+     "file": "src/pipeline/EnhanceGraph.cpp",
+     "contains": "amfFrcActive() || pushFlowActive() ||"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_optimize.qml",
+     "ci": "tst_push_optimize"
+    },
+    {
+     "file": "tests/unit/PushFgHealthTests.cpp",
+     "ci": "veyra_push_fg_health_tests"
+    }
+   ],
+   "needs_hardware": "The vendor methods (need their makers' cards). Only PushFlow runs through the real graph in CI, on the software renderer."
+  },
+  {
+   "id": "F05",
+   "what": "PushFlow: Fast / Balanced / Quality and their own motion sizes, a motion size chosen apart from the tier (off means unchanged; the too-slow watch always takes a cheaper step), the rebuild at full size (the shader is what the motion contract says), half precision and its approval, PushFlow 2's experiments (each off unless switched on, the emergency stop, a damaged preference reads as off) its encoder cache (the pictures are the whole model's, whatever is kept or made anew) and Guard (a still picture and a followed object come out exactly as without it; it never moves a place further from the real frame), the adaptive multiplier; Predict (off by default: every batch without it ends with its real frame as it always did; with it a still picture stays exact and no forecast is further from the truth than holding the real frame)",
+   "guards": [
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "the picture is the reference rebuild of the network's grids and mask"
+    },
+    {
+     "file": "tests/unit/PushFlowMotionTests.cpp",
+     "ci": "veyra_push_flow_motion_tests",
+     "contains": "every tier's size is exactly what it was"
+    },
+    {
+     "file": "tests/unit/PushFlowMotionTests.cpp",
+     "ci": "veyra_push_flow_motion_tests",
+     "contains": "every step of the watch makes PushFlow cheaper"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "Fast at the picture's size gives the picture Balanced gives here"
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "the tier's own motion size is what it was"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_flow2.qml",
+     "ci": "tst_push_flow2",
+     "contains": "test_motion_size_is_automatic_until_chosen"
+    },
+    {
+     "file": "tests/unit/PushHalfApprovalTests.cpp",
+     "ci": "veyra_push_half_approval_tests"
+    },
+    {
+     "file": "tests/unit/PushAdaptiveFgTests.cpp",
+     "ci": "veyra_push_adaptive_fg_tests"
+    },
+    {
+     "file": "scripts/pushflow/prepare_runtime.py",
+     "ci": "prepare_runtime.py",
+     "contains": "does not reproduce"
+    },
+    {
+     "file": "tests/unit/PushFlow2Tests.cpp",
+     "ci": "veyra_push_flow2_tests",
+     "contains": "nothing is on until a user turns it on"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "never taken from what was kept"
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "every generated frame is the one PushFlow makes without the cache"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_flow2.qml",
+     "ci": "tst_push_flow2",
+     "contains": "test_an_experiment_is_off_until_switched_on"
+    },
+    {
+     "file": "scripts/pushflow/prepare_runtime.py",
+     "ci": "prepare_runtime.py",
+     "contains": "does not reproduce the model (largest difference"
+    },
+    {
+     "file": "tests/unit/PushFlowGuardTests.cpp",
+     "ci": "veyra_push_flow_guard_tests",
+     "contains": "a slow pan taken from one frame only"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "a still picture and a followed object come out exactly as without Guard"
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "a followed object leaves every generated frame as PushFlow makes it without Guard"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_flow2.qml",
+     "ci": "tst_push_flow2",
+     "contains": "test_each_experiment_has_its_own_switch_and_its_own_state"
+    },
+    {
+     "file": "tests/unit/PushFlowPredictTests.cpp",
+     "ci": "veyra_push_flow_predict_tests",
+     "contains": "nothing moves: the forecast is the newest frame exactly"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "an in-between frame is still exactly PushFlow's own"
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "every batch ends with its real frame, as it always did"
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "every batch holds the real frame first and its forecasts after it, in order"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_flow2.qml",
+     "ci": "tst_push_flow2",
+     "contains": "test_predict_says_what_it_does_and_when_it_steps_aside"
+    },
+    {
+     "file": "tests/integration/PushPredictEngineTests.cpp",
+     "ci": "veyra_push_predict_engine_tests",
+     "contains": "while forecasts are shown, a real frame is on screen"
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "no batch carries a frame for recordings in place of the one shown"
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "a recording is given the real frame before it and the true in-between frame"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_flow2.qml",
+     "ci": "tst_push_flow2",
+     "contains": "test_dual_says_what_it_hands_on_and_what_it_needs"
+    },
+    {
+     "file": "tests/integration/PushPredictEngineTests.cpp",
+     "ci": "veyra_push_predict_engine_tests",
+     "contains": "recordings are handed the real frame before each real frame shown"
+    },
+    {
+     "file": "tests/unit/PushResponseTests.cpp",
+     "ci": "veyra_push_response_tests",
+     "contains": "switched off, nothing is kept"
+    },
+    {
+     "file": "tests/unit/PushResponseTests.cpp",
+     "ci": "veyra_push_response_tests",
+     "contains": "a picture that moves on its own is not said to follow the stick"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_flow2.qml",
+     "ci": "tst_push_flow2",
+     "contains": "test_response_only_measures_and_says_what_it_found"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_flow2.qml",
+     "ci": "tst_push_flow2",
+     "contains": "test_every_part_of_the_plan_has_its_switch"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "a picture 3 of 255 brighter is found about 3 apart"
+    }
+   ],
+   "needs_hardware": "Speed on any real card; picture quality on real games."
+  },
+  {
+   "id": "F06",
+   "what": "Duplicate removal, Frame Pacing Repair, smooth pacing, variable refresh and the G-SYNC profile, lowest latency",
+   "guards": [
+    {
+     "file": "tests/unit/PushPacingRepairTests.cpp",
+     "ci": "veyra_push_pacing_repair_tests"
+    },
+    {
+     "file": "tests/unit/NvidiaVrrProfileTests.cpp",
+     "ci": "veyra_vrr_profile_tests"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_plug_and_play.qml",
+     "ci": "tst_push_plug_and_play"
+    }
+   ],
+   "needs_hardware": "A variable-refresh screen and a camera for anything about delay."
+  },
+  {
+   "id": "F07",
+   "what": "AI picture enhancement and its fine-tuning, upscaling, NVIDIA Image Scaling, the picture editor, crop and resize, wide-screen and ambient fill",
+   "guards": [
+    {
+     "file": "tests/integration/NisGpuTests.cpp",
+     "ci": "veyra_nis_gpu_tests"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "testEnhanceShape"
+    },
+    {
+     "file": "tests/unit/PushViewCropTests.cpp",
+     "ci": "veyra_push_view_crop_tests"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_crop.qml",
+     "ci": "tst_push_crop"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_nis.qml",
+     "ci": "tst_push_nis"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_picture_sound.qml",
+     "ci": "tst_push_picture_sound"
+    }
+   ],
+   "needs_hardware": "The vendor enhancement and upscaling runtimes."
+  },
+  {
+   "id": "F08",
+   "what": "Automatic HUD detection, Live HUD Lock, HUD boxes drawn by hand: what they protect and in which order",
+   "guards": [
+    {
+     "file": "tests/unit/PushHudTests.cpp",
+     "ci": "veyra_push_hud_tests"
+    },
+    {
+     "file": "tests/unit/PushHudPictureTests.cpp",
+     "ci": "veyra_push_hud_tests"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "PushHudLock"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_hud.qml",
+     "ci": "tst_push_hud"
+    }
+   ],
+   "needs_hardware": "Real games' HUDs: the detector is checked on drawn pictures."
+  },
+  {
+   "id": "F09",
+   "what": "Optimise for my PC, the frame quality test, Test my graphics card, the PS5 latency test, the no-generated-frames notice, the crash notice, the performance report",
+   "guards": [
+    {
+     "file": "tests/unit/PushBenchmarkTests.cpp",
+     "ci": "veyra_push_benchmark_tests"
+    },
+    {
+     "file": "tests/unit/PushQualityTests.cpp",
+     "ci": "veyra_push_quality_tests"
+    },
+    {
+     "file": "tests/unit/PushInputLatencyTests.cpp",
+     "ci": "veyra_push_input_latency_tests"
+    },
+    {
+     "file": "tests/unit/PushFgHealthTests.cpp",
+     "ci": "veyra_push_fg_health_tests"
+    },
+    {
+     "file": "tests/unit/PushCrashNoteTests.cpp",
+     "ci": "veyra_push_crash_note_tests"
+    },
+    {
+     "file": "tests/unit/PushPerfReportTests.cpp",
+     "ci": "veyra_push_perf_report_tests"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_optimize.qml",
+     "ci": "tst_push_optimize"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_tools.qml",
+     "ci": "tst_push_tools"
+    },
+    {
+     "file": "tests/unit/PushQualityTests.cpp",
+     "ci": "veyra_push_quality_tests",
+     "contains": "The worst place"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_flow2.qml",
+     "ci": "tst_push_flow2",
+     "contains": "test_quality_test_says_its_worst_frame_and_place"
+    }
+   ],
+   "needs_hardware": "Every number these tools produce."
+  },
+  {
+   "id": "F10",
+   "what": "Video playback mode and the professional editor: files, seeking, export",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_watch.qml",
+     "ci": "tst_push_watch"
+    },
+    {
+     "file": "tests/qml/QuickSmokeTests.cpp",
+     "ci": "veyra_qml_quick_tests"
+    }
+   ],
+   "needs_hardware": "The editor's own tests are the upstream suite, run in CI as a report."
+  },
+  {
+   "id": "F11",
+   "what": "Recording and instant replay: files that open everywhere, the game and microphone mix, sound profiles",
+   "guards": [
+    {
+     "file": "tests/unit/Mp4FinalizeTests.cpp",
+     "ci": "veyra_mp4_finalize_tests"
+    },
+    {
+     "file": "tests/unit/PushAudioMixTests.cpp",
+     "ci": "veyra_push_audio_mix_tests"
+    },
+    {
+     "file": "tests/unit/SoundProfileTests.cpp",
+     "ci": "veyra_sound_profile_tests"
+    }
+   ],
+   "needs_hardware": "Hardware encoders (NVENC and the others)."
+  },
+  {
+   "id": "F12",
+   "what": "Comparison clips: split, side by side, vertical, reveal; lengths, quality, and the console side staying the raw console picture",
+   "guards": [
+    {
+     "file": "tests/unit/PushComparePlanTests.cpp",
+     "ci": "veyra_push_compare_plan_tests"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "testCompareReveal"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_compare.qml",
+     "ci": "tst_push_compare"
+    }
+   ],
+   "needs_hardware": "4K clips at high frame rates on a real encoder."
+  },
+  {
+   "id": "F13",
+   "what": "Streaming mode: scenes, cameras and other sources, the layout editor, the mixer, going live to several services",
+   "guards": [
+    {
+     "file": "tests/unit/PushStudioSourcesTests.cpp",
+     "ci": "veyra_push_studio_sources_tests"
+    },
+    {
+     "file": "tests/integration/LiveStreamTests.cpp",
+     "ci": "veyra_live_stream_tests"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_studio.qml",
+     "ci": "tst_push_studio"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_stream.qml",
+     "ci": "tst_push_stream"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_layout.qml",
+     "ci": "tst_push_layout"
+    }
+   ],
+   "needs_hardware": "A camera (none exists in CI) and the real services."
+  },
+  {
+   "id": "F14",
+   "what": "The OBS Studio plugin and the frame input API's layout, which other programs are built against",
+   "guards": [
+    {
+     "file": "obs-plugin/ci/obs-load-test.ps1",
+     "ci": "obs-load-test.ps1"
+    },
+    {
+     "file": "include/pushfps/FrameInput.h",
+     "contains": "4096"
+    }
+   ],
+   "needs_hardware": "OBS capturing a real session at 60 and 120 FPS."
+  },
+  {
+   "id": "F15",
+   "what": "Profiles, languages, appearance, saved preferences and what they default to",
+   "guards": [
+    {
+     "file": "tests/unit/UiLanguageTests.cpp",
+     "ci": "veyra_ui_i18n_tests"
+    },
+    {
+     "file": "scripts/i18n/extract.py",
+     "ci": "extract.py --check"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_appearance.qml",
+     "ci": "tst_push_appearance"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup"
+    }
+   ],
+   "needs_hardware": ""
+  },
+  {
+   "id": "F16",
+   "what": "The installer, optional extras, signed one-click updates, checksums, the ANR installer's safety",
+   "guards": [
+    {
+     "file": "tests/unit/UpdateCheckerTests.cpp",
+     "ci": "veyra_update_checker_tests"
+    },
+    {
+     "file": "tests/unit/UpdateVerifyTests.cpp",
+     "ci": "veyra_update_verify_tests"
+    },
+    {
+     "file": "tests/unit/PushArchivePathsTests.cpp",
+     "ci": "veyra_push_archive_paths_tests"
+    },
+    {
+     "file": "packaging/Install-PushFPS.ps1",
+     "ci": "Install-PushFPS.ps1"
+    }
+   ],
+   "needs_hardware": ""
+  },
+  {
+   "id": "F17",
+   "what": "More than one graphics card: which one is used, and never switching by itself",
+   "guards": [],
+   "needs_hardware": "Two adapters. No automated guard exists; a change here needs a tester with such a PC."
+  },
+  {
+   "id": "F18",
+   "what": "Everything else a user can reach: every main page opens without a QML error in the installed program",
+   "guards": [
+    {
+     "file": ".github/workflows/build-windows.yml",
+     "ci": "Install test",
+     "contains": "\\[ERROR\\] \\[qml\\]"
+    }
+   ],
+   "needs_hardware": ""
+  },
+  {
+   "id": "F19",
+   "what": "The on-screen latency readout: shown by its switch, dragged anywhere over the picture, kept inside it and at its place",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_presets.qml",
+     "ci": "tst_push_presets",
+     "contains": "test_latency_badge_is_dragged_anywhere_over_the_picture_and_stays_there"
+    }
+   ],
+   "needs_hardware": "A playing source for the real cut-out in the video window (screenshot entries 86-87 photograph it on the software renderer once the screenshots workflow runs)."
+  },
+  {
+   "id": "F20",
+   "what": "PS5 Remote Play: a fresh frame is never taken for an expired one, every recovery is counted by its cause, and controller input keeps its order and is never answered with a release while fresh input waits",
+   "guards": [
+    {
+     "file": "tests/remoteplay/CoreTests.cpp",
+     "ci": "veyra_remoteplay_core_tests",
+     "contains": "queue_frame_stamped_after_the_readers_clock_is_new"
+    },
+    {
+     "file": "tests/remoteplay/CoreTests.cpp",
+     "ci": "veyra_remoteplay_core_tests",
+     "contains": "controller_an_old_state_is_dropped_alone_and_what_is_fresh_still_arrives_in_order"
+    }
+   ],
+   "needs_hardware": "A PS5: the freeze and the input stutter were reproduced as logic, never on a console."
+  },
+  {
+   "id": "F21",
+   "what": "60 to 30 hands on every second sample, and a due sample that shows the last kept picture again waits for the next new one, as the engine release PushFPS is built on does, decision for decision: a game that hitches (a picture held three samples, the next shown for one) or runs below 30 FPS loses no picture and hands on no pair that does not move. The plain every-second-sample grid of 3.2.10, 4.1.0 and 4.1.1 lost a picture, handed on a still pair and a pair two game pictures apart at every such hitch (artifacts round the head and moving objects, the owner, 21 November 2026). A picture the comparison saw as new and the game showed for two samples is never lost",
+   "guards": [
+    {
+     "file": "tests/unit/PushHalfRateTests.cpp",
+     "ci": "veyra_push_half_rate_tests",
+     "contains": "every stream is decided exactly as the engine release decides it"
+    },
+    {
+     "file": "tests/unit/PushHalfRateTests.cpp",
+     "ci": "veyra_push_half_rate_tests",
+     "contains": "no picture lost, no still pair, no double step"
+    },
+    {
+     "file": "tests/unit/PushHalfRateTests.cpp",
+     "ci": "veyra_push_half_rate_tests",
+     "contains": "a picture the comparison saw as new and the game showed for two samples is never lost"
+    },
+    {
+     "file": "tests/unit/PushHalfRateTests.cpp",
+     "ci": "veyra_push_half_rate_tests",
+     "contains": "are decided exactly as by the plain grid"
+    },
+    {
+     "file": "include/veyra/engine/CaptureHalfRate.h",
+     "contains": "Never go back to the plain grid on the strength of a simulation"
+    }
+   ],
+   "needs_hardware": "A capture card and a 30 FPS console game in a heavy scene: that the artifacts round the head and moving objects at hitches are gone, as in the engine release."
+  },
+  {
+   "id": "F22",
+   "what": "File playback and HDR: a display peak that is the signal's ceiling does not scale the tone curve, and Dolby Vision profile 8.4 described as PQ plays as HLG while every other route stays",
+   "guards": [
+    {
+     "file": "tests/unit/PushDisplayPeakTests.cpp",
+     "ci": "veyra_push_display_peak_tests",
+     "contains": "a peak set by hand always wins"
+    },
+    {
+     "file": "tests/unit/PushDolbyVisionTests.cpp",
+     "ci": "veyra_push_dolby_vision_tests",
+     "contains": "profile 8.1 (HDR10 base layer) stays PQ"
+    }
+   ],
+   "needs_hardware": "An HDR display that reports a ceiling, AV1 and 10-bit SDR files on a card with hardware AV1 decoding, a profile 8.4 file tagged PQ."
+  },
+  {
+   "id": "F23",
+   "what": "The still rule: a HUD that stands still in front of a moving picture keeps its real pixels in generated frames; a still picture, a plain pan and a ball crossing a still world are not touched; since 4.1 only an island (under a quarter of its surrounding still) is kept and the border of a larger still region is left to frame generation (4.0 kept it, which broke up the trail round moving things on a real card); the shaders decide every pixel as the rule in plain C++ does Off unless switched on since 4.0.1: on for everyone it overwrote a large share of every generated frame in camera pans (pixels that match by chance while they move), which users saw as a soft picture and broken edges.",
+   "guards": [
+    {
+     "file": "tests/unit/PushHudStillTests.cpp",
+     "ci": "veyra_push_hud_still_tests",
+     "contains": "a ball crossing a still world: its path is not touched"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "still rule: the shaders decide every pixel as the rule in plain C++ does"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_the_still_rule_is_off_unless_switched_on"
+    },
+    {
+     "file": "tests/unit/PushHudStillTests.cpp",
+     "ci": "veyra_push_hud_still_tests",
+     "contains": "the still picture beside something that moves is left to frame generation"
+    },
+    {
+     "file": "tests/unit/PushHudStillTests.cpp",
+     "ci": "veyra_push_hud_still_tests",
+     "contains": "a still block of 64 x 64 is no island: left alone"
+    },
+    {
+     "file": "tests/unit/PushHudStillTests.cpp",
+     "ci": "veyra_push_hud_still_tests",
+     "contains": "off unless switched on"
+    },
+    {
+     "file": "src/ui/bridge/Preferences.cpp",
+     "contains": "prefBool(\"pushHudStill\", false)"
+    }
+   ],
+   "needs_hardware": "Real games on real cards: the rule was measured on drawn pictures with the shipped PushFlow models and compared with its reference on the software renderer."
+  },
+  {
+   "id": "F24",
+   "what": "Lip sync by hand on top of the automatic sound delay, the clear line of the live split comparison, and log files named after PushFPS",
+   "guards": [
+    {
+     "file": "tests/unit/PushAudioTrimTests.cpp",
+     "ci": "veyra_push_audio_trim_tests",
+     "contains": "without a trim every mode asks for what it asked for before 4.0"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_lip_sync_is_trimmed_by_hand_on_top_of_automatic"
+    },
+    {
+     "file": "tests/unit/PushCompareLineTests.cpp",
+     "ci": "veyra_push_compare_line_tests",
+     "contains": "no line"
+    }
+   ],
+   "needs_hardware": "A capture card and ears for the lip sync; a screen for the line (screenshot 88 photographs it on the software renderer)."
+  },
+  {
+   "id": "F25",
+   "what": "A new capture card starts with its own sound input chosen where that is beyond doubt; a microphone is never chosen, and a card already set up keeps its setting",
+   "guards": [
+    {
+     "file": "tests/unit/PushCaptureAudioSuggestTests.cpp",
+     "ci": "veyra_push_capture_audio_suggest_tests",
+     "contains": "an input Windows calls a microphone or a headset is never chosen, even with the card's name"
+    },
+    {
+     "file": "tests/unit/PushCaptureAudioSuggestTests.cpp",
+     "ci": "veyra_push_capture_audio_suggest_tests",
+     "contains": "two inputs that both fit are a question for the user"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_presets.qml",
+     "ci": "tst_push_presets",
+     "contains": "ezcap Game Link RAW"
+    }
+   ],
+   "needs_hardware": "A capture card that was never set up on the PC: the path through the capture dialog is not run by any test."
+  },
+  {
+   "id": "F26",
+   "what": "The record dialog: shape, fill or fit, size and picture quality before a normal recording starts; the shortcut never asks; the standard rate is what it always was",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_record.qml",
+     "ci": "tst_push_record",
+     "contains": "test_what_settings_chose_is_shown_and_kept_until_something_is_picked"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_record.qml",
+     "ci": "tst_push_record",
+     "contains": "test_a_tall_recording_fills_or_fits"
+    },
+    {
+     "file": "tests/unit/PushRecordQualityTests.cpp",
+     "ci": "veyra_push_record_quality_tests",
+     "contains": "at 100 % every size, rate and codec gives the number the recorder always gave"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_watch.qml",
+     "ci": "tst_push_watch",
+     "contains": "With asking switched off the button records at once, as before 4.0"
+    }
+   ],
+   "needs_hardware": "A graphics card with an encoder: no recording is encoded in CI, so the file a choice gives is not looked at."
+  },
+  {
+   "id": "F27",
+   "what": "A comparison clip names the console chosen in quick setup (PS5, PS5 Pro, Xbox Series X|S, Switch, Switch 2) instead of \"Console\"; a console never chosen is not named, and a video file stays \"Original\"",
+   "guards": [
+    {
+     "file": "tests/unit/PushCompareNameTests.cpp",
+     "ci": "veyra_push_compare_name_tests",
+     "contains": "pushCompareSourceName"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_compare.qml",
+     "ci": "tst_push_compare",
+     "contains": "test_preview_names_the_chosen_console"
+    }
+   ],
+   "needs_hardware": "A playing console picture and an encoder: the label is drawn into a real clip only there."
+  },
+  {
+   "id": "F28",
+   "what": "A maximize / restore button in the headers of Professional and Streaming mode",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_studio.qml",
+     "ci": "tst_push_studio",
+     "contains": "test_maximize_button_in_the_header"
+    }
+   ]
+  },
+  {
+   "id": "F29",
+   "what": "The size AI picture enhancement works at is a choice in quick setup (1080p as always, 1440p, the picture's full size), written to every enhancement layer",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_enhancement_size_is_a_choice"
+    }
+   ],
+   "needs_hardware": "A card that runs the enhancement: what full size costs and looks like at 4K is not measured."
+  },
+  {
+   "id": "F30",
+   "what": "Every card: the frame generation method is chosen on the home page wherever more than one is offered (an AMD card on FSR is told about PushFlow, nothing is switched for it), and the low latency switch is the low queue on a card without NVIDIA's",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_method_is_chosen_on_the_home_page_and_amd_is_told_about_pushflow"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_low_latency_switch_works_on_every_card"
+    }
+   ],
+   "needs_hardware": "An AMD card: which method ghosts less and what the low queue gains there is not measured."
+  },
+  {
+   "id": "F31",
+   "what": "A fixed output target the screen cannot show (120 FPS on a 60 Hz screen, vertical sync on) is put out at the screen's refresh rate, so a window moved to a slower screen keeps generating frames; the target comes back on a screen that can show it",
+   "guards": [
+    {
+     "file": "tests/unit/PushDisplayCapTests.cpp",
+     "ci": "veyra_push_display_cap_tests",
+     "contains": "a 30 FPS game then runs at 2X"
+    },
+    {
+     "file": "tests/unit/PushDisplayCapTests.cpp",
+     "ci": "veyra_push_display_cap_tests",
+     "contains": "no vertical sync: unchanged"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "120 on a 60 Hz screen is fitted, not uneven"
+    }
+   ],
+   "needs_hardware": "Two screens with different refresh rates: the move itself is not played in CI."
+  },
+  {
+   "id": "F32",
+   "what": "PS5 Remote Play: the sound sync is told when the shown frame arrived, so a sound or picture time line that runs late is not taken for picture delay (the sound was held back by up to the 1.5 second limit: about two seconds behind); generated frames are left out of it",
+   "guards": [
+    {
+     "file": "tests/unit/PushRemoteSyncTests.cpp",
+     "ci": "veyra_push_remote_sync_tests",
+     "contains": "with the arrival the sound waits as long as the picture really takes"
+    },
+    {
+     "file": "tests/unit/PushRemoteSyncTests.cpp",
+     "ci": "veyra_push_remote_sync_tests",
+     "contains": "a generated frame's stamp, between two real ones, is no frame that arrived"
+    }
+   ],
+   "needs_hardware": "A PS5 on Remote Play: the fault was reported by users and its mechanism found by reading; nobody has heard the fix."
+  },
+  {
+   "id": "F33",
+   "what": "The capture dialog starts with the capture card chosen, not the first camera Windows lists (a laptop's webcam, a program's virtual camera): people with lesser-known cards reported that PushFPS could not find their card. A program's camera is never chosen by itself; a remembered card and the user's own choice are untouched",
+   "guards": [
+    {
+     "file": "tests/unit/PushCaptureDevicePickTests.cpp",
+     "ci": "veyra_push_capture_device_pick_tests",
+     "contains": "the report: the webcam was chosen"
+    },
+    {
+     "file": "tests/unit/PushCaptureDevicePickTests.cpp",
+     "ci": "veyra_push_capture_device_pick_tests",
+     "contains": "programs' cameras only: nothing"
+    },
+    {
+     "file": "tests/unit/PushCaptureDevicePickTests.cpp",
+     "ci": "veyra_push_capture_device_pick_tests",
+     "contains": "pushIsOwnCamera(L\"PushFPS Virtual Camera\")"
+    },
+    {
+     "file": "src/virtualcam/virtualcam-guid.h",
+     "contains": "VeyraCameraName[]=L\"PushFPS Virtual Camera\""
+    },
+    {
+     "file": "include/veyra/source/PushCaptureDevicePick.h",
+     "contains": "kPushOwnCameraName = L\"PushFPS Virtual Camera\""
+    },
+    {
+     "file": "src/ui/bridge/Capture.cpp",
+     "contains": "if(source::pushIsOwnCamera(d.name))continue;"
+    }
+   ],
+   "needs_hardware": "A PC with a webcam and a capture card that was never used with PushFPS: the dialog's first choice. No capture card exists in CI."
+  },
+  {
+   "id": "F34",
+   "what": "90 FPS is offered as a target on a screen whose refresh rate is a whole number of 90s (180, 270, 360 Hz), beside 120, and never for a 60 FPS game",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_90_fps_target_on_a_screen_that_is_a_multiple_of_90"
+    }
+   ],
+   "needs_hardware": "A 360 Hz screen: how 30 FPS at 3X looks there."
+  },
+  {
+   "id": "F35",
+   "what": "When the chosen capture frame rate only has compressed formats (MJPEG) and the same resolution has an uncompressed one (YUY2, NV12) at another usable rate, the capture dialog says so and offers it in one click; nothing is switched by itself (a user saw only MJPEG at 60 and concluded PushFPS could not use YUY2, which his card offers at 30).",
+   "guards": [
+    {
+     "file": "tests/unit/PushCaptureSharperTests.cpp",
+     "ci": "veyra_push_capture_sharper_tests",
+     "contains": "the report: only MJPEG was seen"
+    },
+    {
+     "file": "tests/unit/PushCaptureSharperTests.cpp",
+     "ci": "veyra_push_capture_sharper_tests",
+     "contains": "five frames a second is not offered"
+    },
+    {
+     "file": "qml/Veyra/CaptureSourceDialog.qml",
+     "contains": "pushfps-capture-sharper-row"
+    },
+    {
+     "file": "src/ui/bridge/Capture.cpp",
+     "contains": "QmlPlayerBridge::pushUseSharperCaptureFormat"
+    }
+   ],
+   "needs_hardware": "A capture card that offers YUY2 at 1080p30 and MJPEG at 60: the row and its button in the capture dialog. No capture card exists in CI."
+  },
+  {
+   "id": "F36",
+   "what": "The graphics card's load is counted per engine and the busiest engine wins, as Task Manager counts it; added up per engine type it read 100 % on a card whose monitoring showed 23 %",
+   "guards": [
+    {
+     "file": "tests/unit/PushGpuLoadTests.cpp",
+     "ci": "veyra_push_gpu_load_tests",
+     "contains": "the busiest engine, not every Copy engine added together"
+    },
+    {
+     "file": "src/ui/bridge/Status.cpp",
+     "contains": "impl->gpuUtil = pushGpuLoad(samples, luidKey);"
+    }
+   ],
+   "needs_hardware": "A real card: the figure beside Task Manager's while PushFPS plays."
+  },
+  {
+   "id": "F37",
+   "what": "The picture path a capture card user's frame generation runs on: the 60 -> 30 selection is the engine release's (a due repeat of the last kept picture waits for the next new one), and the still rule (Keep the HUD sharp) is off unless switched on; a saved 'on' left behind by 4.0 is switched off once after updating. 4.0's artifacts round heads and objects were the still rule's; 4.1.0 and 4.1.1 ran the plain grid and lost a picture at every hitch",
+   "guards": [
+    {
+     "file": "tests/unit/PushHalfRateTests.cpp",
+     "ci": "veyra_push_half_rate_tests",
+     "contains": "every stream is decided exactly as the engine release decides it"
+    },
+    {
+     "file": "tests/unit/PushHudStillTests.cpp",
+     "ci": "veyra_push_hud_still_tests",
+     "contains": "off unless switched on"
+    },
+    {
+     "file": "include/veyra/pipeline/PushHudStill.h",
+     "contains": "static std::atomic<bool> value{false}"
+    },
+    {
+     "file": "src/ui/QmlPlayerBridge.cpp",
+     "contains": "pushHudStillReset"
+    },
+    {
+     "file": "include/veyra/engine/CaptureHalfRate.h",
+     "contains": "Never go back to the plain grid on the strength of a simulation"
+    }
+   ],
+   "needs_hardware": "A real card and a real game: that the artifacts around the character and moving objects are gone on 60 -> 30, as in the engine release."
+  },
+  {
+   "id": "F38",
+   "what": "Check my setup reads the running picture and lists what costs quality with the one change for each; it changes nothing until a button is pressed and every change can be taken back from the same row. Its rules never speak without their numbers.",
+   "guards": [
+    {
+     "file": "tests/js/push_diagnose_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "a state with no numbers is never a finding"
+    },
+    {
+     "file": "tests/js/push_diagnose_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "a session with nothing wrong has no findings"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_diagnose.qml",
+     "ci": "tst_push_diagnose",
+     "contains": "test_nothing_changes_until_a_button_is_pressed_and_every_change_is_taken_back"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_diagnose.qml",
+     "ci": "tst_push_diagnose",
+     "contains": "test_nothing_is_judged_while_nothing_plays"
+    },
+    {
+     "file": "qml/Veyra/PushQuickSetup.qml",
+     "contains": "pushfps-diagnose"
+    }
+   ],
+   "needs_hardware": "A playing console picture: that the findings match what is seen (enhancement size on a 4K picture, the card that is behind)."
+  },
+  {
+   "id": "F39",
+   "what": "NVIDIA VFG's quality (Low, Medium, High) is chosen in quick setup, not only in Professional mode; a mixed tier chosen there shows as none chosen and is left alone",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_diagnose.qml",
+     "ci": "tst_push_diagnose",
+     "contains": "test_vfg_quality_is_chosen_in_quick_setup"
+    },
+    {
+     "file": "qml/Veyra/PushQuickSetup.qml",
+     "contains": "pushfps-vfg-quality-row"
+    }
+   ],
+   "needs_hardware": "An NVIDIA card: what High costs and what it does to the edges of moving things."
+  },
+  {
+   "id": "F40",
+   "what": "The picture is resized to the window with the fine path for every source, and switching 'sharp scaling' off gives exactly what every version before 4.1 drew (the fine path only for PS5 Remote Play with reconstructed chroma)",
+   "guards": [
+    {
+     "file": "tests/unit/PushPresentScalingTests.cpp",
+     "ci": "veyra_push_present_scaling_tests",
+     "contains": "the plain sample again"
+    },
+    {
+     "file": "src/engine/VideoPresenter.cpp",
+     "contains": "pushFinePresentation(graph.highQualityPresentation(),graph.finePresentationBefore41())"
+    },
+    {
+     "file": "src/engine/EngineController.cpp",
+     "contains": "gd.finePresentationBefore41=isRemote&&activeSource->info().color.reconstructChroma;"
+    }
+   ],
+   "needs_hardware": "A screen larger or smaller than the picture: the two settings side by side."
+  },
+  {
+   "id": "F41",
+   "what": "A high-contrast look in which every level of text and every outline is far above what the other looks ask for, and the on-screen readout in two larger sizes with white words on its dark chip in every theme",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_appearance.qml",
+     "ci": "tst_push_appearance",
+     "contains": "test_high_contrast"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_presets.qml",
+     "ci": "tst_push_presets",
+     "contains": "test_latency_badge_in_a_larger_size"
+    }
+   ]
+  },
+  {
+   "id": "F42",
+   "what": "A moment marked while recording is kept in '<recording>-markers.txt' beside the file, with the time in the file being written (each part of a recording from its own zero); a label can never add a line, and the file's name can never leave the recording's folder",
+   "guards": [
+    {
+     "file": "tests/unit/PushClipMarkersTests.cpp",
+     "ci": "veyra_push_clip_markers_tests",
+     "contains": "A file name can never add a line to the file"
+    },
+    {
+     "file": "tests/unit/PushClipMarkersTests.cpp",
+     "ci": "veyra_push_clip_markers_tests",
+     "contains": "rounded once: never 0:00:60.0"
+    },
+    {
+     "file": "tests/unit/PushClipMarkersTests.cpp",
+     "ci": "veyra_push_clip_markers_tests",
+     "contains": "sidecarName(\"..\\\\..\\\\clip.mp4\") == \"clip-markers.txt\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_studio.qml",
+     "ci": "tst_push_studio",
+     "contains": "test_a_moment_is_marked_while_recording"
+    },
+    {
+     "file": "src/engine/LiveRecorder.cpp",
+     "contains": "out.fileSeconds=first?"
+    }
+   ],
+   "needs_hardware": "A real recording: that a marker's time is the moment in the file when it is played."
+  },
+  {
+   "id": "F43",
+   "what": "Local control is off unless switched on, listens on 127.0.0.1 only, needs its token for every request, refuses every request from a web page and every Host that is not this PC's loopback address, takes no body, does a fixed list of things, and answers with no path, name or key",
+   "guards": [
+    {
+     "file": "tests/unit/PushControlTests.cpp",
+     "ci": "veyra_push_control_tests",
+     "contains": "a link or an image tag can never start a recording"
+    },
+    {
+     "file": "tests/unit/PushControlTests.cpp",
+     "ci": "veyra_push_control_tests",
+     "contains": "a made-up name that points at this PC (DNS rebinding)"
+    },
+    {
+     "file": "tests/unit/PushControlTests.cpp",
+     "ci": "veyra_push_control_tests",
+     "contains": "no token set: nothing is allowed, not everything"
+    },
+    {
+     "file": "tests/unit/PushControlTests.cpp",
+     "ci": "veyra_push_control_tests",
+     "contains": "A page is refused before the token is looked at"
+    },
+    {
+     "file": "tests/unit/PushControlTests.cpp",
+     "ci": "veyra_push_control_tests",
+     "contains": "text.find(\"Access-Control\") == std::string::npos"
+    },
+    {
+     "file": "src/ui/bridge/PushControl.cpp",
+     "contains": "server_.listen(QHostAddress::LocalHost, port)"
+    },
+    {
+     "file": "src/ui/bridge/Preferences.cpp",
+     "contains": "visible.remove(QStringLiteral(\"pushControlToken\"));"
+    },
+    {
+     "file": "src/ui/bridge/PushControl.cpp",
+     "contains": "impl_->prefBool(\"pushControl\", false)"
+    }
+   ],
+   "needs_hardware": "A PC: a request from PowerShell and from a Stream Deck, and a web page that tries."
+  },
+  {
+   "id": "F44",
+   "what": "A vertical copy (1080 x 1920) is recorded beside a wide recording only when switched on, in its own file with its own encoder; it never changes the recording, ends with it, and is never made beside a recording that is already tall",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_record.qml",
+     "ci": "tst_push_record",
+     "contains": "test_a_vertical_copy_beside_a_wide_recording"
+    },
+    {
+     "file": "src/ui/bridge/Recording.cpp",
+     "contains": "impl_->prefBool(\"pushRecordVerticalCopy\", false)"
+    },
+    {
+     "file": "src/ui/QmlPlayerBridge.cpp",
+     "contains": "if(copy.active&&!live.active)impl_->engine.stopSecondRecording();"
+    },
+    {
+     "file": "include/veyra/engine/EngineController.h",
+     "contains": "PresentCaptureFanout recorders_{*recorder_,*secondRecorder_};"
+    }
+   ],
+   "needs_hardware": "A real card: two encodes at once, both files, and what it costs. No test encodes a recording."
+  },
+  {
+   "id": "F45",
+   "what": "Reading the text on the picture: one frame, only when asked, read by Windows on this PC and deleted; the text is never logged; an HDR frame is brought down from its darkest to its brightest value and never cut off at white; a translation is asked for with its own button and says when the text leaves the PC; with nothing asked, live translation's own path is what it was",
+   "guards": [
+    {
+     "file": "tests/unit/PushOcrTests.cpp",
+     "ci": "veyra_push_ocr_tests",
+     "contains": "The case the usual way loses: grey text at 240 nits on a panel of 800, both above white."
+    },
+    {
+     "file": "tests/unit/PushOcrTests.cpp",
+     "ci": "veyra_push_ocr_tests",
+     "contains": "Text and what is behind it, 2 to 1, anywhere from a tenth of white up: at least 16 of 255 apart."
+    },
+    {
+     "file": "tests/integration/PushOcrWindowsTests.cpp",
+     "ci": "veyra_push_ocr_windows_tests",
+     "contains": "CHECK(lowest == ink && paper - ink >= 190);"
+    },
+    {
+     "file": "tests/integration/PushOcrWindowsTests.cpp",
+     "ci": "veyra_push_ocr_windows_tests",
+     "contains": "CHECK(holds(joinLines(hdr.lines), L\"GENERATION\") && holds(joinLines(hdr.lines), L\"CONTINUE\"));"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_read_text.qml",
+     "ci": "tst_push_read_text",
+     "contains": "test_a_translation_is_asked_for_with_its_own_button_and_says_where_the_text_goes"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_read_text.qml",
+     "ci": "tst_push_read_text",
+     "contains": "test_closing_it_forgets_the_text"
+    },
+    {
+     "file": "src/ui/bridge/PushOcr.cpp",
+     "contains": "std::filesystem::remove(file, ignored);   // whatever the reading gave"
+    },
+    {
+     "file": "src/ui/bridge/PushOcr.cpp",
+     "contains": "done ok={} error={} lines={} chars={} language={} size={}x{} hdr={} ms={}"
+    },
+    {
+     "file": "src/engine/EngineController.cpp",
+     "contains": "rfind(L\"pushfps-read-\",0)!=0)status(message);"
+    },
+    {
+     "file": "src/ui/LiveTranslation.cpp",
+     "contains": "if ((!enabled_ && !onceHeld()) || provider_ != Local) { server_.kill(); return; }"
+    },
+    {
+     "file": "src/ui/LiveTranslation.cpp",
+     "contains": "&& loopbackListenerIsOwned(serverPort_, DWORD(server_.processId()))) {\n            if (now >= onceRetryAt_) onceSend();"
+    }
+   ],
+   "needs_hardware": "A real PC: a game's own text at 1080p and 4K, SDR and HDR, in the languages Windows has; the local model started for one text and let go again; what a reading costs while frame generation runs. CI reads drawn text only, and only where the runner has a recognition language."
+  },
+  {
+   "id": "F46",
+   "what": "A recording in parts is cut without a gap: one encoder runs through every part, a part ends at a keyframe and the next starts with that keyframe, every picture and every sound packet is in exactly one part, by size a part ends before the size is passed, and a recording that is not cut is byte for byte the file it always was",
+   "guards": [
+    {
+     "file": "tests/unit/PushRecordPartsTests.cpp",
+     "ci": "veyra_push_record_parts_tests",
+     "contains": "A microphone's sound reaches the writer after the picture of the same moment. The older part"
+    },
+    {
+     "file": "tests/unit/PushRecordPartsTests.cpp",
+     "ci": "veyra_push_record_parts_tests",
+     "contains": "by size: a part ends before the size, never after"
+    },
+    {
+     "file": "tests/unit/PushRecordPartsTests.cpp",
+     "ci": "veyra_push_record_parts_tests",
+     "contains": "For the first part, whose file is closed by now: counted, never written into the second."
+    },
+    {
+     "file": "tests/unit/PushPartWriterTests.cpp",
+     "ci": "veyra_push_part_writer_tests",
+     "contains": "CHECK(!a.empty() && a == b);"
+    },
+    {
+     "file": "tests/unit/PushPartWriterTests.cpp",
+     "ci": "veyra_push_part_writer_tests",
+     "contains": "Every picture and every sound packet of `m` is in exactly one part, in order and unchanged;"
+    },
+    {
+     "file": "tests/unit/PushPartWriterTests.cpp",
+     "ci": "veyra_push_part_writer_tests",
+     "contains": "if (tame) CHECK(under);"
+    },
+    {
+     "file": "src/engine/PushPartWriter.cpp",
+     "contains": "originUs ? \"frag_keyframe+delay_moov+default_base_moof\" : \"frag_keyframe+empty_moov+default_base_moof\""
+    },
+    {
+     "file": "src/engine/LiveRecorder.cpp",
+     "contains": "const bool limitToVideo=partLimits.any()&&!replay&&!outputs;"
+    },
+    {
+     "file": "include/veyra/engine/PushRecordParts.h",
+     "contains": "if (limits_.afterBytes > 0 && bytesNow() + reserveFor(largestGroup()) > limits_.afterBytes) return true;"
+    }
+   ]
+  },
+  {
+   "id": "F47",
+   "what": "A comparison clip's picture quality is a choice in every layout: High unless chosen, High and Near lossless are encoded at constant quality (levels 18 and 14), and Standard is the clip every earlier version made",
+   "guards": [
+    {
+     "file": "tests/unit/PushComparePlanTests.cpp",
+     "ci": "veyra_push_compare_plan_tests",
+     "contains": "check(compareClipQualityLevel(ComparePicture::Standard) == 0, \"standard is by bitrate, as every clip was\");"
+    },
+    {
+     "file": "tests/unit/PushComparePlanTests.cpp",
+     "ci": "veyra_push_compare_plan_tests",
+     "contains": "check(compareClipQualityLevel(ComparePicture::NearLossless) < compareClipQualityLevel(ComparePicture::High), \"a finer picture is a lower level\");"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_compare.qml",
+     "ci": "tst_push_compare",
+     "contains": "function test_picture_quality_is_a_choice_in_every_layout"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_compare.qml",
+     "ci": "tst_push_compare",
+     "contains": "// High unless chosen: a clip is made to be looked at closely."
+    },
+    {
+     "file": "src/engine/LiveRecorder.cpp",
+     "contains": "if(const uint32_t level=compareClipQualityLevel(segment->comparePicture)){"
+    },
+    {
+     "file": "src/ui/bridge/PushFps.cpp",
+     "contains": "options.comparePicture = uint32_t(std::clamp(impl_->prefInt(\"pushComparePicture\", 1), 0, 2));"
+    }
+   ]
+  },
+  {
+   "id": "F48",
+   "what": "The quick tour: PushFPS's own steps in the order a new user works, a step left out for what the PC does not offer, shown by itself only on a new install and never in a test run or to someone who already set PushFPS up, and it can always be left",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_tour.qml",
+     "ci": "tst_push_tour",
+     "contains": "function test_offered_by_itself_only_on_a_new_install"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_tour.qml",
+     "ci": "tst_push_tour",
+     "contains": "verify(!tour.offeredAtStart({ pushConsole: \"xbox\" }, {}), \"a console was chosen: not a new user\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_tour.qml",
+     "ci": "tst_push_tour",
+     "contains": "verify(!tour.offeredAtStart({}, { testRun: true }), \"never in a test or screenshot run\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_tour.qml",
+     "ci": "tst_push_tour",
+     "contains": "function test_leaving_early_with_escape_or_the_cross"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_tour.qml",
+     "ci": "tst_push_tour",
+     "contains": "function test_a_step_for_what_this_pc_does_not_offer_is_left_out"
+    }
+   ]
+  },
+  {
+   "id": "F49",
+   "what": "Korean is a whole interface language: every string has its Korean, and the check that counts missing translations counts it",
+   "guards": [
+    {
+     "file": "scripts/i18n/extract.py",
+     "ci": "extract.py --check",
+     "contains": "LANGS = ('zh-TW', 'en', 'ja', 'ko', 'nl', 'de', 'es', 'fr', 'it', 'pt-BR', 'tr', 'ar', 'pl', 'ru')"
+    },
+    {
+     "file": "tests/unit/UiLanguageTests.cpp",
+     "ci": "veyra_ui_i18n_tests",
+     "contains": "\"pl\", \"ar\", \"ko\"}"
+    },
+    {
+     "file": "src/ui/UiLanguage.cpp",
+     "contains": "if (system.language() == QLocale::Korean) return QStringLiteral(\"ko\");"
+    }
+   ]
+  },
+  {
+   "id": "F50",
+   "what": "Upscale to my screen: quick setup switches the existing upscaler on with one this card can run (the one already chosen, else FSR, else NVIDIA Image Scaling) at the screen's size, never switches anything by itself, and Check my setup offers it for a picture clearly smaller than the screen with an undo that puts everything back",
+   "guards": [
+    {
+     "file": "tests/js/push_upscale_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "t.same(U.method(amd, 'rtx'), '5', 'an AMD card gets FSR in place of an NVIDIA upscaler')"
+    },
+    {
+     "file": "tests/js/push_upscale_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "'a larger target chosen in Professional mode is left alone ('"
+    },
+    {
+     "file": "tests/js/push_diagnose_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "t.check(same, 'Check my setup and the quick setup row agree on every size')"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "function test_upscale_to_my_screen"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "verify(!veyra.srEnabled, \"nothing to run: nothing switched on\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_diagnose.qml",
+     "ci": "tst_push_diagnose",
+     "contains": "function test_a_picture_smaller_than_the_screen_is_offered_upscaling"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_diagnose.qml",
+     "ci": "tst_push_diagnose",
+     "contains": "verify(!veyra.srEnabled, \"nothing changes until the button is pressed\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_watch.qml",
+     "ci": "tst_push_watch",
+     "contains": "function test_sharper_takes_an_upscaler_the_card_can_run"
+    }
+   ]
+  },
+  {
+   "id": "F51",
+   "what": "The split comparison's sides can be swapped: not swapped, the presenter's bounds are exactly what they always were; swapped, the reference is the other part from the same line, never outside the picture's part",
+   "guards": [
+    {
+     "file": "tests/unit/PushCompareLineTests.cpp",
+     "ci": "veyra_push_compare_line_tests",
+     "contains": "check(same, \"sides: not swapped, the reference is the left part with the bounds it always had\");"
+    },
+    {
+     "file": "tests/unit/PushCompareLineTests.cpp",
+     "ci": "veyra_push_compare_line_tests",
+     "contains": "check(inside, \"sides: either way the reference lies inside the picture's part and is never inside out\");"
+    },
+    {
+     "file": "tests/unit/PushCompareLineTests.cpp",
+     "ci": "veyra_push_compare_line_tests",
+     "contains": "check(!pushCompareSwapped(), \"sides: not swapped unless asked\");"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "function test_comparison_sides_are_swapped_with_a_button"
+    },
+    {
+     "file": "src/engine/VideoPresenter.cpp",
+     "contains": "const PushCompareSides sides=pushCompareSides(rect.left,rect.right,splitX,compareSwapped);"
+    }
+   ]
+  },
+  {
+   "id": "F52",
+   "what": "The colour strength of AI picture enhancement: up to 100 % the statement it always was; above 100 % the part over it tapers with the size of the colour change, and nothing is added past a quarter of a pixel's brightness at 200 %. The shader and its reference are compared pixel by pixel",
+   "guards": [
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "{\"colour halved\", 0.5f, 1.0f, neutral, 1.0f, false},"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "{\"colour doubled, HDR\", 2.0f, 1.0f, neutral, 1.0f, true},"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": "enhance colour: at 200 % nothing is added past a quarter of a pixel's brightness"
+    },
+    {
+     "file": "include/veyra/pipeline/PushEnhanceShape.h",
+     "contains": "if (!(color > 1.0f)) return color;"
+    },
+    {
+     "file": "shaders/NrResidualComposite.hlsl",
+     "contains": "gain=1+(color-1)*0.25/(0.25+shift);"
+    }
+   ]
+  },
+  {
+   "id": "F53",
+   "what": "Professional mode's panel: over the full-screen picture it is as wide as its edge is dragged (376 until then, never past what leaves the picture room, remembered, a double click puts it back), and the quick setup stands there as two cards that share nothing: the Picture section in the Quality tab, the rest in the Frame Gen tab",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "function test_overlay_panel_is_as_wide_as_its_edge_is_dragged"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "compare(page.overlayWidth, 376, \"the width it always had until it is dragged\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "function test_the_picture_settings_stand_in_the_quality_tab"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "function test_scope_shows_one_part_of_the_quick_setup"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "compare(quick.scope, \"\", \"everything unless asked\")"
+    }
+   ]
+  },
+  {
+   "id": "F54",
+   "what": "AI picture enhancement can be switched on from every page that shows the Picture section, Professional mode's Quality tab included: its own switch stands there (it adds the first layer, which that page's own card cannot), and the Frame Gen tab points to it",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "verify(control(\"pushfps-enhance-row\").visible && control(\"pushfps-enhance\").enabled, \"the enhancement's own switch stands in the picture card\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "\"switched on with no layer yet: a layer is added\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "\"the enhancement's switch is in the Quality tab's picture card\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "control(rest, \"pushfps-picture-moved-open\").clicked()"
+    }
+   ]
+  },
+  {
+   "id": "F55",
+   "what": "Legacy is the interface as it was: the design is a choice (preference pushDesign, Theme.design), a component used without the main window is drawn as it always was, and in Legacy every colour, radius and page is what 4.2.1 had",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "compare(String(Theme.card2), \"#19191e\"); compare(String(Theme.bgOuter), \"#070709\"); compare(String(Theme.t1), \"#f3f3f5\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "\" is on the legacy home page\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "compare(veyra.preferences.pushDesign, \"legacy\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "\"Legacy: over the enhancement's own card, as in 4.2.1\""
+    }
+   ]
+  },
+  {
+   "id": "F56",
+   "what": "The new design loses nothing: every mode is in the navigation by name, everything the home page had is on the new home page (sources, quick setup with every section, the six tools, picture and sound, the tour), and the palette opens the Appearance panel from both designs",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "const ids = [\"home\", \"pro\", \"live\", \"watch\", \"exp\", \"min\", \"set\"]"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "\" is on the new home page\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "compare(tools.parent, place)"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "compare(homePalettes.count, 1)"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "compare(palettes.count, 1); compare(pages.count, ids.length, \"and is not a page\")"
+    }
+   ]
+  },
+  {
+   "id": "F57",
+   "what": "Nothing is hidden in the new design: AI picture enhancement and every section of quick setup are one press away at the top of the home page's list, and Professional mode shows every tab's settings in one list with AI picture enhancement's card first",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "\"the enhancement's switch is brought to the top of the list\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "for (const id of [\"setup\", \"fg\", \"enhance\", \"picture\", \"latency\", \"start\"])"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "\"AI picture enhancement's card is the first card\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "id + \" has its name in the list\""
+    }
+   ]
+  },
+  {
+   "id": "F58",
+   "what": "The new design shows no made-up figure and nothing over anything else: the status strip is a dash until the engine reports a number, the panes of the home page stand beside each other, the window buttons and the theme tiles stand side by side",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "compare(cell(name).value, \"—\", name + \" before the first reading\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "verify(picture.x + picture.width <= settings.x, \"quick setup right of it\")"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "\"side by side, not over each other\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "id + \" stands beside the one before it\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_appearance.qml",
+     "ci": "tst_push_appearance",
+     "contains": "function test_new_design_is_as_readable()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_intro.qml",
+     "ci": "tst_push_intro",
+     "contains": "\"a held clock is a held picture\""
+    }
+   ]
+  },
+  {
+   "id": "F59",
+   "what": "A folded section of quick setup takes no room, also when the fold happens in one step (reduced motion, or a frame longer than the animation): its rows are not left drawn under a title that says it is folded",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "function test_a_folded_section_takes_no_room()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "\"folded in one step: no room (\""
+    },
+    {
+     "file": "qml/Veyra/PushSection.qml",
+     "contains": "Layout.preferredHeight: body.implicitHeight * shown"
+    }
+   ]
+  },
+  {
+   "id": "F60",
+   "what": "The new design's sides fold with the title bar's two buttons: the navigation to its icons, the settings side of the home page and of Professional mode away, and the picture takes the room; whatever asks for a part of quick setup brings the side back, the panel over the full-screen picture and the tour are never hidden by it, and Legacy ignores it",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "function test_side_buttons_stand_at_their_ends_and_ask_for_their_side()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "\"the navigation's button stands left of the part that moves the window\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "function test_home_hides_its_settings_side_and_the_picture_takes_the_room()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_design.qml",
+     "ci": "tst_push_design",
+     "contains": "\"the index brings it back\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "function test_the_settings_side_is_hidden_and_the_picture_takes_its_room()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "\"the overlay panel is shown when asked for\""
+    },
+    {
+     "file": "tests/js/push_shell_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "a narrow window stays folded whatever was chosen"
+    },
+    {
+     "file": "src/ui/bridge/Preferences.cpp",
+     "contains": "\"pushNavCollapsed\", \"pushSideCollapsed\", \"pushConnectToPro\","
+    }
+   ]
+  },
+  {
+   "id": "F61",
+   "what": "Professional mode's All tab: each category folds by its title, stays folded, takes no room while folded, and a tab of its own always shows its category",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "function test_all_tab_blocks_fold_by_their_titles()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "\"the Frame Gen tab is the Frame Gen block\""
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "a folded block takes no room ("
+    },
+    {
+     "file": "tests/js/push_shell_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "doubles, empties and what is no block are dropped"
+    },
+    {
+     "file": "src/ui/bridge/Preferences.cpp",
+     "contains": "static const QStringList blocks{\"quality\", \"fg\", \"color\", \"audio\", \"display\"};"
+    }
+   ]
+  },
+  {
+   "id": "F62",
+   "what": "A capture card connected from the new home page plays there; Professional mode is where it goes in Legacy, in a window too narrow for the three panes, with full screen on connecting, and for whoever chose it",
+   "guards": [
+    {
+     "file": "tests/js/push_shell_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "full screen on connecting goes full screen in Professional mode, as before"
+    },
+    {
+     "file": "tests/js/push_shell_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "Legacy has no picture on its home page: Professional mode, as always"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "function test_professional_mode_on_connecting_is_a_choice_of_the_new_design()"
+    },
+    {
+     "file": "qml/Veyra/Main.qml",
+     "contains": "if (p === \"afterconnect\") {"
+    },
+    {
+     "file": "src/ui/bridge/Capture.cpp",
+     "contains": "screen ? QStringLiteral(\"min\") : QStringLiteral(\"afterconnect\")"
+    },
+    {
+     "file": "tests/js/push_shell_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "a picture playing on the new home page: full screen is the picture"
+    }
+   ],
+   "needs_hardware": "A capture card connected while the home page is shown: the engine opening with the picture's place on that page. No capture card exists in CI."
+  },
+  {
+   "id": "F63",
+   "what": "The frame generation motion source row is on screen for every method; for the methods that work out motion themselves it is greyed out and says why",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "function test_motion_source_row_stays_and_says_when_it_does_not_apply()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "own + \": the row is still there\""
+    },
+    {
+     "file": "include/veyra/engine/EnhancementSettings.h",
+     "contains": "backend!=FrameGenerationBackend::Vfg&&backend!=FrameGenerationBackend::AmdFrc&&backend!=FrameGenerationBackend::PushFlow"
+    }
+   ]
+  },
+  {
+   "id": "F64",
+   "what": "Crosshair Hold (off unless switched on): a crosshair (strokes, a dot, a ring) that stands still in the middle of a moving picture is found, taken out of the frames NVIDIA VFG, AMD FRC, PushFlow, DLSS frame generation and FSR are given, and laid back over what they make (never ANR or XeSS); a picture without one is never marked, nor is scenery that stands still while something passes elsewhere in the zone, so its generated frames are what they are without the switch; with the switch off the methods are given the real frames themselves; the shaders decide every pixel as the rule in plain C++ does; the row and the log say what the engine says: whether the pass runs, and how many pixels it holds (never only that the switch is on).",
+   "guards": [
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": "a moving picture without an overlay: no pixel is ever marked"
+    },
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": ": the reticle is held after four counted frames"
+    },
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": "a dash of the world sliding along itself with the pan is never marked"
+    },
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": "a bar that stands still far from what moves is never marked"
+    },
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": "a dot 12 pixels across with an outline"
+    },
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": ": held like the strokes"
+    },
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": "Crosshair Hold is off unless switched on"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": ": the shaders mark every pixel as the rule in plain C++ does"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": ": the generated frame is composed as the rule composes it"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": ": a moving picture without an overlay is never marked, filled or composed"
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": ": a picture without a crosshair comes out as it does without Crosshair Hold, frame for frame ("
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "with Crosshair Hold the reticle is where it stands in every generated frame ("
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "function test_crosshair_hold_is_off_unless_switched_on()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "function test_crosshair_hold_has_its_switch_in_the_frame_generation_list()"
+    },
+    {
+     "file": "src/ui/bridge/Preferences.cpp",
+     "contains": "prefBool(\"pushCrosshairHold\", false)"
+    },
+    {
+     "file": "src/pipeline/EnhanceGraph.cpp",
+     "contains": "return overlay_?overlay_->input(parity):subtitles_?subtitles_->input(parity):videoFrame_[parity].Get();"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": ": a dot with an outline inside what moves is taken out whole, its inside with its outline"
+    },
+    {
+     "file": "tests/integration/PushGpuTests.cpp",
+     "ci": "veyra_push_gpu_tests",
+     "contains": ": the pass's own count of what it holds is the mask's, frame for frame ("
+    },
+    {
+     "file": "tests/integration/PushFlowGraphTests.cpp",
+     "ci": "veyra_push_flow_graph_tests",
+     "contains": "graph.crosshairHoldFrames() == Frames && graph.crosshairHoldPixels() > 0"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "a pass that runs and has found no crosshair says so"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "compare(row.hint, waiting, \"state \" + idle)"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_pro_panel",
+     "contains": "no pass in the engine: on, not running"
+    },
+    {
+     "file": "src/engine/EngineController.cpp",
+     "contains": "snapshot_.crosshairHoldPixels=int(graph->crosshairHoldPixels())"
+    },
+    {
+     "file": "include/veyra/engine/GraphDescription.h",
+     "contains": "!crosshairHoldMethod(FrameGenerationBackend::Anr)&&!crosshairHoldMethod(FrameGenerationBackend::XeSS)"
+    },
+    {
+     "file": "src/pipeline/EnhanceGraph.cpp",
+     "contains": "fe.hdr=hdr10Output();fe.backbuffer=colour;"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "for (const own of [\"vfg\", \"amdfrc\", \"pushflow\", \"dlss\", \"fsr3\", \"fsr4\"])"
+    }
+   ],
+   "needs_hardware": "A real card and a real game: the rule was found on frames of a real game and measured in plain C++, and the shaders and the graph were compared with it on the software renderer. What NVIDIA VFG makes of frames with the crosshair taken out has been seen by nobody."
+  },
+  {
+   "id": "F65",
+   "what": "The installer never harms the PushFPS that is installed: a test build (a version that is not a release's X.Y.Z) goes into its own folder with its own shortcuts and a copy of the settings, and its uninstall removes only itself; an install or update finishes when another program has the virtual camera's file loaded (the old file is moved aside and replaced), where it used to stop half-way with \"Copying files failed\"; a copy that does fail names the files and says the install is not complete.",
+   "guards": [
+    {
+     "file": "packaging/Install-PushFPS.ps1",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "$OwnFolder = $TestBuild -and -not $PSBoundParameters.ContainsKey('InstallDir')"
+    },
+    {
+     "file": "packaging/Install-PushFPS.ps1",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "[System.IO.File]::Move($dest, ($dest + '.replaced-'"
+    },
+    {
+     "file": "packaging/Install-PushFPS.ps1",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "/XD (Join-Path $source 'virtualcam')"
+    },
+    {
+     "file": "packaging/Install-PushFPS.ps1",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "so this install is NOT complete"
+    },
+    {
+     "file": ".github/workflows/build-windows.yml",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "throw 'a test build did not install into its own folder'"
+    },
+    {
+     "file": ".github/workflows/build-windows.yml",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "a test build changed the folder of the installed PushFPS"
+    },
+    {
+     "file": ".github/workflows/build-windows.yml",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "throw 'a test build''s uninstall removed the installed PushFPS'"
+    },
+    {
+     "file": ".github/workflows/build-windows.yml",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "throw 'the virtual camera file was not replaced while another program held it'"
+    },
+    {
+     "file": ".github/workflows/build-windows.yml",
+     "ci": "Install-PushFPS.ps1",
+     "contains": "was not installed\" }"
+    }
+   ],
+   "needs_hardware": ""
+  },
+  {
+   "id": "F66",
+   "what": "Live translation: a translated subtitle line stays to be read. The last translated line, with its original, is kept for a chosen time (0 to 5 s, 1.5 s unless chosen; 0 = gone with the original as before) after its original ended or the next one began, or until the next translation is there; a new source, a seek, a pause, closed captions and switching translation off keep nothing.",
+   "guards": [
+    {
+     "file": "tests/unit/PushCaptionHoldTests.cpp",
+     "ci": "veyra_push_caption_hold_tests",
+     "contains": "old pair shown, not the new original over the old translation"
+    },
+    {
+     "file": "tests/unit/PushCaptionHoldTests.cpp",
+     "ci": "veyra_push_caption_hold_tests",
+     "contains": "hold 0: gone with the original"
+    },
+    {
+     "file": "src/ui/LiveTranslation.cpp",
+     "ci": "veyra_qml_ui",
+     "contains": "if (!keepShown) hold_.drop();"
+    },
+    {
+     "file": "src/ui/bridge/Subtitles.cpp",
+     "ci": "veyra_qml_ui",
+     "contains": "liveTranslation_->shownTranslated()"
+    },
+    {
+     "file": "tests/qml/quick/tst_components.qml",
+     "ci": "tests/qml/quick",
+     "contains": "function test_liveTranslationHoldIsChosen()"
+    }
+   ]
+  },
+  {
+   "id": "F67",
+   "what": "The PushFlow half precision test can be started from the interface: with something playing its button stops the playback and starts the test once that has ended (it only said to stop playback first, and a paused source counted as playing). Check my setup offers FSR a cheaper motion estimate only while the graphics card is behind, never for a method that works its motion out itself, and puts back what was set on Undo.",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_pro_panel.qml",
+     "ci": "tst_push_",
+     "contains": "function test_half_precision_test_stops_playback_itself()"
+    },
+    {
+     "file": "qml/Veyra/ProPage.qml",
+     "ci": "tests/qml/quick",
+     "contains": "objectName: \"list-pushflow-half-stop-wait\""
+    },
+    {
+     "file": "tests/js/push_diagnose_test.js",
+     "ci": "tests/js",
+     "contains": "a card that keeps up is offered nothing"
+    },
+    {
+     "file": "tests/js/push_diagnose_test.js",
+     "ci": "tests/js",
+     "contains": "never for NVIDIA VFG, which works its motion out itself"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_diagnose.qml",
+     "ci": "tst_push_",
+     "contains": "function test_fsr_behind_is_offered_a_lighter_motion_estimate()"
+    }
+   ]
+  },
+  {
+   "id": "F68",
+   "what": "The interface files the Linux and macOS preview compiles straight from qml/Veyra read nothing from the bridge that the preview's own object does not answer (a new read works on Windows and is undefined in the preview, which only its own workflow builds).",
+   "guards": [
+    {
+     "file": "scripts/checks/portable_shared.py",
+     "ci": "portable_shared.py",
+     "contains": "which the preview's object (VeyraShim.h) does not have"
+    },
+    {
+     "file": "portable/app/CMakeLists.txt",
+     "ci": "portable_shared.py",
+     "contains": "set(pushfps_shared_names"
+    }
+   ]
+  },
+  {
+   "id": "F70",
+   "what": "PS5 pairing takes what people type and names the field to fix: the pairing number as the PS5 shows it (with its space), an account ID that is a PSN name answered as such and never completed to an ID, the first field that is wrong named top to bottom; the number stays in its field when pairing did not start; a first visit looks for the PS5 by itself; the status line stands first in the dialog.",
+   "guards": [
+    {
+     "file": "tests/unit/PushPairingInputTests.cpp",
+     "ci": "veyra_push_pairing_input_tests",
+     "contains": "pairing takes the number with the space"
+    },
+    {
+     "file": "tests/unit/PushPairingInputTests.cpp",
+     "ci": "veyra_push_pairing_input_tests",
+     "contains": "so eleven letters alone are never taken for one"
+    },
+    {
+     "file": "tests/unit/PushPairingInputTests.cpp",
+     "ci": "veyra_push_pairing_input_tests",
+     "contains": "everything wrong: the address is named first"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_ps5_pairing.qml",
+     "ci": "tst_push_ps5_pairing",
+     "contains": "test_the_number_stays_when_pairing_did_not_start"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_ps5_pairing.qml",
+     "ci": "tst_push_ps5_pairing",
+     "contains": "test_a_first_visit_looks_for_the_ps5"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_ps5_pairing.qml",
+     "ci": "tst_push_ps5_pairing",
+     "contains": "test_the_status_line_stands_first_and_is_shown"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_ps5_pairing.qml",
+     "ci": "tst_push_ps5_pairing",
+     "contains": "test_get_account_id_stands_out_until_an_id_is_there"
+    }
+   ],
+   "needs_hardware": "A PS5: that a pairing made with a number typed with its space is accepted by the console, and what the page Get Account ID opens shows."
+  },
+  {
+   "id": "F71",
+   "what": "With several controllers the one a button is first pressed on is read (a wheel or a virtual pad listed first no longer leaves the pad in the player's hands unread), one controller behaves exactly as before, follow mode is unchanged; a stream that plays with no controller on the PC says so once; what lies behind a dialog is not hovered.",
+   "guards": [
+    {
+     "file": "tests/unit/PushPairingInputTests.cpp",
+     "ci": "veyra_push_pairing_input_tests",
+     "contains": "the first button comes from another controller: that one is read"
+    },
+    {
+     "file": "tests/unit/PushPairingInputTests.cpp",
+     "ci": "veyra_push_pairing_input_tests",
+     "contains": "one press seen on two controllers switches once, not back and forth"
+    },
+    {
+     "file": "tests/unit/PushPairingInputTests.cpp",
+     "ci": "veyra_push_pairing_input_tests",
+     "contains": "follow mode: whoever presses is read, every time"
+    },
+    {
+     "file": "tests/unit/PushPairingInputTests.cpp",
+     "ci": "veyra_push_pairing_input_tests",
+     "contains": "after six seconds of playing without a controller"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_ps5_pairing.qml",
+     "ci": "tst_push_ps5_pairing",
+     "contains": "test_the_page_behind_the_dialog_is_not_hovered"
+    }
+   ],
+   "needs_hardware": "Two controllers on a PC with a console streaming: the reader itself (ControllerInput.cpp over SDL) is in no automated test; it was run over a stand-in for SDL before the build."
+  },
+  {
+   "id": "F72",
+   "what": "With the volume above 100 % a loud peak is turned down and keeps its shape (it was cut off flat, which is heard as crackling); nothing passes the ceiling; up to 100 % the samples pass bit for bit, and a boost that ends glides back without a step.",
+   "guards": [
+    {
+     "file": "tests/unit/PushBoostLimiterTests.cpp",
+     "ci": "veyra_push_boost_limiter_tests",
+     "contains": "turned down instead, under a thousandth is"
+    },
+    {
+     "file": "tests/unit/PushBoostLimiterTests.cpp",
+     "ci": "veyra_push_boost_limiter_tests",
+     "contains": "sound under the ceiling passes bit for bit"
+    },
+    {
+     "file": "tests/unit/PushBoostLimiterTests.cpp",
+     "ci": "veyra_push_boost_limiter_tests",
+     "contains": "a volume that was never above 100 % touches nothing at all"
+    },
+    {
+     "file": "tests/unit/PushBoostLimiterTests.cpp",
+     "ci": "veyra_push_boost_limiter_tests",
+     "contains": "right after the boost ends the sound is as loud as it was: no jump"
+    }
+   ],
+   "needs_hardware": "A sound device: the renderer's two calls (WasapiAudioSink.cpp copyPcm) are in no automated test, and nobody has listened to a game at 150 % or 300 % with it."
+  },
+  {
+   "id": "F73",
+   "what": "PS5 Account ID through Sony's own sign-in: no lookup website, the pasted address checked to be Sony's redirect, the code traded at Sony and never kept",
+   "guards": [
+    {
+     "file": "tests/unit/PushPsnSignInTests.cpp",
+     "ci": "veyra_push_psn_sign_in_tests",
+     "contains": "Another site's address"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_ps5_pairing.qml",
+     "ci": "tst_push_ps5_pairing",
+     "contains": "test_sign_in_with_playstation_fills_the_account_id"
+    }
+   ],
+   "needs_hardware": "a PS5 and a PSN account: the exchange with Sony has not been run"
+  },
+  {
+   "id": "F74",
+   "what": "PS5 Remote Play reconnects: a stream that was playing waits for the console to release its session (no retries inside the ~20 s window that end in error 2004); FFmpeg's warnings reach the log, rate-limited",
+   "guards": [
+    {
+     "file": "tests/unit/PushRetryWaitTests.cpp",
+     "ci": "veyra_push_retry_wait_tests",
+     "contains": "Never inside the window"
+    },
+    {
+     "file": "tests/unit/PushLogLimiterTests.cpp",
+     "ci": "veyra_push_log_limiter_tests",
+     "contains": "The same line 500 times"
+    }
+   ],
+   "needs_hardware": "a PS5 whose stream drops mid-session"
+  },
+  {
+   "id": "F75",
+   "what": "60 -> 30 in two modes: the one that waits for a new picture after a hitch (5, unchanged) and the original plain grid of 3.2.10 to 4.1.1 (6), decided exactly as that grid",
+   "guards": [
+    {
+     "file": "tests/unit/PushHalfRateTests.cpp",
+     "ci": "veyra_push_half_rate_tests",
+     "contains": "the original 60 -> 30 mode decides every stream exactly as the plain grid"
+    },
+    {
+     "file": "tests/qml/quick/tst_dedup_modes.qml",
+     "ci": "Get-ChildItem qml-tests -Filter 'tst_*.qml'",
+     "contains": "test_the_original_60_to_30_is_chosen_and_kept"
+    }
+   ],
+   "needs_hardware": "a capture card at 60 with a 30 FPS game"
+  },
+  {
+   "id": "F76",
+   "what": "Subtitle Hold: Crosshair Hold's rule in the subtitle band along the bottom (a rectangular zone), its own switch, off unless switched on; the crosshair's square zone unchanged",
+   "guards": [
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": "a line of text standing over a moving road is held"
+    },
+    {
+     "file": "tests/unit/PushOverlayTests.cpp",
+     "ci": "veyra_push_overlay_tests",
+     "contains": "the crosshair's zone is still its square"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_subtitle_hold_is_off_unless_switched_on"
+    }
+   ],
+   "needs_hardware": "a game with subtitles over fast motion, and the WARP comparison of the rectangular shaders in a Windows build"
+  },
+  {
+   "id": "F77",
+   "what": "AMD FreeSync detection: displays NVAPI does not answer are asked of the AMD driver (read only); FreeSync switched off or a mode without it never requests VRR, nothing is reported active, and NVIDIA's G-SYNC set-up is not offered for a FreeSync answer",
+   "guards": [
+    {
+     "file": "tests/unit/PushFreeSyncTests.cpp",
+     "ci": "veyra_push_free_sync_tests",
+     "contains": "a refused capability query is the answer: no FreeSync"
+    },
+    {
+     "file": "tests/unit/PushFreeSyncTests.cpp",
+     "ci": "veyra_push_free_sync_tests",
+     "contains": "FreeSync switched off in AMD Software is not on"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_gsync_row_is_not_offered_for_amd_freesync"
+    }
+   ],
+   "needs_hardware": "an AMD card with a FreeSync display (on and off in AMD Software)"
+  },
+  {
+   "id": "F78",
+   "what": "A chosen game profile and the current console's profile keep what is changed after they were chosen; what this PC cannot run right now and a target set by hand keep the profile's own value",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_a_chosen_profile_keeps_what_is_changed_afterwards"
+    }
+   ],
+   "needs_hardware": "none (a restart and an update with a profile chosen, on Windows)"
+  },
+  {
+   "id": "F79",
+   "what": "Latency: a frame generation pair's learned phase is kept through a gap in readings; Check my setup offers full screen for a composed picture, low latency, Frame Pacing Repair off and smooth frame pacing off on a slow screen without VRR, each with Undo",
+   "guards": [
+    {
+     "file": "tests/unit/PushPairPhaseTests.cpp",
+     "ci": "veyra_push_pair_phase_tests",
+     "contains": "was: the legacy delay"
+    },
+    {
+     "file": "tests/js/push_diagnose_test.js",
+     "ci": "tests/js/*_test.js",
+     "contains": "a picture the desktop composes is offered full screen"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_diagnose.qml",
+     "ci": "tst_push_diagnose",
+     "contains": "test_latency_is_checked_and_each_change_taken_back"
+    }
+   ],
+   "needs_hardware": "a capture card session measured before and after (PS5 latency test or a camera)"
+  },
+  {
+   "id": "F80",
+   "what": "Listing capture devices never waits for ever on one driver: each device's sound check is asked on its own thread and waited for at most 3 s, a device still waiting is not asked again, a late answer is used at the next list",
+   "guards": [
+    {
+     "file": "tests/unit/PushTimedProbeTests.cpp",
+     "ci": "veyra_push_timed_probe_tests",
+     "contains": "the whole list is bounded"
+    }
+   ],
+   "needs_hardware": "a PC with a capture card whose driver does not answer (the two-Elgato report, issue 1)"
+  },
+  {
+   "id": "F81",
+   "what": "AI picture enhancement whose files were left out at installation is installed afterwards with one button: the signed update path repeats the installed version with the installer's optional extras, never an older version, never offered as an update",
+   "guards": [
+    {
+     "file": "tests/unit/UpdateVerifyTests.cpp",
+     "ci": "veyra_update_verify_tests",
+     "contains": "extrasRepeatTheInstalledVersion"
+    },
+    {
+     "file": "tests/unit/UpdateVerifyTests.cpp",
+     "ci": "veyra_update_verify_tests",
+     "contains": "extrasNeverInstallAnOlderVersion"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_missing_enhancement_files_are_installed_with_one_button"
+    }
+   ],
+   "needs_hardware": "an installed PushFPS without the optional extras on an RTX card"
+  },
+  {
+   "id": "F82",
+   "what": "The frame quality test reads a capture frame's upload memory only through a streaming copy of the rows its luma grid reads (issue 15: byte reads of write-combined memory held the engine thread and the output fell to about 4 FPS)",
+   "guards": [
+    {
+     "file": "tests/unit/PushQualityTests.cpp",
+     "ci": "veyra_push_quality_tests",
+     "contains": "the copied rows are every row the grid reads"
+    },
+    {
+     "file": "tests/unit/PushQualityTests.cpp",
+     "ci": "veyra_push_quality_tests",
+     "contains": "the streaming copy copies exactly what it is given"
+    }
+   ],
+   "needs_hardware": "a capture card (YUY2 or NV12) and frame generation on, running the frame quality test"
+  },
+  {
+   "id": "F83",
+   "what": "PS5 Remote Play's automatic sound sync takes only the measured delay of the shown frame, starts sound once that delay has settled, and the PS5 video clock catches up with an index slower than its profile",
+   "guards": [
+    {
+     "file": "tests/remoteplay/CoreTests.cpp",
+     "ci": "veyra_remoteplay_core_tests",
+     "contains": "clock_follows_an_index_slower_than_the_profile"
+    },
+    {
+     "file": "tests/unit/PushRemoteSyncTests.cpp",
+     "ci": "veyra_push_remote_sync_tests",
+     "contains": "the delay counts as settled once five frames agree within 20 ms"
+    }
+   ],
+   "needs_hardware": "a PS5 with Remote Play"
+  },
+  {
+   "id": "F84",
+   "what": "Xbox Remote Play's picture size is a choice (automatic, 1080p, 1440p); automatic sends exactly the request PushFPS always sent",
+   "guards": [
+    {
+     "file": "tests/unit/PushStreamSizeTests.cpp",
+     "ci": "veyra_push_stream_size_tests",
+     "contains": "Automatic sends the header byte for byte"
+    }
+   ],
+   "needs_hardware": "an Xbox with remote play, on a network fast enough for 1440p"
+  },
+  {
+   "id": "F85",
+   "what": "PS5 Remote Play decoding: a packet the decoder never answered leaves no stamp behind, a full stamp list drops its oldest instead of failing, and the graphics card's decoder is given up only after two failures with no picture between them",
+   "guards": [
+    {
+     "file": "tests/unit/PushPacketStampsTests.cpp",
+     "ci": "veyra_push_packet_stamps_tests",
+     "contains": "an in-order stream leaves no stamp behind for packets that never came out"
+    },
+    {
+     "file": "tests/unit/PushPacketStampsTests.cpp",
+     "ci": "veyra_push_packet_stamps_tests",
+     "contains": "one damaged picture keeps the card's decoder"
+    }
+   ],
+   "needs_hardware": "a PS5 with Remote Play, a long session on a network that loses packets"
+  },
+  {
+   "id": "F86",
+   "what": "The record window shows a rate, upload preset or size chosen in Settings as the chosen option and keeps it",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_record.qml",
+     "ci": "tst_push_record",
+     "contains": "test_settings_own_rate_and_size_are_shown_as_chosen"
+    }
+   ],
+   "needs_hardware": "none"
+  },
+  {
+   "id": "F87",
+   "what": "Mouse and keyboard as a controller: presets, the mouse as the right stick, the merge with a real controller, the release key, off unless switched on",
+   "guards": [
+    {
+     "file": "tests/unit/PushKbmTests.cpp",
+     "ci": "veyra_push_kbm_tests",
+     "contains": "the right stick follows the mouse's speed"
+    },
+    {
+     "file": "tests/unit/PushKbmTests.cpp",
+     "ci": "veyra_push_kbm_tests",
+     "contains": "a controller stick pushed further wins over the keys"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_kbm.qml",
+     "ci": "tst_push_kbm",
+     "contains": "test_off_until_switched_on_with_gta_6_keys"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_mouse_and_keyboard_row_switches_and_opens_the_layout"
+    }
+   ],
+   "needs_hardware": "a PS5 or Xbox, and a mouse and keyboard"
+  },
+  {
+   "id": "F88",
+   "what": "PS5 voice chat: the PC microphone switch is the form's own setting, off in a view-only stream, and says whether the PS5 hears it",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_ps5_pairing.qml",
+     "ci": "tst_push_ps5_pairing",
+     "contains": "test_pc_microphone_switch_follows_the_form_and_view_only"
+    }
+   ],
+   "needs_hardware": "a PS5 and a microphone"
+  },
+  {
+   "id": "F89",
+   "what": "Mouse and keyboard say what is missing when nothing can take them (a capture card without PS5 controller control) and offer the fix; while captured the hidden cursor is held in the middle of the picture so a click never lands on the floating bar",
+   "guards": [
+    {
+     "file": "tests/unit/PushKbmTests.cpp",
+     "ci": "veyra_push_kbm_tests",
+     "contains": "a capture card alone: PS5 controller control is what is missing"
+    },
+    {
+     "file": "tests/unit/PushKbmTests.cpp",
+     "ci": "veyra_push_kbm_tests",
+     "contains": "the cursor is held on one pixel in the middle of the picture"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_kbm.qml",
+     "ci": "tst_push_kbm",
+     "contains": "test_a_capture_card_alone_says_what_is_missing_and_offers_the_fix"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "test_mouse_and_keyboard_say_what_is_missing_under_the_row"
+    }
+   ],
+   "needs_hardware": "a capture card and a PS5, a mouse and keyboard"
+  },
+  {
+   "id": "F90",
+   "what": "Discord status: off unless switched on; only while a console's picture plays, the game profile's name (unless switched off), the console as PushFPS names it and the frame rates go to the Discord app's local pipe, opened at identification level, with every byte written held by a test, Discord's answers read only for their event and code, updates paced to what Discord takes, and a pipe that misbehaves or never answers dropped without holding PushFPS",
+   "guards": [
+    {
+     "file": "tests/unit/PushDiscordPresenceTests.cpp",
+     "ci": "veyra_push_discord_presence_tests",
+     "contains": "Never for a video, a file, a window, the frame input or a still picture"
+    },
+    {
+     "file": "tests/unit/PushDiscordPresenceTests.cpp",
+     "ci": "veyra_push_discord_presence_tests",
+     "contains": "A user name cannot pose as the event"
+    },
+    {
+     "file": "tests/unit/PushDiscordPresenceTests.cpp",
+     "ci": "veyra_push_discord_presence_tests",
+     "contains": "never more than Discord takes"
+    },
+    {
+     "file": "tests/integration/PushDiscordClientTests.cpp",
+     "ci": "veyra_push_discord_client_tests",
+     "contains": "A program that holds the pipe and never answers does not hold PushFPS"
+    },
+    {
+     "file": "tests/integration/PushDiscordClientTests.cpp",
+     "ci": "veyra_push_discord_client_tests",
+     "contains": "Switched off: the line is cleared, then the pipe closes, quickly"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_discord.qml",
+     "ci": "tst_push_discord",
+     "contains": "test_off_until_switched_on_and_the_game_name_follows"
+    }
+   ],
+   "needs_hardware": "a PC with the Discord app and a second Discord account to look at the profile"
+  },
+  {
+   "id": "F91",
+   "what": "An Xbox stream keeps its controller timer, and with it the controller and mouse and keyboard: the timer never judges the bridge's copy of the engine's state before that copy has caught up with the stream it was started for, and stops within one poll after the stream ends, fails or another source opens",
+   "guards": [
+    {
+     "file": "tests/unit/PushStreamPadTests.cpp",
+     "ci": "veyra_push_stream_pad_tests",
+     "contains": "now the controller runs when every stream starts"
+    },
+    {
+     "file": "tests/unit/PushStreamPadTests.cpp",
+     "ci": "veyra_push_stream_pad_tests",
+     "contains": "W pressed while playing reaches the console in every stream"
+    },
+    {
+     "file": "src/ui/bridge/RemotePlay.cpp",
+     "contains": "remoteplay::xboxPadStops("
+    }
+   ],
+   "needs_hardware": "an Xbox console and a Microsoft account, played through PushFPS's Xbox streaming"
+  },
+  {
+   "id": "F93",
+   "what": "Lowest latency says what a window costs: while a picture plays in a window, the row's hint adds that Windows' desktop compositor makes each frame wait up to two more refreshes (2000 / the screen's rate, in ms) and that full screen avoids it; nothing is said in full screen or with nothing playing",
+   "guards": [
+    {
+     "file": "tests/qml/quick/tst_push_quick_setup.qml",
+     "ci": "tst_push_quick_setup",
+     "contains": "function test_lowest_latency_says_a_window_adds_a_refresh()"
+    },
+    {
+     "file": "qml/Veyra/PushQuickSetup.qml",
+     "contains": "readonly property string windowCompositionNote"
+    }
+   ],
+   "needs_hardware": "PresentMon on a real screen: Composed: Flip in a window, Independent Flip full screen"
+  },
+  {
+   "id": "F92",
+   "what": "The measurement clock (engine/PushMeasureClock.h, off unless switched on): PushFPS draws a 7-digit millisecond clock into its own frame, left of a test generator's clock on the same rows, so a phone video measures full-screen delay without a window on top; the digits read back with the phone reader's seven-segment rule",
+   "guards": [
+    {
+     "file": "tests/unit/PushMeasureClockTests.cpp",
+     "ci": "veyra_push_measure_clock_tests",
+     "contains": "digits read back at"
+    },
+    {
+     "file": "tests/unit/PushMeasureClockTests.cpp",
+     "ci": "veyra_push_measure_clock_tests",
+     "contains": "left of the captured clock, not touching it"
+    },
+    {
+     "file": "src/engine/VideoPresenter.cpp",
+     "contains": "if(pushMeasureClock()&&rc.right>0&&rc.bottom>0)drawMeasureClock("
+    },
+    {
+     "file": "src/ui/bridge/Preferences.cpp",
+     "contains": "engine::setPushMeasureClock(impl_->prefBool(\"pushMeasureClock\", false))"
+    }
+   ],
+   "needs_hardware": "a capture card fed by lowlat-probe gen, and a phone filming at 240 fps"
+  },
+  {
+   "id": "F96",
+   "what": "A game hitch (a pair of real frames further apart than the content interval) does not hold the learned pair phase high for the pairs after it: what the pair needs because of its own spacing is left out of the readings and of the kept phase, against the steady content interval, not the pair's own",
+   "guards": [
+    {
+     "file": "tests/unit/PushPairPhaseTests.cpp",
+     "ci": "veyra_push_pair_phase_tests",
+     "contains": "the old reading: about a second of pairs held higher"
+    },
+    {
+     "file": "tests/unit/PushPairPhaseTests.cpp",
+     "ci": "veyra_push_pair_phase_tests",
+     "contains": "two in a row are still not a new rate"
+    },
+    {
+     "file": "src/engine/EngineController.cpp",
+     "contains": "LivePairLatency::spacingExcess("
+    },
+    {
+     "file": "src/engine/EngineController.cpp",
+     "contains": "pairSteadyInterval.observe(liveInterval)"
+    }
+   ],
+   "needs_hardware": "a capture card with a console game that misses refreshes (or lowlat-probe gen --hitch-every)"
+  },
+  {
+   "id": "F97",
+   "what": "The Xbox report tells the console which buttons, triggers and sticks are in use (games that read input through GameInput ignore the rest), says the client has no touch points and declines touch layouts, so a controller and the mouse and keyboard reach Xbox games",
+   "guards": [
+    {
+     "file": "tests/unit/PushStreamPadTests.cpp",
+     "ci": "veyra_push_stream_pad_tests",
+     "contains": "W: the left stick is in use, nothing else"
+    },
+    {
+     "file": "tests/unit/PushStreamPadTests.cpp",
+     "ci": "veyra_push_stream_pad_tests",
+     "contains": "the client says it has no touch points"
+    },
+    {
+     "file": "include/veyra/xbox/Protocol.h",
+     "contains": "detail::put32(b, at + 14, gamepadPhysicality(p));"
+    },
+    {
+     "file": "src/xbox/WebRtcSession.cpp",
+     "contains": "/streaming/touchcontrols"
+    }
+   ],
+   "needs_hardware": "an Xbox console and a game that reads input through GameInput, played through PushFPS's Xbox streaming"
+  },
+  {
+   "id": "F98",
+   "what": "A USB capture card's sound keeps one clock epoch through its timestamp jitter (no click or gap at every jump), and a rejected Dolby or DTS carrier is never played as PCM",
+   "guards": [
+    {
+     "file": "tests/unit/PushWasapiClockTests.cpp",
+     "ci": "veyra_push_wasapi_clock_tests",
+     "contains": "now: one epoch for thirty minutes, the time never runs backwards"
+    },
+    {
+     "file": "src/source/AverMediaAudioCarrier.cpp",
+     "contains": "if(now<rejectedCarrierUntil_){result.route=Route::Withheld;return result;}"
+    }
+   ],
+   "needs_hardware": "a USB capture card whose sound goes through a WASAPI input, and a console set to a bitstream format"
+  },
+  {
+   "id": "F99",
+   "what": "The virtual camera's setup, run as an administrator, never loads a camera filter (it reads back its own machine registration), and copies refuse a file swapped for a link",
+   "guards": [
+    {
+     "file": "src/virtualcam/CameraSetup.cpp",
+     "contains": "registeredDeviceEntry(HKEY_LOCAL_MACHINE,false)"
+    },
+    {
+     "file": "src/virtualcam/CameraSetup.cpp",
+     "contains": "FILE_FLAG_OPEN_REPARSE_POINT"
+    }
+   ],
+   "needs_hardware": "a Windows PC where the camera is installed for every program"
+  },
+  {
+   "id": "F100",
+   "what": "The controller's own buttons can be put on other buttons (issue 47): off unless switched on, applied to every controller poll before the mouse and keyboard, never the PS button",
+   "guards": [
+    {
+     "file": "tests/unit/PushPadRemapTests.cpp",
+     "ci": "veyra_push_pad_remap_tests",
+     "contains": "switched off: the state passes bit for bit"
+    },
+    {
+     "file": "tests/unit/PushPadRemapTests.cpp",
+     "ci": "veyra_push_pad_remap_tests",
+     "contains": "the PS button can never be moved"
+    },
+    {
+     "file": "src/ui/QmlPlayerBridge_p.h",
+     "contains": "remoteplay::padremap::apply(padRemap, polled)"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_kbm.qml",
+     "ci": "tst_push_kbm",
+     "contains": "function test_controller_buttons_are_put_on_other_buttons"
+    }
+   ],
+   "needs_hardware": "a PS5 or Xbox played through PushFPS with a controller"
+  },
+  {
+   "id": "F101",
+   "what": "A capture card's DirectShow sound that never sends no longer stops the picture again and again: three attempts without a packet give up, a graph with no PCM session (receiver passthrough, an input that never connected) is never touched, a failed reconnect is not tried again",
+   "guards": [
+    {
+     "file": "tests/unit/PushAudioRecoveryTests.cpp",
+     "ci": "veyra_push_audio_recovery_tests",
+     "contains": "now: no session, the picture is never stopped"
+    },
+    {
+     "file": "tests/unit/PushAudioRecoveryTests.cpp",
+     "ci": "veyra_push_audio_recovery_tests",
+     "contains": "now: three attempts, then never again"
+    },
+    {
+     "file": "include/veyra/source/AudioInputRecovery.h",
+     "contains": "static constexpr unsigned kMaxAttempts=3;"
+    },
+    {
+     "file": "src/source/CaptureCardSource.cpp",
+     "contains": "if(!p.audioSession&&!p.vendorAudio){"
+    }
+   ],
+   "needs_hardware": "a capture card whose DirectShow sound input stalls, or HDMI passthrough to a receiver"
+  },
+  {
+   "id": "F102",
+   "what": "The Xbox stream announces its controller 500 ms after removing the old one, never in one add/remove/add burst",
+   "guards": [
+    {
+     "file": "tests/unit/PushPadRegistrationTests.cpp",
+     "ci": "veyra_push_pad_registration_tests",
+     "contains": "sent exactly once"
+    },
+    {
+     "file": "src/xbox/WebRtcSession.cpp",
+     "contains": "padRegistration_.removed(std::chrono::steady_clock::now());"
+    },
+    {
+     "file": "src/xbox/WebRtcSession.cpp",
+     "contains": "sendPadAddIfDue();   // a stream with no controller report still announces its pad"
+    }
+   ],
+   "needs_hardware": "an Xbox streamed through PushFPS with a controller or mouse and keyboard"
+  },
+  {
+   "id": "F103",
+   "what": "A Media Foundation encoder that publishes no sequence header at open (Intel Quick Sync) records and exports: the parameter sets come from the first keyframe, an IDR is a keyframe without the clean-point flag, a stream change sets the output type only",
+   "guards": [
+    {
+     "file": "tests/unit/PushAnnexBTests.cpp",
+     "ci": "veyra_push_annexb_tests",
+     "contains": "H.264: SPS and PPS in order, each behind 00 00 00 01"
+    },
+    {
+     "file": "src/sink/MfVideoEncoder.cpp",
+     "contains": "auto sets=annexb::parameterSets(data,length,hevc_);"
+    },
+    {
+     "file": "src/sink/MfVideoEncoder.cpp",
+     "contains": "if(!renegotiateOutput())return false;"
+    },
+    {
+     "file": "src/engine/LiveRecorder.cpp",
+     "contains": "(parameter sets come with the first keyframe)"
+    },
+    {
+     "file": "src/engine/VideoExportJob.cpp",
+     "contains": "if(!headerWritten&&!writeHeaderIfReady()){"
+    }
+   ],
+   "needs_hardware": "an Intel graphics card recording or exporting"
+  },
+  {
+   "id": "F104",
+   "what": "A window Windows refuses to capture on the engine's thread is tried once more on a single-threaded apartment",
+   "guards": [
+    {
+     "file": "src/source/ScreenCaptureSource.cpp",
+     "contains": "made=createCaptureItemOnSta(window,monitor,p.item);"
+    }
+   ],
+   "needs_hardware": "Windows with a window whose capture item is refused on a multithreaded apartment"
+  },
+  {
+   "id": "F105",
+   "what": "Native mode (4.7): PushFPS Native's files are read and written as PushFPS Native does (one shared list of games, each game's settings, keys PushFPS does not know kept), a game with an anti-cheat or Steam's VAC can never be installed into from the page, online play needs the player's word to play offline, and the package is pinned by SHA-256",
+   "guards": [
+    {
+     "file": "tests/unit/PushNativeFilesTests.cpp",
+     "ci": "veyra_push_native_files_tests",
+     "contains": "keys PushFPS does not know are kept"
+    },
+    {
+     "file": "tests/unit/PushNativeFilesTests.cpp",
+     "ci": "veyra_push_native_files_tests",
+     "contains": "a path with a line break is never written"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_native.qml",
+     "contains": "function test_a_game_with_valve_anti_cheat_is_never_installed()"
+    },
+    {
+     "file": "tests/qml/quick/tst_push_native.qml",
+     "contains": "function test_online_play_needs_the_word_to_play_offline()"
+    },
+    {
+     "file": "packaging/Install-PushFPS.ps1",
+     "contains": "if ((Get-FileSha256 $nativeZip) -ine $NativeSha256) {"
+    },
+    {
+     "file": "src/ui/PushNativeMode.cpp",
+     "contains": "--check"
+    }
+   ],
+   "needs_hardware": "a Windows PC with PushFPS installed by its installer, a real single-player game and a Steam library"
+  }
+ ]
+}

@@ -14,6 +14,18 @@ on:
         description: Branch whose latest successful build-windows run is used when no release is given
         default: main
         required: false
+      only:
+        description: Take only the screenshots whose name matches this regular expression (empty = all)
+        default: ''
+        required: false
+      run_id:
+        description: Use the package of this build-windows run, whatever its result (design work on a build whose tests still fail)
+        default: ''
+        required: false
+      qml_from:
+        description: Put the interface files (qml/) of this branch or commit over the installed build's (design work without a rebuild; the program itself stays that build's)
+        default: ''
+        required: false
 
 # contents: write only to push the images to the `screenshots` branch (replaced on every run).
 permissions:
@@ -31,7 +43,16 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.release_tag }}
       BUILD_BRANCH: ${{ inputs.branch || 'main' }}
+      ONLY: ${{ inputs.only }}
+      QML_FROM: ${{ inputs.qml_from }}
+      RUN_ID: ${{ inputs.run_id }}
     steps:
+      # Only for the test-pattern sender (tools/frame-input): the screenshots that show a playing picture.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/frame-input
+          path: repo
+
       - name: Screen resolution
         run: |
           try { Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Stop } catch { Write-Host "Set-DisplayResolution: $_" }
@@ -43,15 +64,30 @@ jobs:
           if ($env:RELEASE_TAG) {
             gh release download $env:RELEASE_TAG -R $env:GITHUB_REPOSITORY -p 'PushFPS-[0-9]*-win64.zip' -O pf.zip
           } else {
-            $run = gh run list -R $env:GITHUB_REPOSITORY -w build-windows -b $env:BUILD_BRANCH -s success -L 1 --json databaseId -q '.[0].databaseId'
+            $run = $env:RUN_ID
+            if (-not $run) { $run = gh run list -R $env:GITHUB_REPOSITORY -w build-windows -b $env:BUILD_BRANCH -s success -L 1 --json databaseId -q '.[0].databaseId' }
             if (-not $run) { throw "no successful build-windows run on $env:BUILD_BRANCH" }
-            Write-Host "Using build run $run ($env:BUILD_BRANCH)"
+            Write-Host "Using build run $run ($(if ($env:RUN_ID) { 'given' } else { $env:BUILD_BRANCH }))"
             gh run download $run -R $env:GITHUB_REPOSITORY -p 'PushFPS-*' -D art
             Move-Item (Get-ChildItem art -Recurse -Filter 'PushFPS-*-win64.zip' | Where-Object Name -notlike '*OBS*' | Select-Object -First 1).FullName pf.zip
           }
           Expand-Archive pf.zip -DestinationPath pf
           & .\pf\Install-PushFPS.ps1 -Gpu NVIDIA -InstallDir D:\pf -NoShortcuts -NoLaunch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The interface is loaded from disk next to the program, so another commit's qml/ can be laid over it.
+      # Only what the installed program already offers works behind it (a new preference needs a new build).
+      - name: Interface files of another commit (optional)
+        if: ${{ inputs.qml_from != '' }}
+        run: |
+          git init -q qmlsrc
+          git -C qmlsrc remote add origin "https://x-access-token:$($env:GH_TOKEN)@github.com/$($env:GITHUB_REPOSITORY).git"
+          git -C qmlsrc sparse-checkout set qml
+          git -C qmlsrc fetch -q --depth 1 origin $env:QML_FROM
+          if ($LASTEXITCODE -ne 0) { throw "could not fetch $env:QML_FROM" }
+          git -C qmlsrc checkout -q FETCH_HEAD
+          Copy-Item qmlsrc\qml\Veyra\* D:\pf\qml\Veyra -Recurse -Force
+          Write-Host "Interface files from $env:QML_FROM ($(git -C qmlsrc rev-parse --short HEAD)) laid over the installed build"
 
       - name: Take screenshots
         run: |
@@ -103,13 +139,13 @@ jobs:
             @{ name = '29-settings-anr';   args = @('--page', 'set', '--tab', 'comp') },
             @{ name = '30-settings-about'; args = @('--page', 'set', '--tab', 'about') },
             @{ name = '31-light-about';    args = @('--page', 'set', '--tab', 'about', '--theme', 'light') },
-            @{ name = '32-settings-recording'; args = @('--page', 'set', '--tab', 'play', '--scroll-to', 'set-recbitrate') },
-            @{ name = '33-recording-advanced'; args = @('--page', 'set', '--tab', 'play', '--scroll-to', 'set-recadvanced', '--pref', 'recordAdvanced=true', '--pref', 'recordRateControl=2') },
-            @{ name = '34-recording-advanced-light'; args = @('--page', 'set', '--tab', 'play', '--scroll-to', 'set-recadvanced', '--theme', 'light', '--pref', 'recordAdvanced=true') },
+            @{ name = '32-settings-recording'; args = @('--page', 'set', '--tab', 'rec', '--scroll-to', 'set-recbitrate') },
+            @{ name = '33-recording-advanced'; args = @('--page', 'set', '--tab', 'rec', '--scroll-to', 'set-recadvanced', '--pref', 'recordAdvanced=true', '--pref', 'recordRateControl=2') },
+            @{ name = '34-recording-advanced-light'; args = @('--page', 'set', '--tab', 'rec', '--scroll-to', 'set-recadvanced', '--theme', 'light', '--pref', 'recordAdvanced=true') },
             @{ name = '35-hud-protection'; args = @('--page', 'home', '--dialog', 'hud') },
             @{ name = '36-hud-protection-light'; args = @('--page', 'home', '--dialog', 'hud', '--theme', 'light') },
             @{ name = '37-hud-protection-de'; args = @('--page', 'home', '--dialog', 'hud', '--lang', 'de') },
-            @{ name = '38-recording-help'; args = @('--page', 'set', '--tab', 'play', '--scroll-to', 'set-recadvanced', '--pref', 'recordAdvanced=true', '--pref', 'recordRateControl=2', '--lang', 'en') },
+            @{ name = '38-recording-help'; args = @('--page', 'set', '--tab', 'rec', '--scroll-to', 'set-recadvanced', '--pref', 'recordAdvanced=true', '--pref', 'recordRateControl=2', '--lang', 'en') },
             @{ name = '39-ps5-streaming'; args = @('--page', 'home', '--dialog', 'ps5') },
             @{ name = '40-pc-streaming';  args = @('--page', 'home', '--dialog', 'moonlight') },
             @{ name = '41-xbox-streaming'; args = @('--page', 'home', '--dialog', 'xbox') },
@@ -141,19 +177,195 @@ jobs:
             @{ name = '68-quality-test'; args = @('--page', 'pro', '--dialog', 'qualitytest', '--lang', 'en', '--pref', 'pushSunset=false') },
             @{ name = '69-latency-test'; args = @('--page', 'live', '--dialog', 'latencytest', '--lang', 'en', '--pref', 'pushSunset=false') },
             @{ name = '70-frame-input'; args = @('--page', 'home', '--dialog', 'frameinput', '--lang', 'en', '--pref', 'pushSunset=false') },
-            @{ name = '71-about'; args = @('--page', 'set', '--tab', 'about', '--lang', 'en', '--pref', 'pushSunset=false') }
+            @{ name = '71-about'; args = @('--page', 'set', '--tab', 'about', '--lang', 'en', '--pref', 'pushSunset=false') },
+            # 3.2.2. A playing picture (the Frame Input test pattern, 16:9) in a cinema window held at 2.39:1
+            # (--aspect; without it the window follows the picture's shape and there are no bars to fill):
+            # ambient fill in the bars, and the same with plain bars. Then the fill row on the home page.
+            @{ name = '72-ambient-fill'; sender = $true; size = '1280x536'; args = @('frameinput:default', '--page', 'min', '--aspect', '2.39', '--pref', 'pushAmbientFill=true', '--pref', 'pushSunset=false') },
+            @{ name = '73-black-bars'; sender = $true; size = '1280x536'; args = @('frameinput:default', '--page', 'min', '--aspect', '2.39', '--pref', 'pushAmbientFill=false', '--pref', 'pushSunset=false') },
+            @{ name = '74-wide-screen-fill'; args = @('--page', 'home', '--scroll-to', 'pushfps-fill-row', '--lang', 'en', '--pref', 'pushAmbientFill=true', '--pref', 'pushSunset=false') },
+            # The crash notice: the note the crash handler would have left, written before the start.
+            @{ name = '75-crash-notice'; crash = $true; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '76-card-test'; args = @('--page', 'home', '--dialog', 'cardtest', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '77-settings-card-test'; args = @('--page', 'set', '--tab', 'about', '--scroll-to', 'set-cardtest', '--lang', 'en', '--pref', 'pushSunset=false') },
+            # Comparison clips (3.2.5): the Reveal layout with its sweep interval, and the clip quality of a split clip.
+            @{ name = '78-compare-reveal'; args = @('--page', 'home', '--dialog', 'compare', '--lang', 'en', '--pref', 'pushCompareLayout=3', '--pref', 'pushSunset=false') },
+            @{ name = '79-compare-split-quality'; args = @('--page', 'home', '--dialog', 'compare', '--lang', 'en', '--pref', 'pushCompareLayout=0', '--pref', 'pushCompareQuality=2160', '--pref', 'pushSunset=false') },
+            @{ name = '80-settings-performance-report'; args = @('--page', 'set', '--tab', 'about', '--scroll-to', 'set-perfreport', '--lang', 'en', '--pref', 'pushSunset=false') },
+            # Crop and resize of the console picture (3.2.6). 81: the test pattern with a fifth cut from the left and the right and a
+            # tenth from the top (the kept part centred, the rest black); 82: the same picture whole, to compare; 83: the editor;
+            # 84: the quick setup row. Look at the kept part's first and last columns and rows: they must show the picture and
+            # nothing else (an edge through a 2 x 2 pixel block once left stray pixels there).
+            @{ name = '81-crop-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--pref', 'pushCropOn=true', '--pref', 'pushCropL=200', '--pref', 'pushCropR=200', '--pref', 'pushCropT=100', '--pref', 'pushSunset=false') },
+            @{ name = '82-crop-off-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--pref', 'pushCropOn=false', '--pref', 'pushCropL=200', '--pref', 'pushCropR=200', '--pref', 'pushCropT=100', '--pref', 'pushSunset=false') },
+            # 85: a smaller picture moved off centre with odd shares cut, so all four edges of the kept part lie inside the window.
+            @{ name = '85-crop-small-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--pref', 'pushCropOn=true', '--pref', 'pushCropL=131', '--pref', 'pushCropT=73', '--pref', 'pushCropB=41', '--pref', 'pushCropZoom=77', '--pref', 'pushCropX=-83', '--pref', 'pushCropY=37', '--pref', 'pushSunset=false') },
+            # 86 / 87: the on-screen latency readout over a playing picture, in its corner and where a user dragged it to
+            # (the bottom right). The picture must show all round it: the video window is cut out under it wherever it sits.
+            @{ name = '86-latency-corner-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--lang', 'en', '--pref', 'pushLatencyOverlay=true', '--pref', 'pushSunset=false') },
+            @{ name = '87-latency-moved-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--lang', 'en', '--pref', 'pushLatencyOverlay=true', '--pref', 'pushLatencyX=1000', '--pref', 'pushLatencyY=1000', '--pref', 'pushSunset=false') },
+            # 88: the live split comparison over a playing picture. A white line between two dark edges must stand where
+            # the two sides meet, from the picture's top to its bottom.
+            @{ name = '88-compare-line-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--lang', 'en', '--compare', '0.4', '--pref', 'pushSunset=false') },
+            # PushFPS 4.0: the record dialog (PushRecordDialog), wide at the standard rate and tall, filled.
+            @{ name = '89-record-dialog'; args = @('--page', 'home', '--dialog', 'record', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '90-record-dialog-vertical'; args = @('--page', 'home', '--dialog', 'record', '--lang', 'en', '--pref', 'recordWidth=1080', '--pref', 'recordHeight=1920', '--pref', 'recordFit=1', '--pref', 'pushSunset=false') },
+            # PushFPS 4.1: the maximise button in the headers of Professional and Streaming mode, and the quick setup
+            # rows every card has now (the method where more than one is offered, the low latency switch).
+            @{ name = '91-pro-maximize'; args = @('--page', 'pro', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '92-studio-maximize'; args = @('--page', 'live', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '93-quick-method'; args = @('--page', 'home', '--scroll-to', 'pushfps-fg-backend-row', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '94-quick-low-latency'; args = @('--page', 'home', '--scroll-to', 'pushfps-low-latency-row', '--lang', 'en', '--pref', 'pushSunset=false') },
+            # 95: the comparison clip dialog names the console chosen in quick setup; 96: the enhancement's size row
+            # (shown where the enhancement can run, so on the runner it may be scrolled to and absent).
+            @{ name = '95-compare-console-name'; args = @('--page', 'home', '--dialog', 'compare', '--lang', 'en', '--pref', 'pushConsole=ps5pro', '--pref', 'pushSunset=false') },
+            @{ name = '96-quick-smooth-screen'; args = @('--page', 'home', '--scroll-to', 'pushfps-smooth-row', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '83-crop-editor'; args = @('--page', 'home', '--dialog', 'crop', '--lang', 'en', '--pref', 'pushCropOn=true', '--pref', 'pushCropT=119', '--pref', 'pushCropB=119', '--pref', 'pushSunset=false') },
+            @{ name = '84-crop-quick-setup'; args = @('--page', 'home', '--scroll-to', 'pushfps-crop-row', '--lang', 'en', '--pref', 'pushCropOn=true', '--pref', 'pushCropT=119', '--pref', 'pushCropB=119', '--pref', 'pushSunset=false') },
+            # The interface in sections, the three pages the quick setup stands in, and the colours (after 4.1).
+            @{ name = '97-home-sections'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false', '--scroll-to', 'pushfps-tools-row') },
+            @{ name = '98-home-sections-picture'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false', '--scroll-to', 'pushfps-enhance-row') },
+            @{ name = '99-pro-sections'; args = @('--page', 'pro', '--tab', 'fg', '--lang', 'en') },
+            @{ name = '100-streaming-sections'; args = @('--page', 'live', '--lang', 'en') },
+            @{ name = '101-appearance'; args = @('--page', 'set', '--lang', 'en') },
+            @{ name = '102-midnight-home'; args = @('--page', 'home', '--lang', 'en', '--theme', 'midnight', '--pref', 'pushSunset=false', '--dock-pinned') },
+            @{ name = '103-plum-pro'; args = @('--page', 'pro', '--tab', 'fg', '--lang', 'en', '--theme', 'plum') },
+            @{ name = '104-forest-settings'; args = @('--page', 'set', '--lang', 'en', '--theme', 'forest') },
+            @{ name = '105-midnight-ice'; args = @('--page', 'home', '--lang', 'en', '--theme', 'midnight', '--pref', 'accent=ice', '--pref', 'pushSunset=false', '--dock-pinned') },
+            @{ name = '106-light-rose-settings'; args = @('--page', 'set', '--lang', 'en', '--theme', 'light', '--pref', 'accent=rose') },
+            @{ name = '107-capture-help'; args = @('--page', 'home', '--dialog', 'capture', '--lang', 'en') },
+            @{ name = '108-settings-recording-page'; args = @('--page', 'set', '--tab', 'rec', '--lang', 'en') },
+            @{ name = '109-settings-playback-page'; args = @('--page', 'set', '--tab', 'play', '--lang', 'en') },
+            # 4.1's later parts: Check my setup (with nothing playing, and over the playing test pattern), the six
+            # tool tiles, the high-contrast look, the record dialog with the vertical copy, local control's group,
+            # and the readout in its largest size over a playing picture.
+            @{ name = '110-check-my-setup-idle'; args = @('--page', 'home', '--dialog', 'diagnose', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '111-check-my-setup-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--dialog', 'diagnose', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '112-home-tools'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false', '--scroll-to', 'pushfps-tools-row') },
+            @{ name = '113-contrast-home'; args = @('--page', 'home', '--lang', 'en', '--theme', 'contrast', '--pref', 'pushSunset=false', '--dock-pinned') },
+            @{ name = '114-contrast-settings'; args = @('--page', 'set', '--lang', 'en', '--theme', 'contrast') },
+            @{ name = '115-contrast-pro'; args = @('--page', 'pro', '--tab', 'fg', '--lang', 'en', '--theme', 'contrast') },
+            @{ name = '116-record-vertical-copy'; args = @('--page', 'home', '--dialog', 'record', '--lang', 'en', '--pref', 'pushRecordVerticalCopy=true') },
+            @{ name = '117-settings-local-control'; args = @('--page', 'set', '--tab', 'rec', '--lang', 'en', '--scroll-to', 'set-control-group') },
+            @{ name = '118-readout-largest-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--lang', 'en', '--pref', 'pushLatencyOverlay=true', '--pref', 'pushLatencySize=2', '--pref', 'pushSunset=false') },
+            @{ name = '119-settings-playback-scaling'; args = @('--page', 'set', '--tab', 'play', '--lang', 'en', '--scroll-to', 'set-sharp-scaling-row') },
+            # Read the text on the picture: with nothing playing, and reading the test pattern (what it says
+            # depends on whether the runner has a recognition language).
+            @{ name = '120-read-text-idle'; args = @('--page', 'home', '--dialog', 'readtext', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '121-read-text-playing'; sender = $true; size = '1280x720'; args = @('frameinput:default', '--page', 'min', '--dialog', 'readtext', '--lang', 'en', '--pref', 'pushSunset=false') },
+            @{ name = '122-settings-read-text'; args = @('--page', 'set', '--tab', 'play', '--lang', 'en', '--scroll-to', 'set-readtext') },
+            # 4.2: the quick tour (a step held with --tour), a comparison clip's picture quality, recordings in
+            # parts, and the interface in Korean.
+            @{ name = '123-tour-welcome'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false', '--tour', '0') },
+            @{ name = '124-tour-capture-button'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false', '--tour', '1') },
+            @{ name = '125-tour-capture-format'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false', '--tour', '5') },
+            @{ name = '126-tour-console'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false', '--tour', '8') },
+            @{ name = '127-tour-target'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSunset=false', '--tour', '9') },
+            @{ name = '128-compare-picture-quality'; args = @('--page', 'home', '--dialog', 'compare', '--lang', 'en', '--pref', 'pushCompareLayout=3', '--pref', 'pushCompareQuality=2160', '--pref', 'pushComparePicture=2', '--pref', 'pushSunset=false') },
+            @{ name = '129-settings-split-files'; args = @('--page', 'set', '--tab', 'rec', '--lang', 'en', '--scroll-to', 'set-recsplit') },
+            @{ name = '130-korean-home'; args = @('--page', 'home', '--lang', 'ko', '--pref', 'pushSunset=false', '--dock-pinned') },
+            @{ name = '131-korean-settings'; args = @('--page', 'set', '--lang', 'ko') },
+            @{ name = '132-korean-tour'; args = @('--page', 'home', '--lang', 'ko', '--pref', 'pushSunset=false', '--tour', '8') },
+            @{ name = '133-korean-pro'; args = @('--page', 'pro', '--tab', 'fg', '--lang', 'ko') },
+            # 4.2.1: upscale to my screen in quick setup, and Professional mode with the quick setup as two cards
+            # (the Picture section in the Quality tab, the rest in the Frame Gen tab).
+            @{ name = '134-upscale-row'; args = @('--page', 'home', '--lang', 'en', '--scroll-to', 'pushfps-upscale-row') },
+            @{ name = '135-pro-quality-picture'; args = @('--page', 'pro', '--tab', 'quality', '--lang', 'en') },
+            @{ name = '136-pro-frame-gen-rest'; args = @('--page', 'pro', '--tab', 'fg', '--lang', 'en') },
+            # The redesign (after 4.2.1): the new design is the default; Legacy is --pref pushDesign=legacy.
+            @{ name = '140-design-home'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en') },
+            @{ name = '141-design-home-light'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en', '--theme', 'light') },
+            @{ name = '142-design-home-playing'; sender = $true; size = '1600x900'; args = @('frameinput:default', '--page', 'home', '--tab', 'home-preview', '--lang', 'en') },
+            @{ name = '143-design-pro'; size = '1600x900'; args = @('--page', 'pro', '--lang', 'en') },
+            @{ name = '144-design-pro-playing'; sender = $true; size = '1600x900'; args = @('frameinput:default', '--page', 'pro', '--lang', 'en') },
+            @{ name = '145-design-studio'; size = '1600x900'; args = @('--page', 'live', '--lang', 'en') },
+            @{ name = '146-design-watch'; size = '1600x900'; args = @('--page', 'watch', '--lang', 'en') },
+            @{ name = '147-design-export'; size = '1600x900'; args = @('--page', 'exp', '--lang', 'en') },
+            @{ name = '148-design-settings'; size = '1600x900'; args = @('--page', 'set', '--tab', 'look', '--lang', 'en') },
+            @{ name = '149-design-appearance'; size = '1600x900'; args = @('--page', 'home', '--dialog', 'appearance', '--lang', 'en') },
+            @{ name = '150-design-home-1280'; size = '1280x720'; args = @('--page', 'home', '--lang', 'en') },
+            @{ name = '151-design-home-narrow'; size = '860x720'; args = @('--page', 'home', '--lang', 'en') },
+            @{ name = '152-design-intro'; size = '1600x900'; args = @('--page', 'home', '--intro-at', '1250') },
+            @{ name = '153-design-home-black'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en', '--theme', 'black') },
+            @{ name = '154-design-legacy-home'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushDesign=legacy') },
+            @{ name = '155-design-legacy-pro'; size = '1600x900'; args = @('--page', 'pro', '--lang', 'en', '--pref', 'pushDesign=legacy') },
+            @{ name = '156-design-home-de'; size = '1280x720'; args = @('--page', 'home', '--lang', 'de') },
+            @{ name = '157-design-home-ko'; size = '1600x900'; args = @('--page', 'home', '--lang', 'ko') },
+            @{ name = '158-design-pro-quality'; size = '1600x900'; args = @('--page', 'pro', '--tab', 'quality', '--lang', 'en') },
+            @{ name = '159-design-legacy-appearance'; size = '1600x900'; args = @('--page', 'home', '--dialog', 'appearance', '--lang', 'en', '--pref', 'pushDesign=legacy') },
+            # 4.3.1: the sides folded with the title bar's buttons, Professional mode's categories folded, and
+            # the row for landing in Professional mode when a capture card connects.
+            @{ name = '160-sides-home-hidden'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSideCollapsed=true') },
+            @{ name = '161-sides-nav-folded'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushNavCollapsed=true') },
+            @{ name = '162-pro-categories-folded'; size = '1600x900'; args = @('--page', 'pro', '--lang', 'en', '--pref', 'pushProFolded=quality,fg,audio') },
+            @{ name = '163-pro-side-hidden'; size = '1600x900'; args = @('--page', 'pro', '--lang', 'en', '--pref', 'pushSideCollapsed=true') },
+            @{ name = '164-home-connecting'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en', '--scroll-to', 'pushfps-connect-pro-row') },
+            @{ name = '165-crosshair-hold'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en', '--scroll-to', 'pushfps-crosshair-row') },
+            @{ name = '166-crosshair-hold-on'; size = '1600x900'; args = @('--page', 'home', '--lang', 'en', '--scroll-to', 'pushfps-crosshair-row', '--pref', 'pushCrosshairHold=true') },
+            @{ name = '167-crosshair-hold-legacy'; args = @('--page', 'home', '--lang', 'en', '--scroll-to', 'pushfps-crosshair-row', '--pref', 'pushDesign=legacy', '--pref', 'pushSunset=false') },
+            @{ name = '168-crosshair-hold-pro'; size = '1600x900'; args = @('--page', 'pro', '--lang', 'en', '--scroll-to', 'list-fg-crosshair-row', '--pref', 'pushCrosshairHold=true') },
+            # The README's and the website's pictures (assets/screenshots/<name>.png, website/assets/shots): the
+            # new design in English, 1440 x 900 as they always were. On the home page the three sections whose
+            # rows read "Requires an NVIDIA RTX GPU" on this runner (it has no graphics card) are folded: that
+            # line is the runner's, not what a reader's PC says.
+            @{ name = 'R-00-warmup'; size = '1440x900'; args = @('--page', 'home', '--lang', 'en') },
+            @{ name = 'R-home'; size = '1440x900'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-appearance-light'; size = '1440x900'; args = @('--page', 'home', '--lang', 'en', '--theme', 'light', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-appearance-black'; size = '1440x900'; args = @('--page', 'home', '--lang', 'en', '--theme', 'black', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-frame-generation'; size = '1440x900'; args = @('--page', 'pro', '--tab', 'fg', '--lang', 'en') },
+            @{ name = 'R-picture'; size = '1440x900'; args = @('--page', 'pro', '--tab', 'quality', '--lang', 'en') },
+            @{ name = 'R-capture-card'; size = '1440x900'; args = @('--page', 'home', '--dialog', 'capture', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-settings'; size = '1440x900'; args = @('--page', 'set', '--lang', 'en') },
+            @{ name = 'R-picture-sound'; size = '1440x900'; args = @('--page', 'home', '--tab', 'tuning', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-optimize'; size = '1440x900'; args = @('--page', 'home', '--dialog', 'optimize', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-game-presets'; size = '1440x900'; args = @('--page', 'home', '--dialog', 'games', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-anr'; size = '1440x900'; args = @('--page', 'set', '--tab', 'comp', '--lang', 'en') },
+            @{ name = 'R-hud-protection'; size = '1440x900'; args = @('--page', 'home', '--dialog', 'hud', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-ps5-streaming'; size = '1440x900'; args = @('--page', 'home', '--dialog', 'ps5', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-pc-streaming'; size = '1440x900'; args = @('--page', 'home', '--dialog', 'moonlight', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-recording-advanced'; size = '1440x900'; args = @('--page', 'set', '--tab', 'rec', '--scroll-to', 'set-recadvanced', '--lang', 'en', '--pref', 'recordAdvanced=true', '--pref', 'recordRateControl=2') },
+            @{ name = 'R-pro-all'; size = '1440x900'; args = @('--page', 'pro', '--lang', 'en') },
+            @{ name = 'R-appearance'; size = '1440x900'; args = @('--page', 'home', '--dialog', 'appearance', '--lang', 'en', '--pref', 'pushQuickFolded=fg,picture,hud') },
+            @{ name = 'R-legacy'; size = '1440x900'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushDesign=legacy', '--pref', 'pushSunset=false') },
+            @{ name = 'R-sides-folded'; size = '1440x900'; args = @('--page', 'home', '--lang', 'en', '--pref', 'pushSideCollapsed=true', '--pref', 'pushNavCollapsed=true') },
+            @{ name = 'R-pro-folded'; size = '1440x900'; args = @('--page', 'pro', '--lang', 'en', '--pref', 'pushProFolded=quality,fg,audio') }
           )
+          if ($env:ONLY) { $list = @($list | Where-Object { $_.name -match $env:ONLY }); Write-Host "Only: $($list.name -join ', ')" }
           foreach ($s in $list) {
             $data = "D:\pfdata\$($s.name)"
             $size = if ($s.size) { $s.size } else { "${w}x${h}" }
             $a = $s.args + @('--size', $size, '--data-dir', $data, '--reduced-motion', '--no-update-check')
+            $sender = $null
+            if ($s.sender) {
+              $sender = Start-Process python -ArgumentList @('repo\tools\frame-input\send_test_pattern.py', '--width', '1280', '--height', '720', '--fps', '30') -PassThru -WindowStyle Hidden
+              Start-Sleep -Seconds 3
+            }
+            if ($s.crash) {
+              # pushfps-last-failure.txt as apps/veyra-qml/main.cpp writes it (UTF-16), and the session note beside it.
+              New-Item -ItemType Directory -Force D:\pf\logs | Out-Null
+              $note = "crash onnxruntime.dll`n`ncode=0xC0000005 offset=0x11B640 dump=pushfps-crash-20261118-211405-1234.dmp time=2026-11-18 21:14`n"
+              [System.IO.File]::WriteAllBytes('D:\pf\logs\pushfps-last-failure.txt', [System.Text.Encoding]::Unicode.GetBytes($note))
+              [System.IO.File]::WriteAllText('D:\pf\logs\pushfps-last-session.txt', 'source=xbox size=1920x1080 fg=pushflow_3X_fast nr=1 sr=0 hdr=0')
+            }
             $p = Start-Process D:\pf\PushFPS.exe -ArgumentList $a -PassThru
-            Start-Sleep -Seconds 14
+            Start-Sleep -Seconds $(if ($s.sender) { 20 } else { 14 })
             $p.Refresh()
             $hwnd = $p.MainWindowHandle
-            if ($p.HasExited -or $hwnd -eq [IntPtr]::Zero) { Write-Host "::warning::$($s.name): no window"; if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }; continue }
-            [W]::SetForegroundWindow($hwnd) | Out-Null; Start-Sleep -Milliseconds 800
+            if ($p.HasExited -or $hwnd -eq [IntPtr]::Zero) {
+              Write-Host "::warning::$($s.name): no window"
+              # Why: whether the program is gone, the failure note its crash handler leaves, and what its log last said.
+              Write-Host "exited=$($p.HasExited) code=$(if ($p.HasExited) { '0x{0:X8}' -f $p.ExitCode } else { 'still running' })"
+              if (Test-Path D:\pf\logs\pushfps-last-failure.txt) { Get-Content D:\pf\logs\pushfps-last-failure.txt -Encoding Unicode | Out-Host }
+              Get-ChildItem D:\pf\logs -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Tail 45 | Out-Host
+              if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+              if ($sender -and -not $sender.HasExited) { Stop-Process -Id $sender.Id -Force }
+              continue
+            }
             $r = New-Object W+RECT; [W]::GetWindowRect($hwnd, [ref]$r) | Out-Null
+            # The pointer rests in the window's bottom left corner, where nothing reacts to it: wherever the
+            # runner left it, a tooltip or a hover edge would be in the picture.
+            try { [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(($r.L + 3), ($r.B - 4)) } catch { Write-Host "pointer: $_" }
+            [W]::SetForegroundWindow($hwnd) | Out-Null; Start-Sleep -Milliseconds 800
             $bw = $r.R - $r.L; $bh = $r.B - $r.T
             $bmp = New-Object System.Drawing.Bitmap $bw, $bh
             $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -162,6 +374,7 @@ jobs:
             $g.Dispose(); $bmp.Dispose()
             Write-Host "$($s.name): ${bw}x${bh}"
             Stop-Process -Id $p.Id -Force
+            if ($sender -and -not $sender.HasExited) { Stop-Process -Id $sender.Id -Force }
             Start-Sleep -Seconds 2
           }
           Get-ChildItem shots | Format-Table Name, Length
@@ -175,12 +388,15 @@ jobs:
           else { 'No QML errors or warnings in any screenshot run.' | Set-Content shots\qml-report.txt; Write-Host 'No QML errors or warnings.' }
 
       - name: Publish to the screenshots branch
+        # The full set replaces the `screenshots` branch. A subset (input "only") is for looking at: it goes
+        # to `screenshots-preview`, so it never replaces the full set.
         run: |
+          $branch = if ($env:ONLY) { 'screenshots-preview' } else { 'screenshots' }
           Set-Location shots
-          git init -q -b screenshots
+          git init -q -b $branch
           git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com add *.png qml-report.txt
           git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -q -m "PushFPS screenshots"
-          git push -q --force "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git" screenshots
+          git push -q --force "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git" $branch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v4

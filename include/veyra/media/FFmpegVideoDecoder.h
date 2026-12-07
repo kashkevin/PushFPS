@@ -63,7 +63,7 @@ public:
     // that base when the codec context itself carries none.
     bool openSoftware(const AVCodecParameters* codecParameters,
         int streamTimeBaseNum = 0, int streamTimeBaseDen = 0, unsigned softwareThreads = 1,
-        bool lowLatency = false);
+        bool lowLatency = false, bool tolerateErrors = false);
 
     // D3D12VA hardware decode on the SHARED Veyra device (Playbook 13.2):
     // creates an AV_HWDEVICE_TYPE_D3D12VA context wrapping `device`/`queue`,
@@ -91,6 +91,14 @@ public:
     // software decoder to openD3D12VA/openD3D11VA. Streaming sources set this so
     // the hardware opens use the native "av1" decoder (the one with the hwaccels).
     void setPreferNativeAv1Hardware(bool prefer) { preferNativeAv1_ = prefer; }
+
+    // Custom (P7 fix): how many decoded frames the player may keep alive beyond
+    // what libavcodec reserves for the codec itself (AVCodecContext.extra_hw_frames).
+    // The hardware frames context is created lazily on the first decoded frame, so
+    // this is still effective after a hardware open and before any output. A
+    // d3d11va decoder allocates a FIXED array of surfaces, so retaining more
+    // frames than this headroom allows makes the next decode fail with ENOMEM.
+    void setExtraHardwareFrames(int frames);
 
     bool opened() const { return context_ != nullptr; }
     int width() const;
@@ -173,7 +181,13 @@ private:
     int frameTimeBaseDen_ = 0;
     DecoderStats stats_{};
     bool hwAccelActive_ = false;
-    bool preferNativeAv1_ = false;
+    // PushFPS 4.0: on by default. Only the two hardware opens read it; the software open still takes
+    // libdav1d. With it off an AV1 file was "opened in hardware" with libdav1d, which has no hardware
+    // path: the first picture came back as a software frame, that counted as a decoder error, and the
+    // file was reopened in software, so AV1 was always decoded on the processor. A card or driver
+    // that cannot decode AV1 takes the same road as before: the first picture fails and the software
+    // decoder takes over.
+    bool preferNativeAv1_ = true;
     HardwareDecodeKind hwAccelKind_ = HardwareDecodeKind::None;
     int lastFrameFormat_ = -1;
     uint64_t gpuQueueWaitCount_ = 0;

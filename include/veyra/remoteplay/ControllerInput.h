@@ -1,5 +1,7 @@
 #pragma once
 #include "Types.h"
+#include "TriggerFilter.h"
+#include "PushPadChoice.h"
 #include <deque>
 #include <string>
 #include <vector>
@@ -14,7 +16,8 @@ public:
     void stop(); // also turns follow mode off
     // 谁按键就用谁 (PS5 手柄控制): every pad is opened and the one whose button went
     // down last is the one read, so a streaming tool's virtual pad that appears
-    // after a local pad still works. Off (default): the first pad found.
+    // after a local pad still works. Off (default): the first pad found, and until a
+    // button was pressed on it, the pad a button is pressed on (PushFPS: PushPadChoice.h).
     void setFollowLastPressed(bool on);
     ControllerState poll(bool focused);
     void feedback(ControllerFeedback,bool focused);
@@ -26,20 +29,25 @@ public:
 private:
     void activate(SDL_Gamepad*);
     void deactivate();
+    void applyLights();
     bool opened(uint32_t id)const;
     SDL_Gamepad* gamepad_=nullptr;
-    std::vector<SDL_Gamepad*> others_; // follow mode: open, not read
+    std::vector<SDL_Gamepad*> others_; // open, not read: follow mode, or nothing pressed yet on the pad read
     bool follow_=false;
+    PadChoice choice_; // PushFPS: which pad is read when there are several
     bool initialized_=false;
     HostTime enumerateAt_=0;uint32_t preferredDevice_=0;
     std::array<int8_t,2> touchIds_{-1,-1};uint8_t nextTouchId_=0;
     bool gyro_=false,accel_=false,effectsActive_=false,audioInitialized_=false,hapticAttempted_=false;
     SDL_AudioStream* hapticStream_=nullptr;
+    // Console-set light bar and player indicator: kept while unfocused, applied to the read pad.
+    std::array<uint8_t,3> ledColor_{};uint8_t player_=0;bool haveLed_=false,havePlayer_=false,lightsDirty_=false;
     std::array<ControllerState::Touch,2> touchState_{};
     std::deque<std::array<ControllerState::Touch,2>> touchQueue_;
     std::array<float,3> gyroBias_{},biasSum_{},sensorGyro_{},sensorAccel_{0,1,0};
     unsigned calibrationSamples_=0;bool calibrating_=false,haveGyro_=false,haveAccel_=false;
     HostTime calibrationStart_=0;uint64_t sensorStamp_=0;
+    TriggerFilter triggerFilter_;
 
 
 };

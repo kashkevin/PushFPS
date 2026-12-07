@@ -44,6 +44,7 @@
         <li><a href="#features">Features</a></li>
         <li><a href="#requirements">Requirements</a></li>
         <li><a href="#guide">Setup guide</a></li>
+        <li><a href="#remote-play">Remote Play</a></li>
         <li><a href="#faq">FAQ</a></li>
       </ul>
     </nav>
@@ -59,6 +60,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" /><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6" /></svg>
         </button>
       </div>
+      <a class="btn ghost small nav-discord" href="https://discord.gg/N88znNpSgC" rel="noopener">Discord</a>
       <a class="btn ghost small" href="https://github.com/DosukaSOL/PushFPS">GitHub</a>
       <a class="btn small" href="#download">Download</a>
     </div>
@@ -175,6 +177,17 @@
       </div>
     </div>
 
+    <div class="pushflow native-mode" id="native">
+      <picture class="pushflow-logo">
+        <img class="pf-dark" src="assets/pushfps-native-logo.webp" width="290" height="115" alt="PushFPS Native">
+        <img class="pf-light" src="assets/pushfps-native-logo-light.webp" width="290" height="115" alt="PushFPS Native">
+      </picture>
+      <div>
+        <h3>Native mode: your PC games too</h3>
+        <p>PushFPS Native is the family's tool for single-player PC games on Direct3D 11 and 12: frame generation (2&times;, 3&times;, 4&times;), Native HDR for SDR games, sharpening and a live menu you open in the game. Install it with PushFPS or later in Settings, and Native mode appears in the sidebar to set it up per game. Single-player games without anti-cheat only: it refuses games with an anti-cheat, and checks Steam games against Steam's own record. <a href="https://dosukasol.github.io/PushFPS-Native/">More about PushFPS Native</a></p>
+      </div>
+    </div>
+
     <div class="showcase">
       <div class="tabs" role="tablist" aria-label="Features" aria-orientation="vertical">
         <button role="tab" id="t-optimize" aria-controls="p-show" aria-selected="true" data-shot="optimize" data-alt="Optimise for my PC dialog with the test plan and results">
@@ -184,6 +197,10 @@
         <button role="tab" id="t-quick" aria-controls="p-show" aria-selected="false" data-shot="home" data-alt="PushFPS home screen with capture card, streaming sources and quick setup">
           <b>Quick setup</b>
           <span>Pick your console, the game's frame rate and the frame rate you want. Save it as a game profile and switch back in one click.</span>
+        </button>
+        <button role="tab" id="t-design" aria-controls="p-show" aria-selected="false" data-shot="appearance" data-alt="Appearance panel with the design, the themes and the accent colours over the home page">
+          <b>A design that makes room</b>
+          <span>The picture on the home page with quick setup beside it, every mode by name, and a Pro mode that lists all its settings in one place. Fold the navigation or the settings side away with one button each, fold the categories you don't use, and pick a theme and an accent colour. Prefer the look of 4.2? Legacy is one click away.</span>
         </button>
         <button role="tab" id="t-hud" aria-controls="p-show" aria-selected="false" data-shot="hud-protection" data-alt="HUD protection dialog with automatic detection and editable boxes">
           <b>HUD that stays sharp</b>
@@ -199,13 +216,13 @@
         </button>
         <button role="tab" id="t-compare" aria-controls="p-show" aria-selected="false" data-shot="frame-generation" data-alt="Professional mode with the quick setup tool cards">
           <b>Before/after clips</b>
-          <span>Record 10 to 60 seconds of the raw console picture next to PushFPS: split screen, side by side, or vertical 9:16 for TikTok, Shorts and Reels. Both sides are labelled with their frame rate. Share it to Discord in one click.</span>
+          <span>Record a clip of the raw console picture against PushFPS, from 10 seconds to as long as you like: split screen, side by side, vertical 9:16 for TikTok, Shorts and Reels, or Reveal, where a line sweeps across the full picture and uncovers PushFPS. Both sides are labelled with their frame rate. Choose the picture quality, up to near lossless; split and reveal clips record at up to 4K. Share it to Discord in one click.</span>
         </button>
         <button role="tab" id="t-anr" aria-controls="p-show" aria-selected="false" data-shot="anr" data-alt="Settings page with the ANR install card">
           <b>ANR by Apex Compute</b>
           <span>AI frame generation that also supports older cards (GTX 16 and newer, Radeon RX 5000 and newer, Intel Arc). Download it from Apex, install it in one click.</span>
         </button>
-        <button role="tab" id="t-picture" aria-controls="p-show" aria-selected="false" data-shot="picture-sound" data-alt="Picture and sound panel with styles and sound profiles">
+        <button role="tab" id="t-picture" aria-controls="p-show" aria-selected="false" data-shot="home" data-alt="Home screen with the picture and sound panel under the picture">
           <b>Picture and sound</b>
           <span>Picture styles, gamma and sharpness, plus sound profiles: bass boost, footsteps, night mode, cinema and a five-band EQ.</span>
         </button>
@@ -219,8 +236,13 @@
     </div>
 
     <ul class="more">
+      <li><b>Check my setup</b><span>Looks at the running picture for a few seconds and says which setting costs you sharpness, smoothness or sound, each with the one change that answers it. Nothing changes until you press a button.</span></li>
+      <li><b>Read the text on the picture</b><span>One key takes a frame, Windows reads the text on it on your PC, and you can copy or translate it: a menu in another language, a line of dialogue. Nothing is read in the background.</span></li>
+      <li><b>Clip markers and a vertical copy</b><span>Mark a moment while you record so it is easy to find when editing, and record a 1080&nbsp;&times;&nbsp;1920 copy beside the wide recording.</span></li>
+      <li><b>Local control</b><span>A button box or a script on your PC starts and stops a recording, saves the replay, marks a moment and switches a scene. Off unless you switch it on, this PC only.</span></li>
+      <li><b>PushFPS as a camera</b><span>The processed picture as a video device other programs can choose.</span></li>
       <li><b>Video playback mode</b><span>Frame generation, sharper upscaling, AI enhancement and SDR to HDR on any video on your PC: YouTube in your browser, video apps or files.</span></li>
-      <li><b>Streaming mode</b><span>An OBS-style page: scenes (logo and text overlays, Starting soon and Be right back cards) with webcam, window and video sources and fade transitions, a layout editor to move, resize and crop the game picture and every source, preview, controls, an audio mixer for game sound, microphone, desktop audio and an extra input with level meters, and microphone filters (EQ, noise gate, compressor).</span></li>
+      <li><b>Streaming mode</b><span>An OBS-style page: scenes (logo and text overlays, Starting soon and Be right back cards; right-click the list to add, duplicate or delete one) with webcam, window and video sources and fade transitions, cameras at up to 4K with a live picture, a layout editor to move, resize and crop the game picture and every source, preview, controls, an audio mixer for game sound, microphone, desktop audio and an extra input with level meters, and microphone filters (EQ, noise gate, compressor).</span></li>
       <li><b>Output presets</b><span>Platform settings per resolution and frame rate for Twitch, YouTube, Kick, Facebook, TikTok LIVE and Trovo, and upload presets for YouTube (SDR and HDR), Shorts, TikTok, Instagram Reels and X. Every value stays editable.</span></li>
       <li><b>One-click updates</b><span>New versions install from the app. Every update is signed (RSA, SHA-256) and checked before anything is replaced.</span></li>
       <li><b>Frame quality test</b><span>Holds back every second real frame, lets frame generation rebuild it and compares: accuracy, pixel errors, HUD smearing, gain over blending, frames on time. The optimiser uses it.</span></li>
@@ -231,17 +253,27 @@
       <li><b>Adaptive multiplier</b><span>Follows the game's real frame rate as it dips and picks the multiplier closest to your target.</span></li>
       <li><b>Go live</b><span>Stream straight to Twitch, YouTube, Kick, TikTok and more, to several platforms at once, at its own resolution (vertical for TikTok LIVE). Stream keys are stored encrypted.</span></li>
       <li><b>Frame Pacing Repair</b><span>Evens out the uneven frame timing of many 30&nbsp;FPS console games before frames are generated.</span></li>
+      <li><b>Crosshair Hold</b><span>Finds your crosshair, keeps it out of frame generation and puts it back untouched in every generated frame: no flicker and no ghost copies when the camera moves.</span></li>
+      <li><b>Keep the HUD sharp</b><span>An option: what stands still in front of a moving picture keeps its real pixels in generated frames. Off unless you switch it on, because it can soften camera pans.</span></li>
       <li><b>Live HUD Lock</b><span>Keeps still text, crosshairs and bars sharp in generated frames, found on every frame, no boxes needed.</span></li>
+      <li><b>Lip sync by hand</b><span>Move the sound earlier or later in steps of 10&nbsp;ms on top of automatic sync.</span></li>
+      <li><b>Choose before you record</b><span>Horizontal or vertical, fill or fit, 4K, 1440p or 1080p, and the quality, with the bitrate shown before it starts.</span></li>
       <li><b>Latency on screen</b><span>Measured PC latency, frame rate and 1% low over the picture.</span></li>
       <li><b>OBS Studio plugin</b><span>Your boosted picture as a source in OBS, generated frames included.</span></li>
-      <li><b>Recording and instant replay</b><span>At its own resolution, with OBS-style encoding settings (rate control, quality, preset, keyframes, MP4 or MKV) and automatic file splitting. NVENC on NVIDIA, the card's own hardware encoder on AMD and Intel.</span></li>
+      <li><b>Recording and instant replay</b><span>For as long as you like, at its own resolution, with OBS-style encoding settings (rate control, quality, preset, keyframes, MP4 or MKV) and automatic file splitting. NVENC on NVIDIA, the card's own hardware encoder on AMD and Intel.</span></li>
       <li><b>NVIDIA Image Scaling</b><span>Fast upscaling and sharpening on NVIDIA, AMD and Intel graphics.</span></li>
       <li><b>Tested capture cards</b><span>See in the app which cards are known to work, and report yours.</span></li>
-      <li><b>14 languages</b><span>English, Simplified and Traditional Chinese, Japanese, Dutch, German, Spanish, French, Italian, Portuguese, Turkish, Polish, Russian, Arabic.</span></li>
-      <li><b>Dark, black and light</b><span>An almost-black mode for OLED screens and a light mode.</span></li>
+      <li><b>15 languages</b><span>English, Simplified and Traditional Chinese, Japanese, Korean, Dutch, German, Spanish, French, Italian, Portuguese, Turkish, Polish, Russian, Arabic.</span></li>
+      <li><b>Your colours</b><span>Six backgrounds (graphite, black for OLED screens, light, midnight, plum, forest), seven accents and a high contrast look.</span></li>
       <li><b>Help where you need it</b><span>A small ? beside settings that need explaining.</span></li>
       <li><b>Plug and play</b><span>Connects to your capture card when PushFPS opens and goes fullscreen when the picture appears.</span></li>
       <li><b>Measure total delay</b><span>A guided slow-motion phone test of the whole delay over your passthrough.</span></li>
+      <li><b>Ultrawide screens</b><span>A console sends 16:9. On 21:9 or 32:9 choose black bars, ambient fill (a soft, dimmed extension of the picture), crop or stretch.</span></li>
+      <li><b>Crop and resize</b><span>Cut any side of the picture by dragging its edges, as in a streaming program: a game's own black bars, a border from your capture card. Then set its size and position on screen.</span></li>
+      <li><b>90&nbsp;Hz screens</b><span>90&nbsp;FPS from a 30&nbsp;FPS game: three frames for each one.</span></li>
+      <li><b>Fine-tune AI enhancement</b><span>Subtle, Balanced or Strong, and ten sliders for strength, shadows, midtones, highlights, colour and per-pixel limits.</span></li>
+      <li><b>Test my graphics card</b><span>Measures how fast PushFlow runs on your card and says what that means for 30 and 60&nbsp;FPS games.</span></li>
+      <li><b>Crash notice</b><span>If PushFPS ever closes by itself, the next start says so and offers a summary to copy, with no user name or folder path in it.</span></li>
       <li><b>Two graphics cards</b><span>Run PushFPS on a second card, with a warning when frames have to cross between cards.</span></li>
       <li><b>Always on top</b><span>Keep PushFPS above a guide or a chat window.</span></li>
     </ul>
@@ -254,13 +286,17 @@
     <h2>A look inside</h2>
   </div>
   <div class="gallery" tabindex="0" aria-label="Screenshots, scroll sideways">
-    <button class="shot" data-src="assets/shots/home.webp" data-cap="Home: capture card, streaming sources and quick setup"><img src="assets/shots/home.webp" alt="Home screen" loading="lazy" width="1440" height="900"><span>Home</span></button>
+    <button class="shot" data-src="assets/shots/home.webp" data-cap="Home: your sources, the picture and quick setup side by side"><img src="assets/shots/home.webp" alt="Home screen" loading="lazy" width="1440" height="900"><span>Home</span></button>
+    <button class="shot" data-src="assets/shots/pro-all.webp" data-cap="Pro mode: every setting of every tab in one list"><img src="assets/shots/pro-all.webp" alt="Pro mode with the All tab" loading="lazy" width="1440" height="900"><span>Pro mode, everything</span></button>
+    <button class="shot" data-src="assets/shots/sides-folded.webp" data-cap="Both sides folded away: more room for the picture"><img src="assets/shots/sides-folded.webp" alt="Home screen with the navigation folded and the settings side hidden" loading="lazy" width="1440" height="900"><span>More room</span></button>
     <button class="shot" data-src="assets/shots/frame-generation.webp" data-cap="Professional mode: every detail of frame generation"><img src="assets/shots/frame-generation.webp" alt="Professional mode" loading="lazy" width="1440" height="900"><span>Professional mode</span></button>
     <button class="shot" data-src="assets/shots/capture-card.webp" data-cap="Capture card: device, format, frame rate, colour and audio"><img src="assets/shots/capture-card.webp" alt="Capture card dialog" loading="lazy" width="1440" height="900"><span>Capture card</span></button>
     <button class="shot" data-src="assets/shots/pc-streaming.webp" data-cap="PC streaming from a Sunshine host"><img src="assets/shots/pc-streaming.webp" alt="PC streaming dialog" loading="lazy" width="1440" height="900"><span>PC streaming</span></button>
     <button class="shot" data-src="assets/shots/recording-advanced.webp" data-cap="Advanced encoding settings for recordings"><img src="assets/shots/recording-advanced.webp" alt="Advanced encoding settings" loading="lazy" width="1440" height="900"><span>Advanced encoding</span></button>
     <button class="shot" data-src="assets/shots/appearance-light.webp" data-cap="Light mode"><img src="assets/shots/appearance-light.webp" alt="Light mode" loading="lazy" width="1440" height="900"><span>Light mode</span></button>
     <button class="shot" data-src="assets/shots/appearance-black.webp" data-cap="Black mode for OLED screens"><img src="assets/shots/appearance-black.webp" alt="Black mode" loading="lazy" width="1440" height="900"><span>Black mode</span></button>
+    <button class="shot" data-src="assets/shots/appearance.webp" data-cap="Appearance: the design, the theme and the accent colour"><img src="assets/shots/appearance.webp" alt="Appearance panel" loading="lazy" width="1440" height="900"><span>Appearance</span></button>
+    <button class="shot" data-src="assets/shots/legacy.webp" data-cap="Legacy: the design of 4.2, one click away"><img src="assets/shots/legacy.webp" alt="Home screen in the Legacy design" loading="lazy" width="1440" height="900"><span>Legacy</span></button>
     <button class="shot" data-src="assets/shots/settings.webp" data-cap="Settings"><img src="assets/shots/settings.webp" alt="Settings" loading="lazy" width="1440" height="900"><span>Settings</span></button>
   </div>
   <div class="wrap"><p class="fine">Screenshots of the real app, taken automatically on a build machine without a graphics card, so NVIDIA-only controls show as unavailable.</p></div>
@@ -275,7 +311,7 @@
         <thead><tr><th scope="col"></th><th scope="col">Minimum</th><th scope="col">Recommended</th></tr></thead>
         <tbody>
           <tr><th scope="row">System</th><td data-label="Minimum">Windows 11 64-bit with DirectX 12</td><td data-label="Recommended">Latest Windows updates</td></tr>
-          <tr><th scope="row">Graphics card</th><td data-label="Minimum">Any DirectX 12 card for 2× with AMD FSR; NVIDIA RTX 30 for NVIDIA's methods</td><td data-label="Recommended">NVIDIA RTX 40 or 50 series</td></tr>
+          <tr><th scope="row">Graphics card</th><td data-label="Minimum">Any DirectX 12 card: PushFlow (2× to 4×) and AMD FSR (2×) run on NVIDIA, AMD and Intel; NVIDIA RTX 30 for NVIDIA's methods</td><td data-label="Recommended">NVIDIA RTX 40 or 50 series</td></tr>
           <tr><th scope="row">Capture card</th><td data-label="Minimum">Shows up as a camera in Windows, 1080p at 60&nbsp;FPS without compression, or stream instead</td><td data-label="Recommended">4K60 capture with HDMI passthrough</td></tr>
           <tr><th scope="row">Connection</th><td data-label="Minimum">USB 3 port directly on the PC</td><td data-label="Recommended">USB 3.2 Gen 2 or a PCIe card</td></tr>
           <tr><th scope="row">Console</th><td data-label="Minimum">Any console with HDMI out</td><td data-label="Recommended">60&nbsp;Hz output, or 120&nbsp;Hz if your capture card captures 120&nbsp;Hz (<a href="#guide-hz">60 or 120&nbsp;Hz?</a>)</td></tr>
@@ -288,6 +324,7 @@
       <table class="spec methods">
         <thead><tr><th scope="col">Method</th><th scope="col">Graphics cards</th><th scope="col">Up to</th></tr></thead>
         <tbody>
+          <tr><th scope="row">PushFlow <em>PushFPS's own</em></th><td data-label="Graphics cards">DirectX 12 cards: NVIDIA, AMD and Intel</td><td data-label="Up to">4×</td></tr>
           <tr><th scope="row">NVIDIA Video Frame Generation</th><td data-label="Graphics cards">RTX 40, RTX 50 (RTX 30 experimental)</td><td data-label="Up to">8×</td></tr>
           <tr><th scope="row">NVIDIA Frame Generation for games</th><td data-label="Graphics cards">RTX 40 (2×), RTX 50</td><td data-label="Up to">6×</td></tr>
           <tr><th scope="row">ANR by Apex Compute <em>experimental</em></th><td data-label="Graphics cards">GTX 16 and newer, Radeon RX 5000 and newer, Intel Arc (Apex's list)</td><td data-label="Up to">6×</td></tr>
@@ -297,6 +334,20 @@
         </tbody>
       </table>
     </div>
+
+    <h3 class="sub-h" id="tested">Tested graphics cards</h3>
+    <ul class="tested">
+      <li>GeForce RTX 5090 <small>NVIDIA</small></li>
+      <li>GeForce RTX 5080 <small>NVIDIA</small></li>
+      <li>GeForce RTX 5070 <small>NVIDIA</small></li>
+      <li>GeForce RTX 4090 <small>NVIDIA</small></li>
+      <li>GeForce RTX 4080 <small>NVIDIA</small></li>
+      <li>GeForce RTX 4070 SUPER <small>NVIDIA, a user's report</small></li>
+      <li>GeForce RTX 4070 <small>NVIDIA</small></li>
+      <li>GeForce RTX 3060 <small>NVIDIA</small></li>
+      <li>Radeon RX 9070 XT <small>AMD</small></li>
+    </ul>
+    <p class="fine">PushFPS has been run on these cards with real games. It is a compatibility list, not a speed ranking, and other DirectX&nbsp;12 cards should work too. The RTX&nbsp;3060 is the smallest NVIDIA card it has been run on: frame generation and AI picture enhancement both work there. Users have since reported every GeForce RTX card from the RTX&nbsp;3060 to the RTX&nbsp;5090 working, Crosshair Hold and the other features included. To add yours, copy the performance report in <em>Settings</em> after a session and <a href="https://github.com/DosukaSOL/PushFPS/issues/new?template=hardware-report.yml">send a hardware report</a>.</p>
   </div>
 </section>
 
@@ -310,7 +361,7 @@
     <ol class="steps guide-steps">
       <li><h3>Get the game on screen</h3><p>Connect the capture card and start your game, so PushFPS can see the real picture. Capture at <b>60&nbsp;FPS</b>, even for a 30&nbsp;FPS game (<a href="#guide-capture">why</a>).</p></li>
       <li><h3>Fill in the quick setup</h3><p>Your console, game frame rate <b>30</b> (40 or 60 for those modes), and the target for your monitor from <a href="#guide-rates">the table below</a>: <b>60</b> on a 60&nbsp;Hz monitor, <b>120&nbsp;FPS</b> on 120&nbsp;Hz and faster. Pick the game preset if it's listed.</p></li>
-      <li><h3>Keep these on</h3><p><b>Smooth frame pacing</b>, <b>Frame Pacing Repair</b> and <b>Live HUD Lock</b>. <b>Adaptive multiplier</b> for games that dip. <b>Lowest latency</b> for action games. AI enhancement off to start.</p></li>
+      <li><h3>Keep these on</h3><p><b>Smooth frame pacing</b> and <b>Live HUD Lock</b>. <b>Adaptive multiplier</b> for games that dip. <b>Lowest latency</b> for action games. AI enhancement off to start. <b>Frame Pacing Repair</b> stays off unless a game locked at 30 or 40&nbsp;FPS still judders.</p></li>
       <li><h3>Optimise for my PC</h3><p>With the game on screen, goal <b>Balanced</b>. PushFPS tests every method your PC has and keeps the best. Undo puts everything back.</p></li>
     </ol>
 
@@ -321,6 +372,7 @@
         <thead><tr><th scope="col">Monitor</th><th scope="col">30&nbsp;FPS game (GTA VI)</th><th scope="col">60&nbsp;FPS game</th><th scope="col">Good to know</th></tr></thead>
         <tbody>
           <tr><th scope="row">60&nbsp;Hz</th><td data-label="30 FPS game"><b>60</b><em>2×</em></td><td data-label="60 FPS game"><b>Off</b></td><td data-label="Good to know">A 60&nbsp;FPS game already fills the monitor: use Lowest latency only.</td></tr>
+          <tr><th scope="row">90&nbsp;Hz</th><td data-label="30 FPS game"><b>90</b><em>3×</em></td><td data-label="60 FPS game"><b>Off</b></td><td data-label="Good to know">The quick setup offers 90&nbsp;FPS in place of 120 on a 90&nbsp;Hz screen. Not from a 60&nbsp;FPS game: 1.5 frames per frame can't be paced evenly.</td></tr>
           <tr><th scope="row">75 or 100&nbsp;Hz</th><td data-label="30 FPS game"><b>60</b><em>2×</em></td><td data-label="60 FPS game"><b>Off</b></td><td data-label="Good to know">Turn G-SYNC/FreeSync on, or set Windows to 60&nbsp;Hz.</td></tr>
           <tr><th scope="row">120&nbsp;Hz</th><td data-label="30 FPS game"><b>120</b><em>4×</em></td><td data-label="60 FPS game"><b>120</b><em>2×</em></td><td data-label="Good to know">The sweet spot for console games.</td></tr>
           <tr><th scope="row">144 or 165&nbsp;Hz</th><td data-label="30 FPS game"><b>120</b><em>4×</em></td><td data-label="60 FPS game"><b>120</b><em>2×</em></td><td data-label="Good to know">Turn G-SYNC/FreeSync on so 120&nbsp;FPS shows evenly; without it, set Windows to 120&nbsp;Hz.</td></tr>
@@ -338,13 +390,18 @@
       <table class="spec tune">
         <thead><tr><th scope="col">If you see</th><th scope="col">Try</th></tr></thead>
         <tbody>
-          <tr><th scope="row">Smeared HUD or text in fast motion</th><td data-label="Try">Live HUD Lock on, the game preset or Automatic HUD detection, or a lower target (60 instead of 120)</td></tr>
-          <tr><th scope="row">Wobbly edges in fast motion</th><td data-label="Try">A lower target, or a higher frame generation quality in Pro mode</td></tr>
+          <tr><th scope="row">Not sure which setting is wrong</th><td data-label="Try"><b>Check my setup</b> on the home page, with the game on screen</td></tr>
+          <tr><th scope="row">Sharp in a window, soft in full screen</th><td data-label="Try">The capture is smaller than your screen: turn on <b>Upscale to my screen</b> in quick setup, under Picture</td></tr>
+          <tr><th scope="row">Crosshair flickers or doubles when the camera moves</th><td data-label="Try"><b>Crosshair Hold</b> on, in quick setup under HUD</td></tr>
+          <tr><th scope="row">An AMD or Intel card cannot keep up with FSR</th><td data-label="Try"><b>Check my setup</b>, then <b>Use the lighter motion estimate</b></td></tr>
+          <tr><th scope="row">Smeared HUD or text in fast motion</th><td data-label="Try">The game preset or Automatic HUD detection, Live HUD Lock on, the Keep the HUD sharp option, or a lower target (60 instead of 120)</td></tr>
+          <tr><th scope="row">Wobbly edges in fast motion</th><td data-label="Try">A lower target, or a higher frame generation quality (in quick setup with NVIDIA's frame generation: Low, Medium, High)</td></tr>
           <tr><th scope="row">Stutter or uneven motion</th><td data-label="Try">Smooth frame pacing on, G-SYNC/FreeSync on in your driver, capture card at exactly 60&nbsp;FPS, fullscreen (F11)</td></tr>
           <tr><th scope="row">The game feels slow to react</th><td data-label="Try">Lowest latency on, 120&nbsp;Hz console output if your card captures 120&nbsp;Hz, or target Off for competitive games</td></tr>
           <tr><th scope="row">Ghosting or wobbly "jelly" with a 30&nbsp;FPS game</th><td data-label="Try">On an RTX 40/50: NVIDIA Video Frame Generation, which handles low frame rates best. Quality <b>Medium</b> to start; <b>High</b> at 2× if your card keeps up (<a href="#guide-vfg">how heavy</a>)</td></tr>
-          <tr><th scope="row">Soft or blocky picture</th><td data-label="Try">RTX Video Super Resolution at <b>Medium</b> (PushFPS's default) on NVIDIA, NVIDIA Image Scaling on any card, or AI picture enhancement (RTX 40/50)</td></tr>
-          <tr><th scope="row">Frame rate drops with AI enhancement</th><td data-label="Try">AI enhancement off, or a lower target</td></tr>
+          <tr><th scope="row">Soft or blocky picture</th><td data-label="Try">RTX Video Super Resolution at <b>Medium</b> (PushFPS's default) on NVIDIA, NVIDIA Image Scaling on any card, or AI picture enhancement (NVIDIA RTX and Radeon RX 7000 / 9000; needs the installer's experimental extras)</td></tr>
+          <tr><th scope="row">AI enhancement looks soft on a 1440p or 4K picture</th><td data-label="Try"><b>Enhancement size</b> in quick setup: 1440p or full size (full size at 4K is about four times the work)</td></tr>
+          <tr><th scope="row">Frame rate drops with AI enhancement</th><td data-label="Try">A smaller Enhancement size, AI enhancement off, or a lower target</td></tr>
           <tr><th scope="row">Washed-out or too dark picture</th><td data-label="Try">Match the capture dialog's colour settings to the console: HDR or SDR, Limited or Full range</td></tr>
         </tbody>
       </table>
@@ -431,7 +488,7 @@
         </tbody>
       </table>
     </div>
-    <p class="guide-note">Tested with PushFPS: Elgato 4K X, HD60 X and 4K S. The other models are Veyra's developer's picks and aren't tested with PushFPS yet. Any card that shows up as a camera in Windows works.</p>
+    <p class="guide-note">Tested with PushFPS: Elgato 4K X, HD60 X and 4K S. Reported working by users: Elgato HD60 S, Elgato HD60 Pro, AVerMedia Live Gamer Ultra 2.1 (GC553G2), AVerMedia Live Streamer Ultra HD (GC571), ezcap Game Link Raw, FEELWORLD C4K, the Monster Capture Card, the Magewell Pro Capture HDMI 4K Plus LT, the UGREEN 15389 (CM629), UGREEN 25854 and the Benfei Video/Audio Capture Card. The other models are Veyra's developer's picks. Any card that shows up as a camera in Windows works.</p>
 
     <h4 class="guide-h4" id="guide-vfg">NVIDIA Video Frame Generation: Medium or High?</h4>
     <p class="guide-note">For 30&nbsp;FPS games it gives the least ghosting and wobble of the methods (RTX 40/50; RTX 30 experimental). <b>High</b> is the cleanest but heavy: Veyra's developer measured about 20&nbsp;ms per generated 4K frame on an RTX 5070. That fits 2× (one new frame per 33&nbsp;ms game frame) but not 4×, which needs three. <b>Medium</b> costs about a third to a quarter of High and still beats the other methods at 30&nbsp;FPS, so it's the default. In between, <b>High+Medium</b> uses High only for the middle frame of each pair. At 2×, <i>VFG auto regulation</i> drops a pair to the next tier when it can't keep up, instead of dropping frames. Find these in Pro mode under Frame generation, or let <b>Optimise for my PC</b> test what your card keeps up with.</p>
@@ -478,6 +535,98 @@
   </div>
 </section>
 
+<!-- Remote Play: PS5 and Xbox without a capture card. The steps are also in the README and on the graphics
+     (scripts/brand/make_remote_play_guide.py): change the three together. -->
+<section class="section" id="remote-play">
+  <div class="wrap">
+    <h2>Remote Play setup: no capture card</h2>
+    <p class="section-lede">Play your PS5 or Xbox on your PC monitor over your home network, with the same frame generation. You set it up once.</p>
+    <div class="console-tabs rp-tabs">
+      <div class="ctabs" role="tablist" aria-label="Remote Play setup">
+        <button role="tab" id="rt-ps5" aria-controls="rp-ps5" aria-selected="true">PS5</button>
+        <button role="tab" id="rt-xbox" aria-controls="rp-xbox" aria-selected="false" tabindex="-1">Xbox</button>
+        <button role="tab" id="rt-help" aria-controls="rp-help" aria-selected="false" tabindex="-1">Not working?</button>
+      </div>
+
+      <div class="cpanel rp-panel" role="tabpanel" id="rp-ps5" aria-labelledby="rt-ps5">
+        <div class="rp-grid">
+          <div class="rp-text">
+            <h3 class="rp-h">On your PS5</h3>
+            <ol class="rp-steps">
+              <li><b>Turn Remote Play on.</b> <span class="rp-path">Settings → System → Remote Play → <b>Enable Remote Play</b></span></li>
+              <li><b>Get the pairing number.</b> <span class="rp-path">Settings → System → Remote Play → <b>Pair Device</b></span> The PS5 shows 8 digits for 5 minutes. Leave them on screen. <small>Older system software calls it <em>Link Device</em>.</small></li>
+            </ol>
+            <h3 class="rp-h">In PushFPS</h3>
+            <ol class="rp-steps" start="3">
+              <li><b>Open PS5 streaming and press Search.</b> It finds your PS5 and fills in its address. <small>Nothing found? Type the IP address the PS5 shows under Settings → Network → Connection Status → View Connection Status.</small></li>
+              <li><b>Press Get Account ID.</b> Sony's own sign-in page opens in your browser. Sign in, copy the address the browser ends on (it starts with <code>https://remoteplay.dl.playstation.net</code>) into the box under it and press <em>Fill in</em>: PushFPS fills in your Account ID. <small>Your PSN name itself does not work. Never paste an <em>NPSSO</em> code anywhere: it is your signed-in PSN session.</small></li>
+              <li><b>Type the 8 digits and press Pair and save.</b></li>
+              <li><b>Press Connect.</b> If the PS5 asks for the sign-in PIN of your PS5 user, type it under <em>Sign-in PIN</em> in the same window.</li>
+            </ol>
+            <p class="guide-note"><b>Controller:</b> connect it to the <b>PC</b> with a USB cable, or pair it with the PC's Bluetooth. PushFPS passes it on to the PS5 while its window is in front.</p>
+            <p class="guide-note">You pair once. Next time: open PS5 streaming and press Connect. To start a PS5 that is in rest mode with the <em>Wake</em> button, also turn on <em>Stay Connected to the Internet</em> and <em>Enable Turning On PS5 from Network</em> under Settings → System → Power Saving → Features Available in Rest Mode.</p>
+          </div>
+          <button type="button" class="shot rp-shot" data-src="assets/guides/remote-play-ps5.webp" data-cap="PS5 Remote Play setup, step by step"><img src="assets/guides/remote-play-ps5.webp" alt="PS5 Remote Play setup in six steps: two on the PS5, four in PushFPS" loading="lazy" width="1200" height="1500"></button>
+        </div>
+      </div>
+
+      <div class="cpanel rp-panel" role="tabpanel" id="rp-xbox" aria-labelledby="rt-xbox" hidden>
+        <div class="rp-grid">
+          <div class="rp-text">
+            <h3 class="rp-h">On your Xbox</h3>
+            <ol class="rp-steps">
+              <li><b>Turn remote features on.</b> <span class="rp-path">Settings → Devices &amp; connections → Remote features → <b>Enable remote features</b></span></li>
+              <li><b>Set the power option to Sleep.</b> <span class="rp-path">Settings → General → Power options → <b>Sleep</b></span></li>
+            </ol>
+            <h3 class="rp-h">In PushFPS</h3>
+            <ol class="rp-steps" start="3">
+              <li><b>Open Xbox streaming and press Sign in.</b> PushFPS shows a code. Enter it at <b>microsoft.com/link</b> and sign in with the Microsoft account your Xbox uses. PushFPS never sees your password.</li>
+              <li><b>Pick your console and press Start streaming.</b> <small>Not in the list? Press Refresh. The Xbox has to be signed in with the same account.</small></li>
+              <li><b>Use this PC's controller.</b> Connect it to the <b>PC</b> (USB cable, wireless adapter or Bluetooth) and leave the <em>Controller</em> switch on.</li>
+            </ol>
+            <p class="guide-note">Xbox streaming is unofficial and experimental: it connects the way open-source clients do and can stop working when Microsoft changes its service. Only for your own account and console.</p>
+          </div>
+          <button type="button" class="shot rp-shot" data-src="assets/guides/remote-play-xbox.webp" data-cap="Xbox Remote Play setup, step by step"><img src="assets/guides/remote-play-xbox.webp" alt="Xbox Remote Play setup in five steps: two on the Xbox, three in PushFPS" loading="lazy" width="1200" height="1500"></button>
+        </div>
+      </div>
+
+      <div class="cpanel rp-panel" role="tabpanel" id="rp-help" aria-labelledby="rt-help" hidden>
+        <div class="rp-grid">
+          <div class="rp-text">
+            <h3 class="rp-h">The PS5 will not pair</h3>
+            <ul class="rp-checks">
+              <li><b>Account ID</b> comes from <em>Get Account ID</em> (Sony's sign-in), not your PSN name.</li>
+              <li>The 8 digits: a new number once 5 minutes have passed.</li>
+              <li>No address? Press <em>Search</em>, or type the PS5's IP address.</li>
+              <li>PS5 and PC on the same network: no guest Wi-Fi, no VPN. If Windows asks whether PushFPS may use the network, allow it.</li>
+            </ul>
+            <h3 class="rp-h">The controller does nothing</h3>
+            <ul class="rp-checks">
+              <li>Connect it to the <b>PC</b>, not to the console.</li>
+              <li>Keep PushFPS in front: click its window once. It only passes the controller on while it is the active window.</li>
+              <li>PS5: <em>View only</em> off. Xbox: <em>Controller</em> on.</li>
+              <li>More than one controller or wheel connected? Unplug the others and connect again.</li>
+            </ul>
+            <h3 class="rp-h">The Xbox is not in the list</h3>
+            <ul class="rp-checks">
+              <li>Sign in on the console with the same Microsoft account.</li>
+              <li>Remote features on, power option <em>Sleep</em>, then press <em>Refresh</em>.</li>
+            </ul>
+            <h3 class="rp-h">It stutters, drops out or closes</h3>
+            <ul class="rp-checks">
+              <li>Use a network cable for the console, and for the PC if you can.</li>
+              <li>PS5: lower <em>Requested bitrate</em>, or set <em>Decoding</em> to CPU software.</li>
+              <li>Xbox: turn on <em>Software video decoding</em>.</li>
+              <li>Still stuck? <em>Settings → About → Report a problem</em> copies what we need to help, or ask on the <a href="https://discord.gg/N88znNpSgC" rel="noopener">Discord</a>.</li>
+            </ul>
+          </div>
+          <button type="button" class="shot rp-shot" data-src="assets/guides/remote-play-help.webp" data-cap="Remote Play not working? What to check"><img src="assets/guides/remote-play-help.webp" alt="What to check when Remote Play does not work: pairing, the controller, the Xbox list, and stutter" loading="lazy" width="1200" height="1500"></button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
 <!-- Download -->
 <section class="section download" id="download">
   <div class="wrap">
@@ -502,7 +651,7 @@
     </ol>
     <div class="note">
       <p><b>Portable:</b> run <code>Install-PushFPS.cmd -InstallDir D:\PushFPS -NoShortcuts</code> to keep PushFPS and its settings in one folder of your choice. Every release lists SHA-256 checksums in <code>SHA256SUMS.txt</code>.</p>
-      <p><b>Windows warns about an unknown publisher?</b> PushFPS isn't code signed yet. If you downloaded it from the PushFPS GitHub releases, choose <em>More info</em>, then <em>Run anyway</em>. To update, run the newer installer; your settings are kept. To uninstall, run <code>Install-PushFPS.cmd -Uninstall</code>.</p>
+      <p><b>Windows warns about an unknown publisher?</b> PushFPS isn't code signed yet. If you downloaded it from the PushFPS GitHub releases, choose <em>More info</em>, then <em>Run anyway</em>. To update, accept the new version when PushFPS offers it (signed, one click), or run the newer installer; your settings are kept either way. To uninstall, run <code>Install-PushFPS.cmd -Uninstall</code>.</p>
     </div>
   </div>
 </section>
@@ -510,19 +659,23 @@
 <!-- FAQ -->
 <section class="section" id="faq">
   <div class="wrap faq-wrap">
-    <h2>Questions</h2>
+    <div>
+      <h2>Questions</h2>
+      <p class="section-lede">Not answered here? Ask on the <a href="https://discord.gg/N88znNpSgC" rel="noopener">PushFPS Discord</a>.</p>
+    </div>
     <div class="faq">
       <details><summary>Is PushFPS really free?</summary><p>Yes. It's free and open source under the GPL-3.0, like Veyra. There are no accounts, ads or paid tiers.</p></details>
       <details><summary>Does it change my console or the game?</summary><p>No. PushFPS only processes the video coming out of the capture card. Nothing is installed on the console and the game isn't touched.</p></details>
       <details><summary>Does it add input lag?</summary><p>A little. To place a frame between two real frames, PushFPS waits for the second one: up to one game frame, about 33&nbsp;ms at 30&nbsp;FPS, on top of your capture card's own delay. Motion looks smoother, but the game doesn't react faster. Turn on <em>Lowest latency</em> for every setting that cuts delay without costing picture quality, and <em>Show latency on screen</em> to see PushFPS's part measured, and use <em>Measure total delay</em> for the whole chain. If your capture card captures 120&nbsp;Hz (passthrough doesn't count), a 120&nbsp;Hz console output gets each frame to the PC about 8&nbsp;ms sooner.</p></details>
-      <details><summary>Do I need an NVIDIA card?</summary><p>No. AMD FSR frame generation runs on any DirectX 12 card, and ANR by Apex Compute supports GTX 16 and newer, Radeon RX 5000 and newer and Intel Arc. AMD cards also get AMD FRC through the AMD driver. NVIDIA RTX 40 and 50 cards get the most options, including up to 8× frame generation and AI picture enhancement.</p></details>
-      <details><summary>Which capture cards work?</summary><p>Any card that Windows shows as a camera and that sends 1080p at 60&nbsp;FPS without compression. The Elgato 4K X, HD60 X and 4K S are tested. The app shows each card's status and has a report form for untested cards.</p></details>
-      <details><summary>Can I use it without a capture card?</summary><p>Yes. PS5 streaming (Remote Play over your home network), PC streaming from a Sunshine host and Xbox streaming are built in. A capture card still gives the sharpest picture and the lowest delay.</p></details>
+      <details><summary>Do I need an NVIDIA card?</summary><p>No. PushFlow, PushFPS's own frame generation (2× to 4×), and AMD FSR frame generation (2×) run on any DirectX 12 card, and ANR by Apex Compute supports GTX 16 and newer, Radeon RX 5000 and newer and Intel Arc. AMD cards also get AMD FRC through the AMD driver. NVIDIA RTX 40 and 50 cards get the most options, including up to 8× frame generation.</p></details>
+      <details><summary>AI picture enhancement says the package lacks the runtime components. Why?</summary><p>AI picture enhancement on NVIDIA RTX and Radeon RX 7000 / 9000 cards uses community-built runtime files. The installer treats them as <em>experimental extras</em>: it asks, and the default is no. Run <code>Install-PushFPS.cmd</code> again and answer <b>y</b> when it asks about the experimental extras. Your settings are kept, and updates from inside PushFPS keep the extras. Frame generation doesn't need them.</p></details>
+      <details><summary>Which capture cards work?</summary><p>Any card that Windows shows as a camera and that sends 1080p at 60&nbsp;FPS without compression. The Elgato 4K X, HD60 X and 4K S are tested, and users report the Elgato HD60 S, Elgato HD60 Pro, AVerMedia Live Gamer Ultra 2.1, AVerMedia Live Streamer Ultra HD, ezcap Game Link Raw, FEELWORLD C4K, Monster Capture Card, Magewell Pro Capture HDMI 4K Plus LT, UGREEN 15389 (CM629), UGREEN 25854 and Benfei Video/Audio Capture Card working. The app shows each card's status and has a report form for yours.</p></details>
+      <details><summary>Can I use it without a capture card?</summary><p>Yes. PS5 streaming (Remote Play over your home network), PC streaming from a Sunshine host and Xbox streaming are built in: <a href="#remote-play">how to set up Remote Play</a>. A capture card still gives the sharpest picture and the lowest delay.</p></details>
       <details><summary>Does it work with 60 FPS games?</summary><p>Yes. Set the game frame rate to 60 and pick 120&nbsp;FPS or <em>Match monitor</em>.</p></details>
       <details><summary>Can I stream or record it?</summary><p>Yes. PushFPS records, keeps an instant replay and goes live itself: to Twitch, YouTube, Kick, TikTok, Facebook, Trovo or your own RTMP server, several at once. Streaming mode lays it out like OBS, with a layout editor, platform presets and an audio mixer for game sound, your microphone, desktop audio and an extra input. The OBS Studio plugin adds the boosted picture to your OBS scenes if you prefer OBS.</p></details>
-      <details><summary>Is there a macOS or Linux version?</summary><p>Yes, as a preview. It has PushFPS's own frame generation, Frame Pacing Repair and Live HUD Lock on Vulkan, OpenGL or Metal, without NVIDIA, AMD or Intel components (those exist only for Windows). Linux comes as an AppImage, macOS as one app for Apple Silicon and Intel. Recording and going live are Windows-only for now.</p></details>
-      <details><summary>Does PushFPS collect any data?</summary><p>No. There's no telemetry or analytics. It only goes online for the update check on GitHub, when you share a clip to your own Discord webhook, when you connect a streaming source and when you go live (only to the platforms you chose). See the <a href="https://github.com/DosukaSOL/PushFPS/blob/main/PRIVACY.md">privacy policy</a>.</p></details>
-      <details><summary>Where do I report a problem?</summary><p>In the app, <em>Settings, Report a problem</em> copies diagnostic information and opens <a href="https://github.com/DosukaSOL/PushFPS/issues">GitHub Issues</a>. Read it before pasting.</p></details>
+      <details><summary>Is there a macOS or Linux version?</summary><p>Yes, as a preview, in the same new design as the Windows build. It has PushFPS's own frame generation, Crosshair Hold, Frame Pacing Repair and Live HUD Lock on Vulkan, OpenGL or Metal, without NVIDIA, AMD or Intel components (those exist only for Windows). Linux comes as an AppImage, macOS as one app for Apple Silicon and Intel. Recording and going live are Windows-only for now.</p></details>
+      <details><summary>Does PushFPS collect any data?</summary><p>No. There's no telemetry or analytics. It only goes online for the update check on GitHub, when you share a clip to your own Discord webhook, when you connect a streaming source and when you go live (only to the platforms you chose). The Discord status, if you switch it on, goes to the Discord app on your PC. See the <a href="https://github.com/DosukaSOL/PushFPS/blob/main/PRIVACY.md">privacy policy</a>.</p></details>
+      <details><summary>Where do I get help or report a problem?</summary><p>Ask on the <a href="https://discord.gg/N88znNpSgC" rel="noopener">PushFPS Discord</a>, where other players and the developer answer. For a bug, <em>Settings, Report a problem</em> in the app copies diagnostic information and opens <a href="https://github.com/DosukaSOL/PushFPS/issues">GitHub Issues</a>. Read it before pasting.</p></details>
     </div>
   </div>
 </section>
@@ -531,7 +684,7 @@
 <section class="section" id="credits">
   <div class="wrap">
     <h2>Credits and license</h2>
-    <p class="credit-note">PushFPS is made by <a href="https://x.com/DosukaSOL" rel="noopener">DosukaSOL</a>. It is built on <a href="https://github.com/Likely7/Veyra-NRVideo">Veyra</a>, the open-source video enhancer by Likely7. ANR frame generation is Apex Neural Rendering from <a href="https://apexcompute.com">Apex Compute</a>; PushFPS contains no ANR files (you download ANR from Apex) and isn't affiliated with Apex Compute. PushFlow runs <a href="https://github.com/hzwer/Practical-RIFE">RIFE</a> by hzwer (MIT).</p>
+    <p class="credit-note">PushFPS is made by <a href="https://x.com/DosukaSOL" rel="noopener">DosukaSOL</a>. It is built on <a href="https://github.com/Likely7/Veyra-NRVideo">Veyra</a>, the open-source video enhancer by Likely7; PushFPS 4.1 is built on Veyra 2.2.0, which brought the virtual camera, Dolby Vision and live translated subtitles, and in 4.2 the quick tour and recordings cut into parts at a keyframe; 4.6 takes the Xbox controller fix, the USB sound timing and the virtual camera's safer setup from Veyra 2.2.2, and 4.6.1 the capture sound, Intel recording and virtual camera fixes from Veyra 2.2.4. ANR frame generation is Apex Neural Rendering from <a href="https://apexcompute.com">Apex Compute</a>; PushFPS contains no ANR files (you download ANR from Apex) and isn't affiliated with Apex Compute. PushFlow runs <a href="https://github.com/hzwer/Practical-RIFE">RIFE</a> by hzwer (MIT).</p>
     <div class="license">
       <p><b>License.</b> PushFPS is free software under the <a href="https://github.com/DosukaSOL/PushFPS/blob/main/LICENSE">GNU GPL-3.0</a>. PS5 streaming uses chiaki-ng (AGPL-3.0 with an OpenSSL exception), PC streaming uses moonlight-common-c (GPL-3.0), and Xbox streaming uses libdatachannel (MPL-2.0); each release attaches the exact source of these libraries. Modification notice and third-party notices: <a href="https://github.com/DosukaSOL/PushFPS/blob/main/NOTICE.md">NOTICE.md</a>, <a href="https://github.com/DosukaSOL/PushFPS/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.</p>
       <p>PushFPS incorporates the NVIDIA DLSS SDK and NGX SDK under the NVIDIA RTX SDKs License. NVIDIA, NVIDIA RTX and DLSS are trademarks of NVIDIA Corporation. PushFPS isn't sponsored or endorsed by NVIDIA, AMD, Intel, Sony, Microsoft, Nintendo or any game publisher. PlayStation, Xbox and Nintendo Switch are trademarks of their owners. This website uses the Barlow typeface (SIL Open Font License).</p>
@@ -548,8 +701,10 @@
       <span class="wordmark">Push<span>FPS</span></span>
     </a>
     <ul class="foot-links">
+      <li><a href="https://discord.gg/N88znNpSgC" rel="noopener">Discord</a></li>
       <li><a href="https://github.com/DosukaSOL/PushFPS">Source code</a></li>
       <li><a href="https://github.com/DosukaSOL/PushFPS/releases">Releases</a></li>
+      <li><a href="https://dosukasol.github.io/PushFPS-Native/">PushFPS Native</a></li>
       <li><a href="https://github.com/DosukaSOL/PushFPS/issues">Report a problem</a></li>
       <li><a href="https://github.com/DosukaSOL/PushFPS/blob/main/PRIVACY.md">Privacy</a></li>
       <li><a href="https://github.com/DosukaSOL/PushFPS/blob/main/LICENSE">License</a></li>

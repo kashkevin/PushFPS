@@ -2,6 +2,7 @@
 #include "veyra/ui/UiLanguage.h"
 
 #include <QCoreApplication>
+#include <QLocale>
 #include <cstdio>
 
 namespace {
@@ -16,6 +17,17 @@ void expect(const QString& got, const QString& want, const char* what) {
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     using namespace veyra::ui;
+
+    // PushFPS: these languages are machine-translated here (scripts/i18n), and upstream's own wording for them
+    // is not ours. So the test asks that the word is translated in each language PushFPS offers, not which
+    // word was chosen.
+    for (const char* codeText : {"es", "fr", "de", "pt-BR", "ru", "nl", "it", "tr", "pl", "ar", "ko"}) {
+        const auto code = QString::fromLatin1(codeText);
+        expect(i18n::resolve(code), code, "explicit language");
+        if (!i18n::apply(code)) return 1;
+        const auto play = QCoreApplication::translate("Player", "播放");
+        if (play.isEmpty() || play == QStringLiteral("播放")) { ++failures; std::printf("FAIL playback action not translated in %s\n", codeText); }
+    }
 
     expect(i18n::resolve(QStringLiteral("ja")), QStringLiteral("ja"), "explicit choice kept");
     if (!i18n::apply(QStringLiteral("en"))) { std::printf("FAIL catalog did not load\n"); return 1; }
@@ -42,6 +54,15 @@ int main(int argc, char** argv) {
            "presentation fallback status pieces");
     // Unknown text and paths come back unchanged.
     expect(i18n::text(QStringLiteral("D:/视频/我的片子.mkv")), QStringLiteral("D:/视频/我的片子.mkv"), "path untouched");
+
+    // Korean is a PushFPS language since 4.2 (every text has its Korean): a saved "ko" is kept, and an
+    // entry reads in Korean through Qt's own translate().
+    expect(i18n::resolve(QStringLiteral("ko")), QStringLiteral("ko"), "Korean is offered");
+    if (!i18n::apply(QStringLiteral("ko"))) { std::printf("FAIL catalog did not load for Korean\n"); return 1; }
+    expect(QCoreApplication::translate("Any", "导出完成"), QStringLiteral("내보내기 완료"), "Korean via translator");
+    expect(i18n::text(QStringLiteral("帧生成")), QStringLiteral("프레임 생성"), "Korean text()");
+    i18n::apply(QStringLiteral("en"));
+    expect(QCoreApplication::translate("Any", "导出完成"), QStringLiteral("Export finished"), "English after the other languages");
 
     i18n::apply(QStringLiteral("zh-CN"));
     expect(QCoreApplication::translate("Any", "导出完成"), QStringLiteral("导出完成"), "source language");

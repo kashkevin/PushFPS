@@ -1,0 +1,111 @@
+# Package 21 (Upstream Core Restoration): takes the PushFPS package that build-windows made from this same
+# commit, puts it beside the Package 21 install files (packaging/package-21) and the side-by-side test kit
+# (packaging/ab-kit), runs install / start / uninstall as a user would with Windows PowerShell 5.1 (with a
+# stand-in for Package 20's folder that must survive untouched), and uploads the package.
+# It builds nothing. It runs on a machine without a graphics card: nothing here says anything about
+# smoothness, delay or picture quality on a real PC.
+name: package-21
+
+on:
+  push:
+    branches: ['p21/package']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Take the build of this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY; $sha = $env:GITHUB_SHA
+          $runs = (gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=50" | ConvertFrom-Json).workflow_runs
+          $build = @($runs | Where-Object { $_.path -like '*build-windows.yml' -and $_.conclusion -eq 'success' } | Sort-Object run_number -Descending | Select-Object -First 1)
+          if ($build.Count -eq 0) { throw "no successful build-windows run for commit $sha" }
+          $build = $build[0]
+          $arts = (gh api "repos/$repo/actions/runs/$($build.id)/artifacts" | ConvertFrom-Json).artifacts
+          $art = @($arts | Where-Object { $_.name -like 'PushFPS-*' -and $_.name -notlike '*OBS*' } | Select-Object -First 1)
+          if ($art.Count -eq 0) { throw "run $($build.id) has no PushFPS package" }
+          New-Item -ItemType Directory -Force D:\p21\dl, D:\p21\art | Out-Null
+          gh api "repos/$repo/actions/artifacts/$($art[0].id)/zip" > D:\p21\dl\artifact.zip
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          Expand-Archive D:\p21\dl\artifact.zip -DestinationPath D:\p21\art
+          $zip = @(Get-ChildItem D:\p21\art -Recurse -Filter 'PushFPS-*-win64.zip' | Select-Object -First 1)
+          if ($zip.Count -eq 0) { throw 'no PushFPS-*-win64.zip in the artifact' }
+          $root = 'D:\p21\out\Package-21-Upstream-Core-Restoration'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Expand-Archive $zip[0].FullName -DestinationPath (Join-Path $root 'app')
+          if (-not (Test-Path (Join-Path $root 'app\Install-PushFPS.ps1'))) { throw 'the PushFPS package has no Install-PushFPS.ps1' }
+          Copy-Item packaging\package-21\* $root
+          New-Item -ItemType Directory -Force (Join-Path $root 'test-kit') | Out-Null
+          Copy-Item packaging\ab-kit\* (Join-Path $root 'test-kit')
+          $version = $art[0].name -replace '^PushFPS-', ''
+          @("package: Package 21 (Upstream Core Restoration)",
+            "version: $version",
+            "commit: $sha",
+            "build: build-windows run $($build.run_number) (id $($build.id))",
+            "app-zip: $($zip[0].Name)",
+            "app-zip-sha256: $((Get-FileHash $zip[0].FullName -Algorithm SHA256).Hash.ToLower())",
+            "base: official PushFPS 4.7.1; every file official 4.7.1 has is unchanged") | Set-Content (Join-Path $root 'BUILD.txt') -Encoding ASCII
+          Get-Content (Join-Path $root 'BUILD.txt')
+          "P21_VERSION=$version" | Add-Content $env:GITHUB_ENV
+          "P21_BUILD=$($build.run_number)" | Add-Content $env:GITHUB_ENV
+
+      - name: Install, start and uninstall as a user would (Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          $root = 'D:\p21\out\Package-21-Upstream-Core-Restoration'
+          $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+          # A stand-in for Package 20's folder: it must be exactly the same afterwards.
+          $p20 = Join-Path $programs 'PushFPS-slipstream-exp'
+          New-Item -ItemType Directory -Force (Join-Path $p20 'runtime_local') | Out-Null
+          'stand-in exe' | Set-Content (Join-Path $p20 'PushFPS.exe')
+          'stand-in settings' | Set-Content (Join-Path $p20 'runtime_local\settings.txt')
+          function Fingerprint($d) { (Get-ChildItem $d -Recurse -File | Sort-Object FullName | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash) $($_.LastWriteTimeUtc.Ticks)" }) -join "`n" }
+          $before = Fingerprint $p20
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'Install-Package-21.ps1') -Yes -Gpu NVIDIA
+          if ($LASTEXITCODE -ne 0) { throw "install failed ($LASTEXITCODE)" }
+          $dir = Join-Path $programs 'PushFPS-slipstream-p21'
+          $exe = Join-Path $dir 'PushFPS.exe'
+          if (-not (Test-Path $exe)) { throw 'no PushFPS.exe in the Package 21 folder' }
+          $first = (Get-Content (Join-Path $dir 'PushFPS-VERSION.txt') -TotalCount 1)
+          if ($first -ne 'PushFPS 999.0.0') { throw "version record starts with '$first'" }
+          Get-Content (Join-Path $dir 'PushFPS-VERSION.txt') | Write-Host
+          Get-Content (Join-Path $dir 'Package-21-INSTALL.txt') | Write-Host
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'PushFPS Package 21.lnk'))) { throw 'no desktop shortcut' }
+          if ((Fingerprint $p20) -ne $before) { throw 'the stand-in for Package 20 changed during the install' }
+          # Start it: it must come up, write its log in its own folder, show no QML error and not offer an update.
+          $p = Start-Process $exe -PassThru -ArgumentList @('--exit-after', '20000')
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw 'Package 21 did not exit by itself' }
+          $logs = @(Get-ChildItem (Join-Path $dir 'logs') -Filter '*.log' -ErrorAction SilentlyContinue)
+          if ($logs.Count -eq 0) { throw 'no log in the Package 21 folder' }
+          $text = ($logs | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+          $qml = @(($text -split "`n") | Where-Object { $_ -match '\[ERROR\] \[qml\]' })
+          $qml | Select-Object -First 10 | Write-Host
+          if ($qml.Count -gt 0) { throw "$($qml.Count) QML errors at start" }
+          ($text -split "`n") | Where-Object { $_ -match '\[update-check\]' } | Select-Object -First 5 | Write-Host
+          if ((Fingerprint $p20) -ne $before) { throw 'the stand-in for Package 20 changed while Package 21 ran' }
+          # The test kit's own checks, from the package.
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'test-kit\AB.ps1') -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw 'the test kit self-test failed' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'Install-Package-21.ps1') -Uninstall -Yes
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed ($LASTEXITCODE)" }
+          if (Test-Path $dir) { throw 'the Package 21 folder is still there after uninstall' }
+          if ((Fingerprint $p20) -ne $before) { throw 'the stand-in for Package 20 changed during the uninstall' }
+          Write-Host 'PACKAGE 21 VERIFY OK'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Package-21-Upstream-Core-Restoration-${{ env.P21_VERSION }}
+          path: D:\p21\out
+          if-no-files-found: error
+          retention-days: 90

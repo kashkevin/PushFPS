@@ -1,5 +1,8 @@
 // QML bridge: Playback responsibilities.
 #include "../QmlPlayerBridge_p.h"
+#include "../LiveTranslation.h"
+
+#include <regex>
 #include "veyra/pipeline/NrReuse.h"
 
 namespace veyra::ui {
@@ -15,11 +18,45 @@ bool QmlPlayerBridge::openingSource() const { return impl_->openingSource; }
 double QmlPlayerBridge::position() const { return impl_->snapshot.position; }
 double QmlPlayerBridge::duration() const { return impl_->snapshot.duration; }
 double QmlPlayerBridge::progress() const {
+    const auto& n=impl_->snapshot.network;
+    if (n.timeshiftEnabled&&n.timeshiftEndSeconds>n.timeshiftStartSeconds) {
+        const double span=n.timeshiftEndSeconds-n.timeshiftStartSeconds;
+        return std::clamp((position()-n.timeshiftStartSeconds)/span,0.0,1.0);
+    }
     const double d = impl_->snapshot.duration;
     return d > 0.01 ? std::clamp(impl_->snapshot.position / d, 0.0, 1.0) : 0.0;
 }
-QString QmlPlayerBridge::positionText() const { return mmss(impl_->snapshot.position); }
-QString QmlPlayerBridge::durationText() const { return mmss(impl_->snapshot.duration); }
+QString QmlPlayerBridge::positionText() const {
+    const auto& n=impl_->snapshot.network;
+    if(n.timeshiftEnabled&&n.timeshiftEndSeconds>n.timeshiftStartSeconds) {
+        const double behind=std::max(0.0,n.timeshiftEndSeconds-position());
+        return behind<1 ? tr("直播") : QStringLiteral("−")+mmss(behind);
+    }
+    return mmss(impl_->snapshot.position);
+}
+QString QmlPlayerBridge::durationText() const {
+    return impl_->snapshot.network.live ? tr("直播") : mmss(impl_->snapshot.duration);
+}
+bool QmlPlayerBridge::timelineSeekable() const {
+    const auto& n=impl_->snapshot.network;
+    return n.live ? n.timeshiftEnabled&&n.timeshiftEndSeconds>n.timeshiftStartSeconds : duration()>0&&!isCapture();
+}
+QVariantMap QmlPlayerBridge::liveTimeshift() const {
+    const auto& n=impl_->snapshot.network;
+    return {{"enabled",n.timeshiftEnabled},{"available",n.live&&timelineSeekable()},
+            {"start",n.timeshiftStartSeconds},{"end",n.timeshiftEndSeconds}};
+}
+double QmlPlayerBridge::timelineSeconds(double fraction) const {
+    const auto& n=impl_->snapshot.network;
+    fraction=std::clamp(fraction,0.0,1.0);
+    if(n.timeshiftEnabled)return n.timeshiftStartSeconds+fraction*(n.timeshiftEndSeconds-n.timeshiftStartSeconds);
+    return fraction*duration();
+}
+void QmlPlayerBridge::returnToLive() {
+    if(!impl_->snapshot.network.timeshiftEnabled||!timelineSeekable()) return;
+    seekTo(impl_->snapshot.network.timeshiftEndSeconds);
+    if(paused())togglePlayPause();
+}
 
 // --- source -----------------------------------------------------------------
 QString QmlPlayerBridge::sourceName() const {
@@ -33,13 +70,14 @@ QString QmlPlayerBridge::sourceSummary() const {
     // Reported values only: no upscaling claim, no invented bit depth.
     return QStringLiteral("%1x%2").arg(s.sourceWidth).arg(s.sourceHeight);
 }
+
 int QmlPlayerBridge::sourceWidth() const { return int(impl_->snapshot.sourceWidth); }
 int QmlPlayerBridge::sourceHeight() const { return int(impl_->snapshot.sourceHeight); }
 double QmlPlayerBridge::sourceFps() const { return impl_->snapshot.nominalSourceFps; }
 int QmlPlayerBridge::sourceRotation() const { return impl_->snapshot.sourceRotationDegrees; }
 int QmlPlayerBridge::previewRotation() const { return int(impl_->engine.previewView().userQuarterTurns)*90; }
 void QmlPlayerBridge::rotatePictureClockwise() {
-    if(!hasSource()||!impl_->engine.rotatePreviewClockwise(impl_->snapshot.sessionId))return;
+    if(impl_->screenCropPreview||!hasSource()||!impl_->engine.rotatePreviewClockwise(impl_->snapshot.sessionId))return;
     // An in-progress protection selection uses the previous coordinate system.
     beginProtectionDraw(QString());
     tickSubtitles();
@@ -197,6 +235,7 @@ void QmlPlayerBridge::tickPlaylist() {
 
 void QmlPlayerBridge::openPath(const QString& path) {
     if (path.isEmpty()) return;
+    impl_->screenCropPreview = false;
     endExclusionMove(false);
     impl_->exclusionSelected=-1;
     flushHdrMemory();impl_->hdrTitleApplied.clear();
@@ -230,11 +269,8 @@ void QmlPlayerBridge::openPath(const QString& path) {
     // geometry, and only then open. The presenter samples the window's client
     // size once at initialisation; opening before that point is what produced a
     // 1x1 swapchain.
-    // Only leave the current page when the user is choosing a source from home.
-    // Opening a file from the professional page keeps them there, which is what the
-    // design's source menu implies.
     if (impl_->currentPage.isEmpty() || impl_->currentPage == QLatin1String("home"))
-        emit navigate(QStringLiteral("min"));
+        emit navigate(QStringLiteral("pro"));
     if(!network)rememberSource(QStringLiteral("file"), path);
     if (impl_->preOpen) impl_->preOpen();
     auto options = impl_->options;
@@ -245,6 +281,7 @@ void QmlPlayerBridge::openPath(const QString& path) {
     options.network.level=media::networkBufferLevelFromId(impl_->prefString("networkBuffer").toStdString());
     options.network.startupPrebufferSeconds=impl_->prefs.value(QStringLiteral("networkPrebuffer"),-1).toInt();
     options.network.autoReconnect=impl_->prefBool("networkAutoReconnect",true);
+    options.network.timeshiftSeconds=impl_->prefInt("networkTimeshift",0);
     options.network.corrupt=media::corruptPolicyFromId(impl_->prefString("networkCorrupt").toStdString());
     impl_->engine.open(impl_->videoWindow, wide, options);
     impl_->openingSessionId = impl_->engine.snapshot().sessionId;
@@ -260,11 +297,61 @@ void QmlPlayerBridge::openPath(const QString& path) {
 bool QmlPlayerBridge::deinterlaceAvailable() const { return media::FFmpegDeinterlacer::available(); }
 void QmlPlayerBridge::openNetworkDialog(){emit navigate(QStringLiteral("network"));}
 bool QmlPlayerBridge::openNetworkAddress(const QString& address){
-    const QUrl url(address.trimmed(),QUrl::StrictMode);
-    if(!url.isValid()||url.host().isEmpty()||!media::networkMediaInput(wideOf(url.scheme()+QStringLiteral(":")))){
-        emit notice(tr("请输入有效的 HTTP、HTTPS 或 RTSP 视频地址"),true);return false;
+    const QString trimmed = address.trimmed();
+    const QUrl url(trimmed,QUrl::StrictMode);
+    const bool datagram = url.scheme()==QLatin1String("rtp") || url.scheme()==QLatin1String("udp");
+    if(!url.isValid()||url.host().isEmpty()||(datagram&&url.port()<=0)
+       ||!media::networkMediaInput(wideOf(url.scheme()+QStringLiteral(":")))){
+        emit notice(tr("请输入有效的 HTTP、HTTPS、RTSP、RTP 或 UDP 视频地址"),true);return false;
     }
     openPath(url.adjusted(QUrl::RemoveFragment).toString(QUrl::FullyEncoded));return true;
+}
+
+void QmlPlayerBridge::bringToFront() {
+    // Windows 只允许前台进程直接 SetForegroundWindow。点击发生在浏览器里，
+    // Veyra 是后台进程，所以第一次调用会被拒绝（任务栏闪烁）。
+    // 依次尝试：直接调用 -> 挂到前台线程 -> TOPMOST 切换强制改 Z 序。
+    for (QWindow* w : QGuiApplication::topLevelWindows()) {
+        if (!w->isVisible() || w->flags().testFlag(Qt::Tool)) continue;
+        const auto hwnd = reinterpret_cast<HWND>(w->winId());
+        if (hwnd == nullptr) continue;
+
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        w->show();
+        w->raise();
+        w->requestActivate();
+        if (SetForegroundWindow(hwnd)) {
+            log::info("playback-server", "window brought to front");
+            break;
+        }
+
+        const HWND fg = GetForegroundWindow();
+        const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        const DWORD selfThread = GetCurrentThreadId();
+        if (fgThread != 0 && fgThread != selfThread) {
+            AttachThreadInput(selfThread, fgThread, TRUE);
+            SetForegroundWindow(hwnd);
+            AttachThreadInput(selfThread, fgThread, FALSE);
+        }
+        if (GetForegroundWindow() == hwnd) {
+            log::info("playback-server", "window brought to front");
+            break;
+        }
+
+        // 系统仍拒绝：短暂置顶再取消，强制改变 Z 序后再抢一次前台。
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(hwnd);
+        if (GetForegroundWindow() == hwnd) {
+            log::info("playback-server", "window brought to front (topmost)");
+        } else {
+            log::warn("playback-server", "window could not be activated; flashing instead");
+            FlashWindow(hwnd, TRUE);
+        }
+        break;
+    }
 }
 
 void QmlPlayerBridge::togglePlayPause() {
@@ -273,7 +360,8 @@ void QmlPlayerBridge::togglePlayPause() {
     const auto& s = impl_->snapshot;
     using T = engine::TransportState;
     if (s.image || s.transport == T::Opening || s.transport == T::Stopping) return;
-    if(impl_->liveKind==QLatin1String("url")&&(s.transport==T::Ended||(s.transport==T::Paused&&s.duration<=0))){
+    if(impl_->liveKind==QLatin1String("url")&&(s.transport==T::Ended||
+       (s.transport==T::Paused&&s.duration<=0&&!s.network.timeshiftEnabled))){
         openNetworkAddress(QString::fromStdWString(impl_->sourceLabel));return;
     }
     // Capture cards and streams pause too (field request 2026-10-02): the engine stops
@@ -297,6 +385,7 @@ void QmlPlayerBridge::togglePlayPause() {
     veyra::log::info("ui-transport", pause ? "pause" : "resume");
 }
 void QmlPlayerBridge::stopPlayback() {
+    impl_->screenCropPreview = false;
     flushHdrMemory();
     impl_->playlistSession = 0;
     impl_->playlist->setPlayback(impl_->playlistPath, QStringLiteral("stopped"));
@@ -307,9 +396,13 @@ void QmlPlayerBridge::stopPlayback() {
     impl_->engine.stop();
     stopPs5Control();
 }
-void QmlPlayerBridge::seekTo(double seconds) { impl_->engine.seek(seconds); }
+void QmlPlayerBridge::seekTo(double seconds) {
+    if(!timelineSeekable())return;
+    liveTranslation_->setPlayback(impl_->snapshot.sessionId, false, true);
+    impl_->engine.seek(seconds);
+}
 void QmlPlayerBridge::seekBy(double seconds) {
-    impl_->engine.seek(std::max(0.0, impl_->snapshot.position + seconds));
+    seekTo(std::max(0.0, impl_->snapshot.position + seconds));
 }
 void QmlPlayerBridge::openUrl(const QUrl& url) {
     if(!url.isLocalFile()){openNetworkAddress(url.toString(QUrl::FullyEncoded));return;}
@@ -343,12 +436,13 @@ void QmlPlayerBridge::stepFrame(int direction) {
     impl_->engine.seek(std::max(0.0, impl_->snapshot.position + (direction > 0 ? 1.0 / 60.0 : -1.0 / 60.0)));
 }
 
-void QmlPlayerBridge::takeScreenshot() {
-    if (!hasSource()) { emit notice(tr("没有正在播放的画面，无法截图"), true); return; }
-    if(!impl_->pendingScreenshot.isEmpty()||!impl_->pendingFrameExport.isEmpty()||imageBatchActive()){emit notice(tr("请等待当前图片导出完成"),true);return;}
+bool QmlPlayerBridge::takeScreenshot() {
+    if (!hasSource()) { emit notice(tr("没有正在播放的画面，无法截图"), true); return false; }
+    if(!impl_->pendingScreenshot.isEmpty()||!impl_->pendingFrameExport.isEmpty()||imageBatchActive()||impl_->readPhase==1){emit notice(tr("请等待当前图片导出完成"),true);return false;}
     const QString folder = screenshotDirectory();
-    if (!QDir().mkpath(folder)) { emit notice(tr("截图目录不可用：%1").arg(folder), true); return; }
-    const QString name = QStringLiteral("veyra-%1.png")
+    if (!QDir().mkpath(folder)) { emit notice(tr("截图目录不可用：%1").arg(folder), true); return false; }
+    // PushFPS: a file the user finds is named after PushFPS (it was "veyra-<time>.png" until 4.1.0).
+    const QString name = QStringLiteral("pushfps-%1.png")
                              .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz")));
     const QString path = QDir(folder).filePath(name);
     impl_->engine.saveFrame(wideOf(QDir::toNativeSeparators(path)));
@@ -357,6 +451,7 @@ void QmlPlayerBridge::takeScreenshot() {
     impl_->lastScreenshot.clear();
     veyra::log::info("ui-screenshot", "requested path=" + path.toStdString());
     emit preferencesChanged();
+    return true;
 }
 
 // ---- network / server playback (#48) ------------------------------------------------
