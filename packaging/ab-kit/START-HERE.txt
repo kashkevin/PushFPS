@@ -1,0 +1,69 @@
+PUSHFPS SIDE-BY-SIDE SMOOTHNESS TEST
+====================================
+
+WHAT IT DOES
+  It shows the same picture through three versions of PushFPS, with frame generation Off, 2X and
+  3X, and measures every frame Windows puts on your screen, the same way for all three (Intel
+  PresentMon, a free tool from Intel):
+    - Official PushFPS 3.2.0   the version our fork started from (18 November)
+    - Official PushFPS 4.7.1   the latest official version (5 December), with newer stutter fixes
+    - Package 20               ours
+  It answers three questions with numbers from your own PC:
+    1. Does our version stutter more than the original it came from?
+    2. Does the latest official version stutter less?
+    3. Does frame generation itself add stutter (Off against 2X and 3X)?
+
+BEFORE YOU START
+  - About 45 minutes, and 2.5 GB of free disk space for the two official copies.
+  - Close PushFPS. Unzip this folder anywhere (for example Downloads\PushFPS-AB-Test).
+  - Recommended: record a gameplay clip of about 3 minutes on your PS5 (Create button, start a new
+    recording, drive and turn in your usual area, stop). Every recording then plays this same clip
+    from the PS5's Media Gallery, so all three versions get exactly the same frames through your
+    real capture card. If the clip shows a black picture, choose live play instead.
+  - If Windows warns that a file came from the internet, choose Run (or More info, Run anyway).
+
+ANY TIME (10 seconds, separate from the test)   double-click Check-Scheduled-Tasks.cmd
+  A read-only list of Windows' scheduled tasks, to look for what makes your PC hiccup every quarter
+  hour. It changes nothing. It asks for administrator rights because Windows hides some tasks from
+  normal users. Then tell Claude: "the task check is done".
+
+STEP 1   double-click 1-Setup.cmd   (once, about 5 minutes)
+  It downloads official PushFPS 3.2.0 (94 MB) and 4.7.1 (139 MB) from github.com/DosukaSOL/PushFPS
+  and Intel PresentMon 2.6.0 (1 MB) from github.com/GameTechDev/PresentMon, checks each file against
+  its published SHA-256, and installs the two official versions into their own folders:
+    %LOCALAPPDATA%\Programs\PushFPS-ab-3.2.0   and   %LOCALAPPDATA%\Programs\PushFPS-ab-4.7.1
+  No shortcuts, nothing else changed; Package 20 is not touched. Each official installer also
+  downloads Veyra's runtime package, as every PushFPS install does.
+
+STEP 2   double-click 2-Run-Test.cmd   (about 40 minutes)
+  Windows asks for administrator rights once: PresentMon needs them to see when each frame reaches
+  the screen. PushFPS itself still runs with your normal rights. Then follow the window:
+  - It opens each version in turn. Set each one up as the window lists, the same in all three:
+    your capture card at 4K 30, HDR as you play, NVIDIA VFG at your usual quality, Smooth frame
+    pacing ON, everything optional OFF, full screen on your gaming monitor.
+  - For each of Off, 2X and 3X: set that mode in PushFPS, come back and press Enter, then within
+    20 seconds click into PushFPS (full screen). At the high beep start the clip on your PS5 (or
+    play). It records 3 minutes; three low beeps mean it is over. Do not click anything on the
+    other monitors meanwhile: PushFPS has to stay the active window.
+  - After each recording it shows a one-line result and asks what you noticed (optional). Type R
+    and Enter to redo a recording that went wrong.
+  - It avoids the quarter hours (:00 :15 :30 :45) on purpose: your logs show a short hiccup of your
+    PC at those times, and it would spoil the comparison. It waits and tells you why.
+
+STEP 3   tell Claude: "the side-by-side test is done"
+  The measurements are saved in your PushFPS-slipstream-exp folder, in ab-results, where Claude can
+  read them. 3-Show-Report.cmd shows the table again.
+
+AFTERWARDS
+  - Package 20 keeps the test settings: turn your usual features back on when you play. A copy of
+    its settings from before the test is saved with the results.
+  - 4-Remove-Official-Copies.cmd removes the two official copies (it asks first). PresentMon is
+    only in this folder: delete the folder and it is gone.
+
+GOOD TO KNOW
+  - Nothing is uploaded. Everything stays on your PC.
+  - PresentMon measures when Windows shows each frame, not the light from the screen (that would
+    need a camera). It is the same yardstick for all three versions.
+  - Each recording is 3 minutes. Small differences between versions can be chance; large ones are not.
+  - Each version's own log is copied next to the measurements after every recording, into the
+    results folder, where PushFPS's log rotation cannot overwrite it.
