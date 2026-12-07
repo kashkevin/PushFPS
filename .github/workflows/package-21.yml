@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Take the build of this commit
         shell: pwsh
@@ -30,7 +32,18 @@ jobs:
           $repo = $env:GITHUB_REPOSITORY; $sha = $env:GITHUB_SHA
           $runs = (gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=50" | ConvertFrom-Json).workflow_runs
           $build = @($runs | Where-Object { $_.path -like '*build-windows.yml' -and $_.conclusion -eq 'success' } | Sort-Object run_number -Descending | Select-Object -First 1)
-          if ($build.Count -eq 0) { throw "no successful build-windows run for commit $sha" }
+          if ($build.Count -eq 0) {
+            # A commit that only changes the package's own files (install scripts, test kit, this workflow) uses its
+            # parent's build: the program's source must be identical, which is checked here.
+            $parent = (git rev-parse HEAD~1).Trim()
+            git diff --quiet HEAD~1 HEAD -- . ':(exclude)packaging/package-21' ':(exclude)packaging/ab-kit' ':(exclude).github/workflows/package-21.yml'
+            if ($LASTEXITCODE -ne 0) { throw "no build for $sha, and it differs from its parent outside the package's own files" }
+            $runs = (gh api "repos/$repo/actions/runs?head_sha=$parent&per_page=50" | ConvertFrom-Json).workflow_runs
+            $build = @($runs | Where-Object { $_.path -like '*build-windows.yml' -and $_.conclusion -eq 'success' } | Sort-Object run_number -Descending | Select-Object -First 1)
+            if ($build.Count -eq 0) { throw "no successful build-windows run for commit $sha or its parent $parent" }
+            Write-Host "Using the build of the parent commit $parent (only the package's own files differ)."
+            $sha = $parent
+          }
           $build = $build[0]
           $arts = (gh api "repos/$repo/actions/runs/$($build.id)/artifacts" | ConvertFrom-Json).artifacts
           $art = @($arts | Where-Object { $_.name -like 'PushFPS-*' -and $_.name -notlike '*OBS*' } | Select-Object -First 1)
@@ -51,7 +64,8 @@ jobs:
           $version = $art[0].name -replace '^PushFPS-', ''
           @("package: Package 21 (Upstream Core Restoration)",
             "version: $version",
-            "commit: $sha",
+            "program built from commit: $sha",
+            "package files from commit: $env:GITHUB_SHA",
             "build: build-windows run $($build.run_number) (id $($build.id))",
             "app-zip: $($zip[0].Name)",
             "app-zip-sha256: $((Get-FileHash $zip[0].FullName -Algorithm SHA256).Hash.ToLower())",

@@ -45,7 +45,7 @@ try {
         Write-Host "  Remove Package 21 ($Dir) with its settings and logs, and its shortcuts?"
         Write-Host '  Nothing else is removed: Package 20 and any other PushFPS stay as they are.'
         if (-not (Ask 'Remove it?')) { Write-Host '  Nothing was removed.'; return }
-        if ((Get-Running).Count -gt 0) { throw 'Package 21 is running: close it first.' }
+        if (@(Get-Running).Count -gt 0) { throw 'Package 21 is running: close it first.' }
         if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir }
         foreach ($l in @(Get-Links)) { if (Test-Path $l) { Remove-Item -Force $l } }
         Write-Host '  Removed.' -ForegroundColor Green
@@ -58,7 +58,7 @@ try {
         Write-Host '  Package 20 and any other PushFPS are not touched. No settings are copied: it starts with its own.'
         Write-Host '  The installer downloads Veyra''s runtime package (about 800 MB) from Veyra''s GitHub release.'
         if (-not (Ask 'Install Package 21 now?')) { Write-Host '  Nothing was installed.'; return }
-        if ((Get-Running).Count -gt 0) { throw 'Package 21 is running: close it first.' }
+        if (@(Get-Running).Count -gt 0) { throw 'Package 21 is running: close it first.' }
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -InstallDir $Dir -Gpu $Gpu -NoShortcuts -NoLaunch -ExperimentalExtras No -Native No
         $exe = Join-Path $Dir 'PushFPS.exe'
         if (-not (Test-Path $exe)) { throw "The installer did not finish (no PushFPS.exe in $Dir)." }
