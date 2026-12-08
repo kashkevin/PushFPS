@@ -1,0 +1,96 @@
+# Checks the side-by-side smoothness test kit (packaging/ab-kit) on a Windows runner: its own maths with
+# Windows PowerShell 5.1 and PowerShell 7, its setup end to end on the NVIDIA path the owner's PC takes
+# (pinned downloads checked against their SHA-256, the two official PushFPS installers run into their own
+# folders), and PresentMon 2.6.0 with the kit's exact arguments against official 4.7.1 starting up.
+# The test itself needs a graphics card, a capture card and a person: it runs only on the owner's PC.
+name: ab-kit-check
+
+on:
+  push:
+    branches: ['ck/ab-kit*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Self-test (Windows PowerShell 5.1)
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\ab-kit\AB.ps1 -SelfTest
+
+      - name: Self-test (PowerShell 7)
+        shell: pwsh
+        run: ./packaging/ab-kit/AB.ps1 -SelfTest
+
+      - name: Setup end to end (Windows PowerShell 5.1, unattended, NVIDIA package)
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\ab-kit\AB.ps1 -Setup -Yes -Gpu NVIDIA
+
+      - name: Both official copies and PresentMon are in place
+        shell: pwsh
+        run: |
+          foreach ($v in '3.2.0', '4.7.1') {
+            $dir = Join-Path $env:LOCALAPPDATA "Programs\PushFPS-ab-$v"
+            $exe = Join-Path $dir 'PushFPS.exe'
+            if (-not (Test-Path $exe)) { throw "missing $exe" }
+            $mb = [math]::Round(((Get-ChildItem $dir -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB)
+            Write-Host "OK $exe ($mb MB installed)"
+            Get-Content (Join-Path $dir 'PushFPS-VERSION.txt') -ErrorAction SilentlyContinue | Write-Host
+            Get-ChildItem $dir -Recurse -File -Include 'NVVideoEffects*.dll', 'nvVFX*.dll', 'NVVFX*.dll', '*VideoFrameGen*', '*frame*interp*' -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "  frame generation runtime: $($_.FullName.Substring($dir.Length))" }
+          }
+          $kit = Join-Path $env:GITHUB_WORKSPACE 'packaging\ab-kit'
+          $pm = Join-Path $kit 'tools\PresentMon-2.6.0-x64.exe'
+          if (-not (Test-Path $pm)) { throw 'PresentMon missing' }
+          Write-Host "OK $pm"
+          $dl = [math]::Round(((Get-ChildItem (Join-Path $kit 'downloads') -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB)
+          Write-Host "Kit downloads folder: $dl MB"
+
+      - name: A second setup changes nothing
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\ab-kit\AB.ps1 -Setup -Yes -Gpu NVIDIA
+
+      - name: PresentMon with the kit's arguments while official 4.7.1 starts
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\ab-kit\AB.ps1 -Probe
+
+      - name: NVIDIA runtime files of both official installs (3.2.0 and Package 20 use Veyra 2.1.9, 4.7.1 uses 2.2.1)
+        shell: pwsh
+        run: |
+          $all = @{}
+          foreach ($v in '3.2.0', '4.7.1') {
+            $dir = Join-Path $env:LOCALAPPDATA "Programs\PushFPS-ab-$v\runtime"
+            foreach ($f in Get-ChildItem $dir -Recurse -File -Include *.dll, *.exe, *.trt, *.engine, *.bin, *.onnx) {
+              $rel = $f.FullName.Substring($dir.Length)
+              if ($rel -notmatch 'nvidia|nvvfx|nvngx|cuda|nvof|tensorrt|nvinfer|vfg' -and $f.VersionInfo.CompanyName -notmatch 'NVIDIA') { continue }
+              if (-not $all.ContainsKey($rel)) { $all[$rel] = @{} }
+              $all[$rel][$v] = "{0} {1} {2}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.Substring(0, 16), $f.Length, $f.VersionInfo.FileVersion
+            }
+          }
+          $same = 0; $diff = 0
+          foreach ($rel in ($all.Keys | Sort-Object)) {
+            $a = $all[$rel]['3.2.0']; $b = $all[$rel]['4.7.1']
+            if ($a -eq $b) { $same++; Write-Host "SAME  $rel  $a" } else { $diff++; Write-Host "DIFF  $rel  3.2.0=[$a]  4.7.1=[$b]" }
+          }
+          Write-Host "NVIDIA runtime files: $same identical, $diff different or only in one"
+
+      - name: Scheduled-task check runs read-only (Windows PowerShell 5.1)
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\ab-kit\Task-Check.ps1 -NoElevate -Yes -OutDir "%RUNNER_TEMP%\task check"
+
+      - name: Scheduled-task check output
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'task check'
+          if (-not (Test-Path (Join-Path $d 'report.txt'))) { throw 'no report' }
+          $rows = @(Import-Csv (Join-Path $d 'tasks.csv'))
+          Write-Host "tasks.csv rows: $($rows.Count)"
+          if ($rows.Count -lt 5) { throw 'too few tasks listed' }
+          $rows | Where-Object { [int]$_.RepeatsEverySeconds -gt 0 } | Select-Object -First 8 Task, RepeatsEverySeconds, OnEveryQuarterHour, LastRun | Format-Table -AutoSize | Out-String | Write-Host
+

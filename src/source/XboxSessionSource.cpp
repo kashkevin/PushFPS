@@ -151,6 +151,10 @@ struct XboxSessionSource::Impl {
     OpusDecoder* opus = nullptr;
     std::vector<float> pcm;
     uint64_t audioSamples = 0;
+    // Opus RTP clock (48 kHz, RFC 7587) since the first packet, unwrapped.
+    int64_t audioRtpTicks = 0;
+    uint32_t lastAudioRtp = 0;
+    bool haveAudioRtp = false;
     bool audioDiscontinuity = true;
     bool audioReady = false;
 
@@ -240,7 +244,11 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
         log::info("xbox", "streaming region " + access.regionName + " host " + access.host);
 
         setState(XboxStats::State::Starting, L"正在唤醒主机并准备串流…");
-        p.sessionId = p.api->play(p.desc.serverId, p.desc.locale);
+        if (p.desc.streamSize != xbox::PushStreamSize::Auto) {
+            const auto e = xbox::pushStreamExtent(p.desc.streamSize);
+            log::info("xbox", "asking for a " + std::to_string(e.width) + "x" + std::to_string(e.height) + " stream");
+        }
+        p.sessionId = p.api->play(p.desc.serverId, p.desc.locale, p.desc.streamSize);
         log::info("xbox", "session " + p.sessionId);
         bool connectSent = false;
         const auto deadline = Clock::now() + std::chrono::seconds(120);
@@ -276,12 +284,21 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
             q.queue.push_back({std::move(unit), rtp, arrival, lost>0&&q.queue.empty()});
             q.queueCv.notify_one();
         };
-        callbacks.audio = [this](const uint8_t* data, size_t size, uint32_t) {
+        callbacks.audio = [this](const uint8_t* data, size_t size, uint32_t rtp) {
             auto& q = *p_;
             if (!q.audioReady || !q.opus) return;
+            // Lost packets never reach this callback: time comes from RTP, not from
+            // counting decoded samples, so a loss leaves a gap instead of pulling audio ahead.
+            if (q.haveAudioRtp) {
+                const auto advance = int32_t(rtp - q.lastAudioRtp);
+                if (advance <= 0) return; // late or repeated Opus packet
+                q.audioRtpTicks += advance;
+            }
+            q.lastAudioRtp = rtp;
+            q.haveAudioRtp = true;
             const int frames = opus_decode_float(q.opus, data, opus_int32(size), q.pcm.data(), 5760, 0);
             if (frames <= 0) { q.audioDiscontinuity = true; return; }
-            const double ptsMs = double(q.audioSamples) * 1000.0 / 48000.0;
+            const double ptsMs = double(q.audioRtpTicks) / 48.0;
             const bool accepted = audio_.push(q.pcm.data(), size_t(frames) * 2 * sizeof(float), ptsMs, q.audioDiscontinuity);
             if (!q.audioSamples) log::info("xbox-audio", std::format("first Opus block samples={} accepted={}", frames, accepted));
             q.audioDiscontinuity = false;
@@ -333,6 +350,7 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
 
         ApiSignaling signaling(*p.api, p.sessionId);
         std::string error;
+        p.rtc.setStreamSize(p.desc.streamSize);
         if (!p.rtc.start(signaling, &error)) {
             // SDP/service failures happen before an ICE/UDP connection is attempted.
             // Keep the actual stage instead of diagnosing every failure as a firewall.
@@ -435,7 +453,7 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
 
 void XboxSessionSource::decodeLoop() {
     auto& p = *p_;
-    bool seenKeyframe = false, recovering = false, forceSoftware = false;
+    bool seenKeyframe = false, recovering = false, forceSoftware = p.desc.softwareDecode;
     xbox::VideoDecodeRecovery recovery;
     int64_t lastPts = -1;
     uint32_t lastRtp = 0;
@@ -548,6 +566,20 @@ void XboxSessionSource::decodeLoop() {
         if (unsigned(frame->width) != p.width || unsigned(frame->height) != p.height) {
             p.width = unsigned(frame->width);
             p.height = unsigned(frame->height);
+        }
+        // PushFPS: decoded on the processor, the picture was scaled into a target of the size guessed at the
+        // start. The next target takes the stream's real size, so a 720p stream is not blown up to the guess
+        // (or a 1080p one squeezed into it).
+        if (!hardware) {
+            const auto [codedWidth, codedHeight] = p.decoder.lastCodedSize();
+            if (codedWidth > 0 && codedHeight > 0 && codedWidth % 2 == 0 && codedHeight % 2 == 0 &&
+                codedWidth <= 8192 && codedHeight <= 8192 &&
+                (unsigned(codedWidth) != p.width || unsigned(codedHeight) != p.height)) {
+                log::info("xbox", std::format("software decode: stream is {}x{}, target was {}x{}; next frames use the stream's size",
+                    codedWidth, codedHeight, p.width, p.height));
+                p.width = unsigned(codedWidth);
+                p.height = unsigned(codedHeight);
+            }
         }
 
         Impl::Meta frameMeta{pts,unit.arrival,unit.rtp,host100ns(),host100ns()};

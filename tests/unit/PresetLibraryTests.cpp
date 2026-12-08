@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string_view>
+#include <vector>
 
 using namespace veyra::engine;
 
@@ -173,8 +174,9 @@ __declspec(noinline) void testNodeEditorSession() {
           "editor session: invalid detached parameters cannot overwrite session");
     { std::ofstream file(sidecar, std::ios::binary | std::ios::trunc); file << validBytes << "unexpected"; }
     ChainSessionStore corrupt(path);
-    check(!corrupt.load(*restored) && *restored == *session && !corrupt.save(*session),
-          "editor session: corrupt sidecar retained without falling back or half-loading");
+    // PushFPS 4.5.1: the unreadable file is moved aside whole and saving goes on (it blocked every later save).
+    check(!corrupt.load(*restored) && *restored == *session, "editor session: corrupt sidecar not half-loaded");
+    check(corrupt.save(*session), "editor session: saving goes on after a corrupt sidecar was moved aside");
     std::filesystem::remove(sidecar);
 }
 
@@ -657,7 +659,27 @@ __declspec(noinline) int testExistingPresets() {
         ChainSessionStore corrupt(path);
         const auto before = restored;
         check(!corrupt.load(restored) && restored == before, "corrupt session does not partially mutate live state");
-        check(!corrupt.save(session) && read().find("999") != std::string::npos, "corrupt source is never overwritten");
+        {
+            // PushFPS 4.5.1: never overwritten: moved aside whole, and saving goes on to a fresh file.
+            bool kept = false;
+            for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(path).parent_path()))
+                if (entry.path().filename().wstring().find(std::filesystem::path(path).filename().wstring() + L".unreadable-") == 0) {
+                    std::ifstream aside(entry.path(), std::ios::binary);
+                    const std::string bytes((std::istreambuf_iterator<char>(aside)), std::istreambuf_iterator<char>());
+                    kept = kept || bytes.find("999") != std::string::npos;
+                    aside.close();
+                    std::filesystem::remove(entry.path());
+                }
+            check(kept, "a corrupt session is kept whole under another name");
+            check(corrupt.save(session), "saving goes on after a corrupt session");
+            // What that save wrote (a newer session format goes to a file of its own) is taken away again, so
+            // the next check reads the base file alone.
+            const auto base = std::filesystem::path(path).filename().wstring();
+            std::vector<std::filesystem::path> written;
+            for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(path).parent_path()))
+                if (entry.path().filename().wstring().rfind(base + L".", 0) == 0) written.push_back(entry.path());
+            for (const auto& file : written) std::filesystem::remove(file);
+        }
         { std::ofstream file(path, std::ios::binary | std::ios::trunc); file << validBytes << "trailing"; }
         ChainSessionStore trailing(path);
         check(!trailing.load(restored) && restored == before, "trailing session data is rejected transactionally");
@@ -1460,11 +1482,32 @@ __declspec(noinline) void testDedupModeMigration() {
               "dedup migration: an unknown mode is refused without overwriting the valid preset");
     }
 }
+__declspec(noinline) void testAutomaticMultiplierCompatibility() {
+    auto session = std::make_unique<ChainSession>(ChainSession::initial(sample()));
+    check(session->select(ChainMode::Node), "auto FG: initialize editor mode");
+    auto editor=std::make_shared<NodeEditorDocument>();
+    editor->nodes=session->configurations[1].chain;
+    check(editor->layout.initialize(editor->nodes).accepted,"auto FG: initialize editor layout");
+    editor->globals=static_cast<const ChainGlobalSettings&>(session->configurations[1]);
+    editor->nodes.fgAutoMultiplier=true;
+    session->configurations[1].editor=editor;
+    session->configurations[0].chain.fgAutoMultiplier=true;
+    const auto path=scratch(L"auto-fg-session.v1");
+    ChainSessionStore writer(path);
+    check(writer.save(*session),"auto FG: session v17 with independent editor serializes");
+    auto restored=std::make_unique<ChainSession>();ChainSessionStore reader(path);
+    check(reader.load(*restored)&&*restored==*session,"auto FG: list and editor flags survive restart");
+    PresetLibrary library(scratch(L"auto-fg-library.v1"));library.setIncludeBuiltins(false);library.load();
+    PresetEntry entry;entry.name=L"auto FG";entry.kind=ChainMode::Node;
+    entry.chain=session->configurations[1].chain;entry.nodeConfiguration=session->configurations[1];
+    check(library.put(entry),"auto FG: preset with editor v17 serializes");
+}
 int main(int argc,char** argv) {
     if(argc==2&&std::string_view(argv[1])=="--dedup-migration"){
         testDedupModeMigration();testFlowStorage();testFlowApplication();return failures?1:0;
     }
     testDedupModeMigration();
+    testAutomaticMultiplierCompatibility();
     testOutputControlStorage();
     testEffectNodeStorage();
     testDlaaStorage();

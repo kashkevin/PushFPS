@@ -41,8 +41,12 @@ VPage {
     signal videoHeightEdited(real height)
     // The status summary can wrap and the transport gains a row on narrow
     // windows. The native video host must use this same responsive geometry.
+    readonly property bool shortLayout: height < 400
+    readonly property real minimumVideoCardHeight: shortLayout ? statsBar.height + 44 : 180
+    readonly property real maximumVideoCardHeight:
+        Math.max(minimumVideoCardHeight, height - 28 - 10 - (shortLayout ? 110 : 200))
     readonly property real videoCardHeight: Math.max(statsBar.height + 1,
-        Math.min(root.videoHeight, Math.max(180, root.height - 28 - 10 - 200)))
+        Math.min(root.videoHeight, maximumVideoCardHeight))
     readonly property rect videoViewport: Qt.rect(14, 14, Math.max(1, root.width - 28),
         Math.max(1, root.videoCardHeight - statsBar.height))
     // Where a node picked from the add menu lands (world coordinates).
@@ -407,12 +411,13 @@ VPage {
             // .nv-bar: transport, then the stats strip.
             Rectangle {
                 id: statsBar
+                readonly property bool tight: width < 800
                 readonly property bool compact: width < nodeSourceBtn.implicitWidth + nodePresetBtn.implicitWidth
                     + nodeModeSwitch.implicitWidth + nodeOrbs.implicitWidth + 3 * 32 + 32 + 8 * 8 + 360
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                height: (compact ? 72 : 40) + nodeStatus.implicitHeight + 8
+                height: root.shortLayout ? 40 : (compact ? 72 : 40) + nodeStatus.implicitHeight + 8
                 color: Theme.card
 
                 GridLayout {
@@ -451,6 +456,7 @@ VPage {
                     // .nv-stats: each entry separated by a hairline, mono numbers.
                     Flickable {
                         objectName: "node-stats-scroll"
+                        visible: !root.shortLayout
                         Layout.row: statsBar.compact ? 1 : 0
                         Layout.column: statsBar.compact ? 0 : 4
                         Layout.columnSpan: statsBar.compact ? 8 : 1
@@ -508,7 +514,16 @@ VPage {
                     }
 
                     // Total time / GPU / output-vs-target orbs (replace "已测增强 P95").
-                    ProPage.PerfOrbs { id: nodeOrbs; Layout.row: 0; Layout.column: statsBar.compact ? 4 : 5; objectName: "node-perf-orbs"; size: 32; showLabels: false; spacing: 6 }
+                    ProPage.PerfOrbs {
+                        id: nodeOrbs
+                        objectName: "node-perf-orbs"
+                        visible: !root.shortLayout && !statsBar.tight
+                        Layout.row: 0
+                        Layout.column: statsBar.compact ? 4 : 5
+                        size: 32
+                        showLabels: false
+                        spacing: 6
+                    }
                     VButton {
                         Layout.row: 0; Layout.column: statsBar.compact ? 5 : 6
                         objectName: "node-fullscreen"
@@ -535,12 +550,14 @@ VPage {
                         objectName: "node-preset-button"
                         iconName: "nodes"
                         trailingIcon: "down"
-                        maxTextWidth: 150
+                        maxTextWidth: statsBar.tight ? 90 : 150
                         text: qsTr("节点预设：") + veyra.currentPresetName
+                        tip: text
                         onClicked: nodePresetMenu.openAt(this, "down")
                     }
                     ProPage.StatusSummary {
                         id: nodeStatus
+                        visible: !root.shortLayout
                         Layout.row: statsBar.compact ? 2 : 1
                         Layout.column: 0
                         Layout.columnSpan: statsBar.compact ? 8 : 9
@@ -574,8 +591,8 @@ VPage {
                 property real origin: 0
                 onActiveChanged: if (active) origin = root.videoHeight
                 onActiveTranslationChanged: if (active) {
-                    const most = Math.max(180, root.height - 28 - 10 - 200)
-                    root.videoHeightEdited(Math.round(Math.max(180, Math.min(most, origin + activeTranslation.y))))
+                    const height = Math.min(root.maximumVideoCardHeight, origin + activeTranslation.y)
+                    root.videoHeightEdited(Math.round(Math.max(root.minimumVideoCardHeight, height)))
                 }
             }
         }
@@ -583,13 +600,14 @@ VPage {
         // --- canvas --------------------------------------------------------
         Rectangle {
             id: canvasCard
+            objectName: "node-canvas"
             // Over the fullscreen picture the canvas is a cover like any panel.
             readonly property bool videoCover: root.overlay
             property real coverRadius: radius
             Layout.fillWidth: true
             Layout.fillHeight: true
             radius: Theme.rCard
-            color: Theme.light ? "#E9ECE5" : Theme.black ? "#000000" : "#0A0A0D"
+            color: Theme.light ? "#E9ECE5" : Theme.black ? "#000000" : Theme.tinted ? Theme.bgMid : "#0A0A0D"
             border.width: 1
             border.color: Theme.stroke
             clip: true
@@ -779,7 +797,8 @@ VPage {
                                 id: nodeVolume
                                 objectName: "node-out-volume"
                                 Layout.fillWidth: true
-                                from: 0; to: 1; value: veyra.volume; inputScale: 100
+                                from: 0; to: veyra.maximumVolume; value: veyra.volume; inputScale: 100
+                                valueFromModel: true; defaultValue: 1
                                 onMoved: value => veyra.volume = value
                             }
                             VSliderValue { slider: nodeVolume; text: Math.round(veyra.volume * 100) + "%"; color: Theme.t2; pixelSize: 10 }
@@ -987,7 +1006,7 @@ VPage {
                 objectName: "node-canvas-tools"
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 12 + 16 + 8
+                anchors.bottomMargin: root.shortLayout && !root.overlay ? 8 : 36
                 z: 4
                 width: toolsRow.implicitWidth + 8
                 height: toolsRow.implicitHeight + 8
@@ -1044,7 +1063,7 @@ VPage {
                 height: 18
                 radius: 5
                 color: Theme.shade(10, 10, 13, 0.85)
-                visible: segments.length > 0
+                visible: segments.length > 0 && (!root.shortLayout || root.overlay)
                 readonly property var hues: ({ sr: "#6EA8FF", nr: "#FF8A3D", color: "#A8A8B8", "video-hdr": "#E58BD9", aa: "#7FD4FF",
                                                "frame-generation": "#3DDC84", protection: "#E7B868" })
                 readonly property var segments: {
@@ -1155,7 +1174,7 @@ VPage {
         onXChanged: wires.requestPaint()
         onYChanged: wires.requestPaint()
         radius: 10
-        color: Theme.light ? "#FFFFFF" : Theme.black ? "#121215" : "#1D1D22"
+        color: Theme.light ? "#FFFFFF" : Theme.black ? "#121215" : Theme.tinted ? Theme.popover : "#1D1D22"
         border.width: 1
         border.color: Theme.stroke2
         Item {
@@ -1210,7 +1229,7 @@ VPage {
         width: node.type === "color" ? 360 : ["nr", "protection", "exclusion"].indexOf(node.type)>=0 ? 320 : 272
         height: body.implicitHeight
         radius: 10
-        color: Theme.light ? "#FFFFFF" : Theme.black ? "#121215" : "#1D1D22"
+        color: Theme.light ? "#FFFFFF" : Theme.black ? "#121215" : Theme.tinted ? Theme.popover : "#1D1D22"
         opacity: (node.enabled ? 1 : 0.74) * lifeOpacity
         property real lifeScale: 1
         property real lifeOpacity: 1
@@ -1618,14 +1637,19 @@ VPage {
                     VSelect {
                         objectName: "node-fg-backend"
                         options: veyra.fgBackendChoices
-                        value: (options.find(o => o.id === veyra.fgBackendName) || options[0]).label
+                        value: (options.find(o => o.id === veyra.fgBackendName) || options[0] || {}).label || ""
+                        displayValue: Support.fgBackendShortLabel(selectedOption) || value
                         onPicked: id => veyra.fgBackendName = id
                     }
                 }
                 VRow {
                     label: qsTr("倍率")
+                    // 档位与作者原版一致（只有数字档）；自动选择由下方独立开关控制。
                     hint: veyra.fgDisplayHint.length > 0 ? veyra.fgDisplayHint : veyra.fgMaxMultiplier + qsTr("X 为上限")
                     hintColor: veyra.fgDisplayHint.length > 0 ? Theme.warn : Theme.t3
+                    // (PushFPS 4.2.2) One of the two is shown; in one layout they can never stand on top of each other.
+                    RowLayout {
+                    spacing: 0
                     VSeg {
                         objectName: "node-fg-multiplier"
                         visible: veyra.fgBackendName !== "vfg"
@@ -1639,6 +1663,7 @@ VPage {
                         options: veyra.fgMultiplierChoices
                         value: String(veyra.fgMultiplier) + "X"
                         onPicked: id => veyra.fgMultiplier = Number(id)
+                    }
                     }
                 }
                 VRow {
@@ -1679,11 +1704,53 @@ VPage {
                     hint: qsTr("实时采集 2X 时，当前档来不及赶上屏幕刷新，这一对帧就改用下一档，不丢帧也不加延迟。多占约 2 GB 显存，显存不够时不生效")
                     VSwitch { objectName: "node-vfg-auto-regulate"; checked: veyra.vfgAutoRegulate; onToggled: checked => veyra.vfgAutoRegulate = checked }
                 }
+                // PushFPS: adaptive multiplier, Frame Pacing Repair and Live HUD Lock, as in the list view (ProPage.qml).
                 VRow {
+                    label: qsTr("自适应倍率")
+                    visible: !veyra.presentationOwned && (veyra.fgMultiplierChoices || []).some(o => parseInt(o.id) > 2)
+                    hint: qsTr("倍率作为上限：按测得的游戏帧率，每对画面选择最接近目标帧率（输出上限或显示器刷新率）的倍率。需要开启自动去重")
+                    VSwitch {
+                        objectName: "node-fg-adaptive"
+                        checked: veyra.fgAdaptive
+                        onToggled: checked => {
+                            veyra.fgAdaptive = checked
+                            if (checked && Number(veyra.contentRate) === 0) veyra.contentRate = 1
+                        }
+                    }
+                }
+                VRow {
+                    label: qsTr("帧节奏修复")
+                    visible: !veyra.presentationOwned
+                    hint: qsTr("把出帧不均匀的锁帧游戏重新对齐到均匀的时间，每帧最多晚一次刷新。需要开启自动去重")
+                    VSwitch {
+                        objectName: "node-pacing-repair"
+                        checked: veyra.pacingRepair
+                        onToggled: checked => {
+                            veyra.pacingRepair = checked
+                            if (checked && Number(veyra.contentRate) === 0) veyra.contentRate = 1
+                        }
+                    }
+                }
+                VRow {
+                    label: qsTr("实时 HUD 锁定")
+                    visible: !veyra.presentationOwned
+                    hint: qsTr("每一帧找出静止且有边缘的像素（文字、准星、血条），补出来的帧在这些位置用真实帧的像素")
+                    VSwitch { objectName: "node-hud-lock"; checked: veyra.hudLock; onToggled: checked => veyra.hudLock = checked }
+                }
+                VRow {
+                    id: nodeFgMotionRow
+                    objectName: "node-fg-motion-row"
                     label: qsTr("补帧运动来源")
-                    visible: veyra.fgBackendName !== "vfg"
-                    hint: qsTr("XeSS 默认零运动；FSR 仍有自身的光流计算")
-                    VSeg { objectName: "node-fg-motion"; options: [{id:"0",label:qsTr("零运动")},{id:"1",label:qsTr("光流")}]; current: String(veyra.fgMotionSource); onPicked: id => veyra.fgMotionSource = Number(id) }
+                    // (PushFPS 4.3.1) As in the list (ProPage.qml): shown for every method, greyed out with
+                    // the reason for the methods that work out the motion themselves.
+                    readonly property bool ownMotion: ["vfg", "amdfrc", "pushflow"].indexOf(veyra.fgBackendName) >= 0
+                    hint: ownMotion ? qsTr("当前补帧方式自行估算运动，不使用此选项") : qsTr("XeSS 默认零运动；FSR 仍有自身的光流计算")
+                    VSeg {
+                        objectName: "node-fg-motion"
+                        options: [{id:"0",label:qsTr("零运动"),disabled:nodeFgMotionRow.ownMotion},{id:"1",label:qsTr("光流"),disabled:nodeFgMotionRow.ownMotion}]
+                        current: nodeFgMotionRow.ownMotion ? "" : String(veyra.fgMotionSource)
+                        onPicked: id => { if (!nodeFgMotionRow.ownMotion) veyra.fgMotionSource = Number(id) }
+                    }
                 }
                 VRow {
                     label: qsTr("严格补帧节奏")
@@ -1691,6 +1758,19 @@ VPage {
                     VSwitch { checked: veyra.fgStrict; onToggled: checked => veyra.fgStrict = checked }
                 }
                 NvidiaLowLatencyEditor { namePrefix: "node" }
+                VRow {
+                    objectName: "node-fg-auto-multiplier"
+                    label: qsTr("自动选择倍率")
+                    visible: veyra.fgAutoMultiplierAvailable
+                    hint: veyra.fgAutoMultiplierEnabled
+                          ? qsTr("按源帧率和输出上限自动选档；源帧率超过上限时关闭补帧")
+                          : qsTr("关闭时按手动选的倍率 · 默认关闭")
+                    hintBelow: veyra.fgAutoMultiplierEnabled
+                    VSwitch {
+                        checked: veyra.fgAutoMultiplierEnabled
+                        onToggled: checked => veyra.fgAutoMultiplierEnabled = checked
+                    }
+                }
                 VRow {
                     visible: !veyra.nvidiaLowLatencyAvailable
                     label: qsTr("低延迟队列")

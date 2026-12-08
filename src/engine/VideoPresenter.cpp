@@ -1,9 +1,16 @@
 #include "veyra/engine/VideoPresenter.h"
+#include "veyra/engine/PushDisplayCap.h"
+#include "veyra/engine/PushPresentScaling.h"
+#include "veyra/engine/PushCompareLine.h"
+#include "veyra/engine/PushMeasureClock.h"
+#include "veyra/engine/DoviCurveAdapter.h" // custom: Dolby Vision level 1 -> curve
 #include "veyra/engine/PresentationGeometry.h"
+#include "veyra/engine/PushAmbient.h"
 #include "veyra/pipeline/EnhanceGraph.h"
 #include "veyra/gfx/D3D12DeviceContext.h"
 #include "veyra/gfx/CommandSlotRing.h"
 #include "veyra/sink/ImageExportSink.h"
+#include <cstdlib> // std::getenv (custom: Dolby Vision follow switch)
 #include <array>
 #include <memory>
 namespace veyra::engine {
@@ -37,6 +44,11 @@ bool VideoPresenter::open(gfx::D3D12DeviceContext& ctx,HWND window,pipeline::Enh
     // A graph change on the same chain (reuse) keeps the display state and the
     // VRR presentation; a new chain starts them at the end (startDisplayState).
     viewWidth_=viewHeight_=0;bufferMonitor_=nullptr;monitorWidth_=monitorHeight_=0;
+    refreshMonitor_=nullptr;
+    hdrPeakInfo_={};
+    latestDovi_={}; // A new chain never inherits the previous source's RPU.
+    smoothedStartNits_=0.0f;
+    avgEmaSeeded_=false; peakEmaSeeded_=false;
     ++generation_;
     Status st=Status::Ok;
     // Keep one presentation queue for the native chain's lifetime. A later
@@ -85,12 +97,12 @@ bool VideoPresenter::open(gfx::D3D12DeviceContext& ctx,HWND window,pipeline::Enh
     }
     if(!reuse&&!sink_.initialize(ctx.device(),queue,d,st))return false;
     if(reuse)veyra::log::info("present-reuse",std::format("retained native swapchain generation={} format={} fg={} output={}x{}; rebinding drained graph descriptors",generation_,unsigned(graph.outputFormat()),graph.fgEnabled(),graph.workWidth(),graph.workHeight()));
-    pass_={};rtvs_.Reset();compositeTarget_.Reset();exclusionUiTarget_.Reset();exclusionHudlessTarget_.Reset();
+    pass_={};ambient_={};rtvs_.Reset();compositeTarget_.Reset();exclusionUiTarget_.Reset();exclusionHudlessTarget_.Reset();
     exclusionUiEnabled_=graph.xessEnabled()&&graph.exclusionEnabled();
     std::vector<uint8_t> vs,ps;
     // The output pool contains both parities of every generated subframe.
     // Comparison references follow it; derive offsets to cover VFG through 8X.
-    if(!pipeline::loadShaderBytes("PresentBlit_vs.dxil",vs)||!pipeline::loadShaderBytes("PresentBlit_ps.dxil",ps)||!pass_.create(ctx.device(),vs,ps,pipeline::kOutputPoolSlots+8,graph.outputFormat(),16))return false;
+    if(!pipeline::loadShaderBytes("PresentBlit_vs.dxil",vs)||!pipeline::loadShaderBytes("PresentBlit_ps.dxil",ps)||!pass_.create(ctx.device(),vs,ps,pipeline::kOutputPoolSlots+9,graph.outputFormat(),16))return false;
     if(sink_.xess()){
         std::vector<uint8_t> cs;
         if(!pipeline::loadShaderBytes("PresentMotion.dxil",cs)||!presentMotionPass_.create(ctx.device(),cs,4,1,1,16))return false;
@@ -123,6 +135,13 @@ bool VideoPresenter::open(gfx::D3D12DeviceContext& ctx,HWND window,pipeline::Enh
     if(exclusionUiEnabled_)for(unsigned i=0;i<2;++i)
         pipeline::makeSrv(ctx.device(),graph.unmaskedVideo(i),graph.outputFormat(),
             {pass_.heap->GetCPUDescriptorHandleForHeapStart().ptr+size_t(pipeline::kOutputPoolSlots+6+i)*pass_.increment});
+    // PushFPS ambient fill (engine/PushAmbient.h): a blurred copy of each frame for the bars beside the
+    // picture, one more view after the eight above. Optional: if it cannot be made the bars stay black.
+    // XeSS presents through its own swap chain proxy and draws the frame differently: not there.
+    if(!sink_.xess()&&ambient_.initialize(ctx.device(),pipeline::kOutputPoolSlots)){
+        for(unsigned i=0;i<pipeline::kOutputPoolSlots;++i)ambient_.setSource(ctx.device(),i,i<2?graph.videoFrameResource(i):graph.generatedFrameResource(i-2),graph.outputFormat());
+        ambient_.stageResult(pass_.heap.Get(),pipeline::kOutputPoolSlots+8);
+    }
     if(!reuse)startDisplayState();
     return true;
 }
@@ -133,14 +152,12 @@ bool VideoPresenter::prepareGraphChange(){
     // Retain metadataSent_: a new graph disabling metadata must clear the
     // hint that is still attached to the retained DXGI chain.
     metadataDirty_=true;metadataAttempt_={};sourceMetadata_={};
-    reflex_.close();reflexFrame_=reflexInputFrame_=0;
-    return true;
+    reflex_.close();reflexFrame_=reflexInputFrame_=0;    return true;
 }
 bool VideoPresenter::refresh(ID3D12Device* device){
     // ResizeBuffers keeps the swapchain object and may retain its metadata.
     // Request a resend without forgetting an active hint that must be cleared
     // if the user disables metadata immediately after a resize.
-    metadataDirty_=true;metadataAttempt_={};
     Microsoft::WRL::ComPtr<ID3D12Resource> bb;
     for(unsigned i=0;i<3;++i){
         bb.Reset();const HRESULT hr=sink_.swapChain()->GetBuffer(i,IID_PPV_ARGS(&bb));
@@ -186,6 +203,8 @@ bool VideoPresenter::refresh(ID3D12Device* device){
     return true;
 }
 bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& sharedRing,pipeline::EnhanceGraph& graph,unsigned slot,bool generated,bool referencesValid,int comparison,bool baseReference,float split,pipeline::FrameIdentity identity,PreviewView view,int64_t sourcePts100ns,bool retainUnchanged) {
+    // One call only: whatever happens below, the next present starts without it.
+    ID3D12Resource* const creator=captureCreator_;const bool creatorGenerated=captureCreatorGenerated_;captureCreator_=nullptr;captureCreatorGenerated_=false;
     const auto reflexFrame=reflexFrame_;reflexFrame_=0;
     auto& ring=presentationQueue_?presentationRing_:sharedRing;
     auto* fence=presentationFence_?presentationFence_.Get():ctx.fence();
@@ -224,29 +243,96 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
     const bool needsDisplayPeak=hdrBaseline.enabled||(metadataBaseline.enabled&&
         (metadataBaseline.masteringPeakNits||metadataBaseline.maxCllNits||metadataBaseline.maxFallNits));
     if(graph.hdrOutput()&&needsDisplayPeak&&hdrBaseline.displayPeakNits==0){
-        // The panel's own peak from the shared display state: no driver call here
-        // (this thread used to build a DXGI factory for it every 2 s).
         const auto monitor=MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST);
         gfx::PresentSink::DisplayPeakInfo peak{};
         if(displayStates_)if(const auto known=displayStates_->state(monitor))
-            peak={known->color.peakNits,known->color.fullFrameNits,known->color.minNits,known->color.peakValid};
-        if(peak.valid!=hdrPeakInfo_.valid||peak.peakNits!=hdrPeakInfo_.peakNits)retainedFrame_.reset();
+            peak={known->color.peakNits,known->color.fullFrameNits,known->color.minNits,known->color.peakValid,
+                  known->color.peakPlausible,known->color.peakTrust};
+        // PushFPS 4.0: only a report that can be trusted scales the curve; one that is the signal's
+        // ceiling leaves the curve at its reference (gfx/PushDisplayPeak.h). The kept frame is drawn
+        // again when the peak the curve really works with changes, not whenever the report does.
+        hdrBaseline.displayPeakNits=gfx::displayPeakForCurve(0,peak.peakNits,peak.plausible);
+        if(hdrBaseline.displayPeakNits!=gfx::displayPeakForCurve(0,hdrPeakInfo_.peakNits,hdrPeakInfo_.plausible))retainedFrame_.reset();
+        if(peak.valid!=hdrPeakInfo_.valid||peak.peakNits!=hdrPeakInfo_.peakNits||peak.trust!=hdrPeakInfo_.trust)
+            veyra::log::info("hdr-peak",std::format("display report valid={} trust={} peak={} fullFrame={} black={:.4f} curvePeak={} (0 = the curve's reference; a peak set by hand always wins)",
+                peak.valid?1:0,gfx::displayPeakTrustName(peak.trust),peak.peakNits,peak.fullFrameNits,peak.minNits,hdrBaseline.displayPeakNits));
         hdrPeakInfo_=peak;
-        if(hdrPeakInfo_.valid)hdrBaseline.displayPeakNits=std::clamp(hdrPeakInfo_.peakNits,100u,10000u);
     }
     HdrCurveSettings hdrCurve;HdrMetadataSettings hdrMetadata;
     resolveHdrTuning(hdrBaseline,graph.hdrMetadata(),hdrCurve,hdrMetadata);
-    applyHdrMetadata(graph,hdrMetadata,hdrCurve,identity);
+    // Custom: follow Dolby Vision level 1. Only the highlight start (and the
+    // peak cap under the user's ceiling) moves; shadow lift, mid-gray and
+    // roll-off strength stay exactly what the user set, so the picture is never
+    // silently re-shaded. hdrCurve itself stays the static curve for the
+    // display metadata and the coverage probe, and nothing is applied at all
+    // unless the switch is on: the delivered image is unchanged otherwise.
+    // VEYRA_DOVI_FOLLOW stays as a test override while the switch is checked.
+    const bool followDovi=latestDovi_.valid&&(graph.doviFollow()||std::getenv("VEYRA_DOVI_FOLLOW")!=nullptr);
+    // Average brightness, smoothed over ~0.5 s so the knee does not breathe with
+    // every frame. A large jump (scene change) resets the window instead of
+    // dragging the old value along.
+    double smoothedAvgPq=-1.0;
+    if(followDovi&&latestDovi_.valid){
+        const double avgPq=latestDovi_.avgPq;
+        if(avgPq>0.0){
+            const bool reset=!avgEmaSeeded_||(avgEma_>0.0&&(avgPq>avgEma_*3.0||avgPq<avgEma_/3.0));
+            if(reset){avgEma_=avgPq;avgEmaSeeded_=true;}
+            else avgEma_+=(avgPq-avgEma_)*0.2;
+            smoothedAvgPq=avgEma_;
+        }
+    }
+    // Custom: smooth the peak the same way. The knee is peak * 0.85, so an
+    // unsmoothed peak turns every bright frame into a step in the curve - which is
+    // what "the follow flickers" meant in practice. Same window and same
+    // scene-change reset as the average, so a cut does not drag the old value in.
+    double smoothedPeakPq=-1.0;
+    if(followDovi&&latestDovi_.valid){
+        const double peakPq=latestDovi_.maxPq;
+        // A frame claiming more than 4000 nits is not a real master - the HDR10+ test
+        // clip carries frames at maxscl = 1.0, i.e. 10000 nits. Following such a frame
+        // pins the knee at its ceiling for one frame and drops it the next, which is
+        // exactly the flicker being chased. Ignore it and hold the last sane value.
+        constexpr double kMaxSanePeakNits=4000.0;
+        const bool sane=peakPq>0.0&&engine::pqToNits(peakPq)<=kMaxSanePeakNits;
+        if(sane){
+            const bool reset=!peakEmaSeeded_||(peakEma_>0.0&&(peakPq>peakEma_*3.0||peakPq<peakEma_/3.0));
+            if(reset){peakEma_=peakPq;peakEmaSeeded_=true;}
+            else peakEma_+=(peakPq-peakEma_)*0.2;
+            smoothedPeakPq=peakEma_;
+        }else if(peakEmaSeeded_){
+            smoothedPeakPq=peakEma_;   // hold: an implausible frame must not move the curve
+        }
+    }
+    HdrCurveSettings effective=followDovi?engine::doviCurveFromLevel1(latestDovi_,hdrCurve,graph.doviFollowAverage(),smoothedAvgPq,smoothedPeakPq):hdrCurve;
+    // Custom: smooth the value that actually reaches the blit. Smoothing the peak is
+    // not enough: the knee goes through clamp() and min(user), both of which flatten
+    // or step, so the output can jump while the input is already smooth. This is what
+    // the sky flicker on the HDR10+ test clip actually was.
+    if(followDovi&&graph.hdrOutput()){
+        const float target=float(effective.highlightStartNits);
+        if(smoothedStartNits_<=0.0f)smoothedStartNits_=target;
+        else smoothedStartNits_+=(target-smoothedStartNits_)*0.12f;
+        effective.highlightStartNits=unsigned(std::lround(smoothedStartNits_));
+    }else{
+        smoothedStartNits_=0.0f;
+    }
+    // The trace is its own gate: a user who turns the switch on must not get a
+    // line per frame pair for the length of a film. It also records the switch
+    // itself, so "RPU present but the setting did not arrive" is diagnosable.
+    const bool traceDovi=latestDovi_.valid&&std::getenv("VEYRA_DOVI_TRACE")!=nullptr;
     const RetainedFrame retained{graph.presentationReadyFenceObject(slot,generated),graph.presentationReadyFence(slot,generated),
         slot,unsigned(rc.right),unsigned(rc.bottom),generated,referencesValid,baseReference,IsWindowVisible(window_)!=FALSE,
-        comparison,split,view,identity,MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST),graph.hdrOutput()?hdrCurve:HdrCurveSettings{}};
+        comparison,split,view,identity,MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST),graph.hdrOutput()?effective:HdrCurveSettings{},pushAmbientFill()};
     // Pausing keeps the last flip-model buffer visible. Re-submit only when
     // its producer fence, view, comparison, visibility, monitor or size changes.
     // Deferred resize must keep polling until the actual buffers match.
-    if(retainUnchanged&&retained.producer&&retained.fence&&retainedFrame_&&*retainedFrame_==retained&&
+    if(retainUnchanged&&(!capture_||!capture_->needsFrame())&&retained.producer&&retained.fence&&retainedFrame_&&*retainedFrame_==retained&&
         !windowChanging&&targetWidth==sink_.width()&&targetHeight==sink_.height()&&
         SUCCEEDED(ctx.device()->GetDeviceRemovedReason())&&
-        !GetEnvironmentVariableW(L"VEYRA_TEST_DISABLE_PAUSED_PRESENT_REUSE",nullptr,0))return true;
+        !GetEnvironmentVariableW(L"VEYRA_TEST_DISABLE_PAUSED_PRESENT_REUSE",nullptr,0)){
+        applyHdrMetadata(graph,hdrMetadata,effective,identity);
+        return true;
+    }
     retainedFrame_.reset(); // A failed present never seeds an idle cache.
     if(!windowChanging&&(targetWidth!=sink_.width()||targetHeight!=sink_.height())&&GetTickCount64()>=deferUntil&&now-lastResize_>=std::chrono::milliseconds(100)&&sink_.resizeDue()) {
         resized=true;
@@ -255,7 +341,9 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
         // valid buffers and let DXGI scale them until a later resize succeeds.
         if(!sink_.currentBackBuffer()||FAILED(ctx.device()->GetDeviceRemovedReason()))return false;
         if(!refresh(ctx.device()))return false;lastResize_=now;xessWasEnabled_=false;
+        metadataDirty_=true;
     }
+    applyHdrMetadata(graph,hdrMetadata,effective,identity);
     const auto resizeEnd=std::chrono::steady_clock::now();
     if(auto* xess=sink_.xess()){
         uint32_t preparedId=0;
@@ -288,9 +376,39 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
     const auto [renderW,renderH]=view.renderedSize(float(rc.right),float(rc.bottom),float(graph.workWidth()),float(graph.workHeight()));
     D3D12_VIEWPORT viewport{0,0,float(sink_.bufferWidth()),float(sink_.bufferHeight()),0,1};
     D3D12_RECT rect{0,0,LONG(sink_.bufferWidth()),LONG(sink_.bufferHeight())};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&rect);
+    // PushFPS crop (PreviewView): the kept part of the picture in back-buffer pixels. Every draw of the
+    // picture is scissored to it, so the cut parts are never shown and the rest of the window keeps what
+    // is behind it (black, or the ambient backdrop). Without a crop it is the whole buffer and nothing
+    // below differs from before.
+    const bool cropped=view.cropped()&&rc.right>0&&rc.bottom>0;
+    D3D12_RECT pictureRect=rect;
+    if(cropped){
+        const auto kept=view.keptRect(float(rc.right),float(rc.bottom),renderW,renderH);
+        const float bufferW=float(sink_.bufferWidth()),bufferH=float(sink_.bufferHeight());
+        const float scaleX=bufferW/float(rc.right),scaleY=bufferH/float(rc.bottom);
+        // Every edge on an even pixel, inwards. The pixel shader works in blocks of 2 x 2 pixels and
+        // takes its sampling footprint from the block. A scissor edge through a block left the software
+        // renderer (WARP) with a neighbour it had not shaded: the first kept column then showed pixels
+        // sampled from elsewhere in the picture (screenshot 81, 19 November 2026, with the left edge at
+        // 213). With whole blocks nothing is shared across the edge. At most one pixel per side is lost.
+        const auto evenUp=[](float value,float bound){return LONG(std::clamp(std::ceil(value*.5f)*2.0f,0.0f,bound));};
+        const auto evenDown=[](float value,float bound){return LONG(std::clamp(std::floor(value*.5f)*2.0f,0.0f,bound));};
+        pictureRect.left=evenUp(kept.left*scaleX,bufferW);
+        pictureRect.top=evenUp(kept.top*scaleY,bufferH);
+        pictureRect.right=std::max(pictureRect.left,evenDown(kept.right*scaleX,bufferW));
+        pictureRect.bottom=std::max(pictureRect.top,evenDown(kept.bottom*scaleY,bufferH));
+    }
+    // PushFPS ambient fill: only where the picture leaves bars, never beside a comparison (its reference
+    // draw paints the bars itself). The blurred copy is made here, before this pass's state is set.
+    // (What the bars are measured against is the kept part when the picture is cropped.)
+    const float shownW=cropped?renderW*view.keptWidth():renderW,shownH=cropped?renderH*view.keptHeight():renderH;
+    const bool ambientFill=pushAmbientFill()&&ambient_.ready()&&comparison==0&&pushAmbientBars(float(rc.right),float(rc.bottom),shownW,shownH)&&
+        ambient_.render(list,slot+(generated?2:0),source);
     ID3D12DescriptorHeap* heaps[]={pass_.heap.Get()};list->SetDescriptorHeaps(1,heaps);list->SetGraphicsRootSignature(pass_.rootSig.Get());list->SetPipelineState(pass_.pso.Get());
     const float rotationFlags=float(view.quarterTurns()<<6);
-    const float samplingFlags=(graph.highQualityPresentation()?2.0f:0.0f)+rotationFlags;
+    // PushFPS (PushPresentScaling.h): the fine path for every source, or only where it always was.
+    const bool finePresentation=pushFinePresentation(graph.highQualityPresentation(),graph.finePresentationBefore41());
+    const float samplingFlags=(finePresentation?2.0f:0.0f)+rotationFlags;
     // PresentBlit uses a contain mapping. Cancel its fit so these dimensions
     // express the exact shared display transform, including stretch/SAR/fill.
     const float inverseFit=1.0f/std::min(float(rc.right)/renderW,float(rc.bottom)/renderH);
@@ -300,22 +418,77 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
     // tuning, then encode back; disabled tuning keeps the original exact blit.
     // Display tuning also applies after RTX Video HDR converted an SDR source.
     const float curveFlag=(hdrCurve.enabled&&graph.hdrOutput())?16.0f:0.0f;
-    const float mainFlags=samplingFlags+curveFlag+(curveFlag&&graph.hdr10Output()?36.0f:0.0f);
+    // 抖动位：HDR 输出、且这一帧来自 P7 重建时开启。
+    // 重建出的是 12 位，而交换链是 R10G10B10A2（10 位），硬件在 resolve 时截断，
+    // 平滑渐变会因此出现色带。加一个亚于 1 个台阶的偏移把台阶变成人眼会平均掉的噪声。
+    // The dither bit: on for HDR output when this frame came from the P7 reconstruction.
+    // The reconstruction produces 12 bits and the swapchain takes 10, and the hardware
+    // truncates on resolve, which leaves banding in smooth gradients. A sub-LSB offset
+    // turns that step into noise the eye averages away.
+    const bool p7Frame=graph.doviP7Active();
+    const float ditherFlag=(graph.hdrOutput()&&p7Frame)?512.0f:0.0f;   // 256 is the alpha round trip in 2.1.6
+    const float mainFlags=samplingFlags+curveFlag+(curveFlag&&graph.hdr10Output()?36.0f:0.0f)+ditherFlag;
     float dims[16]={renderW,renderH,mainFlags,inverseFit,float(rc.right),float(rc.bottom),view.centerX,view.centerY};
-    dims[8]=float(hdrCurve.shadowLiftEv100)/100.0f;
-    dims[9]=float(hdrCurve.shadowRangeNits);
-    dims[10]=float(hdrCurve.midGrayNits);
-    dims[11]=float(hdrCurve.highlightStartNits);
+    // The blit sees the per-frame curve when Dolby Vision follow is on; every
+    // other frame (and every non-DV source) passes the user's settings through.
+    dims[8]=float(effective.shadowLiftEv100)/100.0f;
+    dims[9]=float(effective.shadowRangeNits);
+    dims[10]=float(effective.midGrayNits);
+    dims[11]=float(effective.highlightStartNits);
     {
-        const float peak=hdrCurve.peakCapNits?float(hdrCurve.peakCapNits):1000.0f;
-        const float start=float(hdrCurve.highlightStartNits);
-        dims[12]=std::max(1.0f,peak-start)*float(hdrCurve.rollOffPercent)/100.0f;
-        dims[13]=float(hdrCurve.peakCapNits);
+        // The roll-off has to close at a real ceiling. Following the frame means
+        // closing at the frame's own peak, so the knee is not a slope stretched
+        // across the whole panel range (a 4000 nit ceiling with a 286 nit knee
+        // would barely compress anything the frame actually contains). The hard
+        // ceiling itself (dims[13]) stays the user's: it also anchors the mid-gray
+        // gamma, so moving it would reshape the whole tone scale.
+        float peak=effective.peakCapNits?float(effective.peakCapNits):1000.0f;
+        const float start=float(effective.highlightStartNits);
+        if(followDovi){
+            const float framePeak=float(engine::pqToNits(latestDovi_.maxPq));
+            peak=std::min(peak,std::max(framePeak,start+1.0f));
+        }
+        dims[12]=std::max(1.0f,peak-start)*float(effective.rollOffPercent)/100.0f;
+        dims[13]=float(effective.peakCapNits);
     }
     dims[14]=0.0f;dims[15]=0.0f;
+    if(traceDovi){
+        // Gated trace: proves the per-frame curve reached the blit constants.
+        // Throttled like the source-side dovi-probe so a long file stays small.
+        static int doviFollowCount=0;
+        if(doviFollowCount<3||doviFollowCount%200==0){
+            const std::string sourceLabel=latestDovi_.profile==pipeline::kHdr10PlusProfile?"HDR10+":
+                (latestDovi_.profile==0?"none":std::format("DV{}",int(latestDovi_.profile)));
+            veyra::log::info("dovi-follow",std::format("n={} follow={} applied={} source={} maxPq={:.4f} smoothedMaxPq={:.4f} peakNits={:.1f} highlightStartNits={} (user={}) peakCapNits={} (user={})",
+                doviFollowCount,followDovi?1:0,curveFlag!=0.0f?1:0,sourceLabel,latestDovi_.maxPq,
+                // -1 means no value survived the plausibility filter (all frames claimed
+                // over 4000 nits, e.g. Dolby's P10 test signal at ~10000); fall back to
+                // the raw peak so the trace does not print a bare -1.0000.
+                smoothedPeakPq>0.0?smoothedPeakPq:latestDovi_.maxPq,
+                engine::pqToNits(smoothedPeakPq>0.0?smoothedPeakPq:latestDovi_.maxPq),effective.highlightStartNits,hdrCurve.highlightStartNits,
+                effective.peakCapNits,hdrCurve.peakCapNits));
+        }
+        // The counter advances outside the branch, so the periodic sample fires.
+        ++doviFollowCount;
+    }
+    if(ambientFill){
+        // The backdrop: the blurred copy at the size that covers the window, centred, dimmed (in linear
+        // light where the output is linear or PQ, which is decoded and encoded again around the gain).
+        float backdrop[16];std::copy(std::begin(dims),std::end(dims),backdrop);
+        const auto [coverW,coverH]=pushAmbientCover(float(rc.right),float(rc.bottom),renderW,renderH);
+        backdrop[0]=coverW;backdrop[1]=coverH;backdrop[2]=2.0f+rotationFlags+(graph.hdr10Output()?36.0f:0.0f);
+        backdrop[3]=1.0f/std::min(float(rc.right)/coverW,float(rc.bottom)/coverH);backdrop[6]=.5f;backdrop[7]=.5f;
+        backdrop[14]=graph.hdrOutput()?kPushAmbientLinearGain:kPushAmbientEncodedGain;
+        list->SetGraphicsRoot32BitConstants(0,16,backdrop,0);
+        list->SetGraphicsRootDescriptorTable(1,{pass_.heap->GetGPUDescriptorHandleForHeapStart().ptr+size_t(pipeline::kOutputPoolSlots+8)*pass_.increment});
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);list->DrawInstanced(3,1,0,0);
+        dims[15]=1.0f; // the picture's draw leaves the bars as drawn
+    }
     list->SetGraphicsRoot32BitConstants(0,16,dims,0);
     list->SetGraphicsRootDescriptorTable(1,{pass_.heap->GetGPUDescriptorHandleForHeapStart().ptr+size_t(slot+(generated?2:0))*pass_.increment});
+    if(cropped){rect=pictureRect;list->RSSetScissorRects(1,&rect);}   // PushFPS crop: only the kept part
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);list->DrawInstanced(3,1,0,0);
+    if(ambientFill){dims[15]=0.0f;list->SetGraphicsRoot32BitConstants(0,16,dims,0);}
     bool probeIssued=false;
     const bool observe=probeObserved_&&curveFlag!=0.0f;
     const bool sameScope=probeCurve_==hdrCurve&&probeIdentity_.epoch==identity.epoch&&probeIdentity_.settingsRevision==identity.settingsRevision;
@@ -345,14 +518,59 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
         list->SetGraphicsRootDescriptorTable(1,{pass_.heap->GetGPUDescriptorHandleForHeapStart().ptr+size_t(slot+(generated?2:0))*pass_.increment});
         probeCurve_=hdrCurve;probeIdentity_=identity;probeIssued=true;
     }
+    const bool compareSwapped=pushCompareSwapped();   // read once a frame: both uses below agree
     if(comparison&&!generated&&referencesValid){
         auto* reference=baseReference?graph.baseReference(slot):graph.sourceReference(slot);
         D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=reference;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;b.Transition.StateBefore=D3D12_RESOURCE_STATE_COMMON;b.Transition.StateAfter=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;list->ResourceBarrier(1,&b);
         dims[2]=samplingFlags+curveFlag+(graph.hdr10Output()?4:graph.hdrOutput()?0:1)+(graph.videoHdrActive()?8:0);list->SetGraphicsRoot32BitConstants(0,16,dims,0);list->SetGraphicsRootDescriptorTable(1,{pass_.heap->GetGPUDescriptorHandleForHeapStart().ptr+size_t(pipeline::kOutputPoolSlots+slot+(baseReference?2:0))*pass_.increment});
-        if(comparison==2)rect.right=LONG(std::clamp((rc.right*.5f+(std::clamp(split,0.0f,1.0f)-view.centerX)*renderW)*sink_.bufferWidth()/rc.right,0.0f,float(sink_.bufferWidth())));list->RSSetScissorRects(1,&rect);list->DrawInstanced(3,1,0,0);
+        // (PushFPS crop: rect is the kept part by now, so the split never uncovers what was cut; without
+        // a crop rect.left is 0 and rect.right the buffer's width, and the two bounds change nothing.)
+        // (PushFPS 4.2.1: the reference is the left part, as always, or the right one when the sides are
+        // swapped; pushCompareSides gives the old bounds exactly when they are not.)
+        LONG compareLineX=rect.right;
+        if(comparison==2){
+            const LONG splitX=LONG(std::clamp((rc.right*.5f+(std::clamp(split,0.0f,1.0f)-view.centerX)*renderW)*sink_.bufferWidth()/rc.right,0.0f,float(sink_.bufferWidth())));
+            const PushCompareSides sides=pushCompareSides(rect.left,rect.right,splitX,compareSwapped);
+            rect.left=LONG(sides.referenceLeft);rect.right=LONG(sides.referenceRight);compareLineX=LONG(sides.line);
+            // A left edge is on an even pixel, inwards, as the crop's edges are (the present shader's footprint
+            // comes from 2 x 2 pixel blocks); the column this leaves out lies under the line.
+            if(compareSwapped)rect.left=std::min(rect.right,LONG((rect.left+1)&~LONG(1)));
+        }
+        list->RSSetScissorRects(1,&rect);list->DrawInstanced(3,1,0,0);
         std::swap(b.Transition.StateBefore,b.Transition.StateAfter);list->ResourceBarrier(1,&b);
+        // PushFPS 4.0: a line where the two sides meet. Until now nothing marked it, and on a picture
+        // the enhancement changes little the split could hardly be found. A white core between two
+        // dark edges, so it shows on bright and on dark pictures alike; as high as the picture, not
+        // through the bars; its thickness follows the buffer (1080 high: 3 + 2 pixels). It is drawn by
+        // clearing two rectangles of the target (the dark one, then the core inside it): no shader, no
+        // state, nothing sampled. White is the
+        // output's own reference white (203 nits on an HDR output), never its peak.
+        if(comparison==2&&rc.right>0&&rc.bottom>0){
+            const LONG x=compareLineX;
+            const LONG bufferH=LONG(sink_.bufferHeight());
+            const auto shown=view.keptRect(float(rc.right),float(rc.bottom),renderW,renderH);
+            const float scaleX=float(sink_.bufferWidth())/float(rc.right),scaleY=float(bufferH)/float(rc.bottom);
+            const LONG top=std::clamp(LONG(std::floor(shown.top*scaleY)),pictureRect.top,pictureRect.bottom);
+            const LONG bottom=std::clamp(LONG(std::ceil(shown.bottom*scaleY)),top,pictureRect.bottom);
+            // The picture's own left and right edge (it may have bars beside it, or be zoomed past the window).
+            const LONG left=std::clamp(LONG(std::lround(shown.left*scaleX)),pictureRect.left,pictureRect.right);
+            const LONG right=std::clamp(LONG(std::lround(shown.right*scaleX)),left,pictureRect.right);
+            const PushCompareLine line=pushCompareLine(x,left,right,bufferH);
+            if(line.visible&&bottom>top){
+                const float white=graph.hdr10Output()?kPushCompareWhitePq:graph.hdrOutput()?kPushCompareWhiteScRgb:1.0f;
+                const float dark[4]={0,0,0,1},bright[4]={white,white,white,1};
+                const D3D12_RECT outer{line.outerLeft,top,line.outerRight,bottom},inner{line.coreLeft,top,line.coreRight,bottom};
+                list->ClearRenderTargetView(rtv,dark,1,&outer);
+                list->ClearRenderTargetView(rtv,bright,1,&inner);
+            }
+        }
         if(veyra::log::verboseFrameLogs())veyra::log::info("comparison",std::format("real-frame source={} epoch={} revision={} reference={} mode={} split={} (same leased frame)",identity.sourceFrameId,identity.epoch,identity.settingsRevision,baseReference?"base":"input",comparison,split));
     }
+    // PushFPS crop: whatever is drawn after the picture (subtitles, provider work) gets the whole buffer again.
+    // (4.2.1: also after a comparison with the sides swapped, whose scissor ends at the picture's right edge and starts at the line.)
+    if(cropped||(comparison==2&&compareSwapped)){const D3D12_RECT whole{0,0,LONG(sink_.bufferWidth()),LONG(sink_.bufferHeight())};list->RSSetScissorRects(1,&whole);}
+    // PushFPS plan step 3: the measurement clock, drawn into the frame itself (off unless asked for).
+    if(pushMeasureClock()&&rc.right>0&&rc.bottom>0)drawMeasureClock(list,rtv,graph,view,rc,renderW,renderH);
     for(auto& b:barriers)std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
     if(copyBeforePresent_)barriers[1].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
     list->ResourceBarrier(2,barriers);
@@ -373,6 +591,9 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
         const uint32_t hdrMode=graph.hdrOutput()?(graph.hdr10Output()?2u:1u):0u;
         PresentCapture::Frame captured{source,graph.outputFormat(),graph.workWidth(),graph.workHeight(),hdrMode,graph.outputDitherStep(),generated};
         captured.pts100ns=sourcePts100ns>0?sourcePts100ns:0;
+        captured.creator=creator;captured.creatorGenerated=creatorGenerated;
+        // 2.2.0 (virtual camera, high-quality scaling of outputs): the source's own size and the scaling choice.
+        captured.nativeWidth=graph.sourceWidth();captured.nativeHeight=graph.sourceHeight();captured.highQuality=finePresentation;
         // PushFPS comparison clips: the raw console picture of this real frame, when kept.
         if(!generated&&referencesValid){captured.raw=graph.sourceReference(slot);captured.rawSdrInHdr=graph.videoHdrActive();}
         captureRecorded=capture_->record(list,captured);
@@ -520,6 +741,7 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
         if(stats.supported)veyra::log::info("display-stats",std::format("refreshHz={:.3f} presentCalls={} dxgiPresentCount={} refreshes={} presentRefreshDelta={} presentsAhead={} backend={} (DXGI GetFrameStatistics delta over ~1s. These counters CANNOT tell how many frames the panel actually showed: with vsync off and tearing allowed, dxgiPresentCount tracks completed Present calls, and both refresh counters just advance with the monitor. presentsAhead = submitted presents after the last shown one at the sample: the display queue under VSync; with Automatic Present(0,0) it includes frames a newer one replaces; -1 unavailable. Measuring scanout needs PresentMon. XeSS generated presents are provider-internal.)",sink_.displayRefreshHz(),stats.presents,stats.displayed,stats.refreshes,stats.displayedRefresh,stats.ahead,sink_.xess()?"XeSS":"DXGI"));
         else if(FAILED(stats.result))veyra::log::info("display-stats",std::format("unavailable hr=0x{:X} backend={}",unsigned(stats.result),sink_.xess()?"XeSS":"DXGI"));
         const auto scanout=displayStats?sink_.takeDisplayLatency():gfx::PresentSink::DisplayLatencySummary{};
+        if(scanout.samples||scanout.compositionMode>=0)lastDisplayLatency_=scanout;
         if(scanout.samples||scanout.compositionMode>=0)veyra::log::info("display-latency",std::format("presentToScanoutP50Ms={:.3f} presentToScanoutP95Ms={:.3f} presentToScanoutMaxMs={:.3f} samples={} replacedAtLeast={} compositionMode={} refreshHz={:.3f} (DXGI frame statistics: Present call to the vblank that showed it, VSync and Automatic DXGI presents; Automatic dates only frames named as shown; compositionMode 0 composed 1 overlay 2 none 3 failure -1 unknown; not a photon measurement)",scanout.p50Ms,scanout.p95Ms,scanout.maxMs,scanout.samples,scanout.replacedAtLeast,scanout.compositionMode,sink_.displayRefreshHz()));
         const auto& timing=sink_.lastPresentTiming();
         veyra::log::info("present-cost",std::format("generated={} totalMs={:.3f} recordSubmitMs={:.3f} slotWaitMs={:.3f} dxgiMs={:.3f} slow={} source={} epoch={} backend={} resized={} resizeMs={:.3f} beginMs={:.3f} commandsMs={:.3f} beforeMs={:.3f} presentCallMs={:.3f} bufferMs={:.3f} afterMs={:.3f} hr=0x{:X}",generated,
@@ -571,6 +793,8 @@ void VideoPresenter::close(){
     metadataSent_=false;metadataDirty_=false;lastMetadata_={};sourceMetadata_={};metadataAttempt_={};
     hdrPeakInfo_={};
     refreshMonitor_=nullptr;refreshHz_=0;vrr_={};refreshQueried_=false;vrrSync_=false;displayStateSerial_=0;vrrConfirmAt_.reset();
+    closeMeasureClock();
+    
     retainedFrame_.reset();
     xessInputId_=0;xessWork_={};xessWorkPosition_=0;
     reflex_.close();reflexFrame_=reflexInputFrame_=0;
@@ -602,7 +826,7 @@ void VideoPresenter::applyDisplayState(const DisplayState& state){
     const auto hz=state.refreshHz;const auto& vrr=state.vrr;
     if(refreshQueried_&&std::abs(hz-refreshHz_)>0.5)veyra::log::info("display-refresh",std::format("monitor refresh={:.3f} Hz (was {:.3f}; window moved or display mode changed)",hz,refreshHz_));
     refreshHz_=hz;sink_.setDisplayRefreshHz(hz);
-    if(!(vrr==vrr_)||!refreshQueried_)veyra::log::info("display-vrr",std::format("level={} known={} monitorSupportsVrr={} currentlyCapable={} trueGsync={} capsKnown={} possible={} requested={} active={} displayInVrrMode={} indicator={} simulated={} status={} refreshHz={:.3f} (NVIDIA G-SYNC / G-SYNC Compatible state of the window's monitor; read-only monitor query, per-application setup is a separate explicit action)",gfx::vrrLevel(vrr),vrr.known,vrr.supportsVrr,vrr.currentlyCapable,vrr.trueGsync,vrr.capsKnown,vrr.possible,vrr.requested,vrr.enabled,vrr.inVrrMode,vrr.indicator,vrr.simulated,vrr.status,hz));
+    if(!(vrr==vrr_)||!refreshQueried_)veyra::log::info("display-vrr",std::format("level={} known={} monitorSupportsVrr={} currentlyCapable={} trueGsync={} capsKnown={} possible={} requested={} active={} displayInVrrMode={} indicator={} simulated={} driver={} status={} refreshHz={:.3f} (NVIDIA G-SYNC / G-SYNC Compatible or AMD FreeSync state of the window's monitor; read-only monitor query, per-application setup is a separate explicit action)",gfx::vrrLevel(vrr),vrr.known,vrr.supportsVrr,vrr.currentlyCapable,vrr.trueGsync,vrr.capsKnown,vrr.possible,vrr.requested,vrr.enabled,vrr.inVrrMode,vrr.indicator,vrr.simulated,!vrr.known?"none":vrr.amd?"amd":"nvidia",vrr.status,hz));
     vrr_=vrr;refreshQueried_=true;displayStateSerial_=state.serial;
 }
 double VideoPresenter::displayRefreshHz(){
@@ -681,6 +905,17 @@ PresentationSettings VideoPresenter::configurePresentation(gfx::D3D12DeviceConte
     if(vrrSync_&&!wasVrrSync)vrrConfirmAt_=std::chrono::steady_clock::now()+std::chrono::seconds(3);
     if(vrrSync_){requested.display=DisplaySync::Vsync;effective.display=DisplaySync::Vsync;}
     const bool vsync=presentationVsync(requested),tearing=presentationTearing(requested);
+    // PushFPS 4.1 (PushDisplayCap.h): a fixed cap the screen cannot show, while every present waits
+    // for a refresh, is the screen's refresh rate. A 120 FPS target on a window moved to a 60 Hz
+    // screen made 120 frames for 60 refreshes; the generated ones ran late and were turned away,
+    // and the game's own 30 was what stayed. The cap that follows the display is already that rate.
+    if(!followDisplay&&requested.outputRate==OutputRateMode::Custom&&effective.outputRate==OutputRateMode::Custom){
+        const double fitted=pushCapForDisplay(requested.customFps,refreshHz_,vsync);
+        if(fitted!=requested.customFps){
+            veyra::log::info("push-cap",std::format("fixed cap {:.3f} FPS lowered to the screen's {:.3f} Hz (vertical sync: every present waits for a refresh)",requested.customFps,fitted));
+            requested.customFps=effective.customFps=fitted;
+        }
+    }
     providerOwnedPresentation_=xessActive();
     // The interface translates this line piece by piece at " · " and "；"
     // (UiLanguage), so every piece is its own catalog entry without separators.

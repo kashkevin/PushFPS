@@ -3,6 +3,12 @@
 #  2. QML syntax: Qt 6.8.3 (the version PushFPS ships with) parses every QML file. A file that does not
 #     parse would stop the app at startup, so this catches it before anyone runs a build.
 #  3. QML lint (informational): qmllint findings for the PushFPS-specific QML files.
+#  4. Protected features (tests/protected-features.json): every test that guards a feature still exists
+#     and is still run by a workflow.
+#  5. Every workflow file is valid YAML.
+#  6. The interface tests' bridge object has no doubled name (scripts/checks/qml_fixture.py).
+#  7. No settings row holds two controls of its own, which would be drawn on top of each other (scripts/checks/qml_rows.py).
+#  8. The interface files the Linux and macOS preview shares read nothing its bridge object lacks (scripts/checks/portable_shared.py).
 name: checks
 
 on:
@@ -35,6 +41,50 @@ jobs:
             exit 1
           fi
 
+      - name: Protected features still have their guards
+        run: python3 -B scripts/checks/protected_features.py
+
+      # The interface's pure JavaScript rules (qml/Veyra/*.js with no Qt in them), run with Node:
+      # the only place they run on every push without a Windows build.
+      - name: Interface rules (Node)
+        run: |
+          set -e
+          for t in tests/js/*_test.js; do node "$t"; done
+
+      # A workflow file that is not valid YAML never runs, and nothing else says so (a stray line broke
+      # the screenshots workflow on 21 November 2026 and it simply did not start).
+      - name: Workflow files parse
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -qq python3-yaml
+          python3 - <<'PY'
+          import glob, sys, yaml
+          bad = 0
+          for f in sorted(glob.glob('.github/workflows/*.yml')):
+              try:
+                  yaml.safe_load(open(f, encoding='utf-8'))
+              except Exception as e:
+                  bad += 1
+                  print(f"::error file={f}::{str(e)[:300]}")
+          print('workflow files:', 'all parse' if not bad else f'{bad} broken')
+          sys.exit(1 if bad else 0)
+          PY
+
+      # The one QML object every interface test shares (tests/qml/QuickSmokeTests.cpp). When it does not
+      # load, no test runs, and the Windows build only says so forty minutes in.
+      - name: The interface tests' bridge loads
+        run: python3 -B scripts/checks/qml_fixture.py
+
+      # A settings row lays out one control; two written straight into it are drawn on top of each
+      # other (the update row's buttons, a user's screenshot of 22 November 2026).
+      - name: No settings row has two controls on top of each other
+        run: python3 -B scripts/checks/qml_rows.py
+
+      # The Linux and macOS preview compiles a list of files straight from qml/Veyra and answers their
+      # reads of the bridge with a small object of its own. A new read there works on Windows and is
+      # undefined in the preview, which only its own workflow builds.
+      - name: The files shared with the Linux and macOS preview read only what it answers
+        run: python3 -B scripts/checks/portable_shared.py
+
       - name: PowerShell scripts parse
         shell: pwsh
         run: |
@@ -59,7 +109,7 @@ jobs:
       - name: QML syntax (qmlformat parses every file)
         run: |
           status=0
-          for f in qml/Veyra/*.qml tests/qml/quick/tst_push_quick_setup.qml tests/qml/quick/tst_push_picture_sound.qml tests/qml/quick/tst_push_nis.qml tests/qml/quick/tst_push_optimize.qml tests/qml/quick/tst_push_presets.qml tests/qml/quick/tst_push_appearance.qml tests/qml/quick/tst_push_hud.qml tests/qml/quick/tst_push_stream.qml tests/qml/quick/tst_push_ps5_pairing.qml tests/qml/quick/tst_push_compare.qml tests/qml/quick/tst_push_studio.qml tests/qml/quick/tst_push_watch.qml tests/qml/quick/tst_push_layout.qml tests/qml/quick/tst_push_frame_input.qml; do
+          for f in qml/Veyra/*.qml tests/qml/quick/tst_push_*.qml; do
             if ! qmlformat "$f" > /dev/null 2> /tmp/qmlformat.err; then
               echo "::error file=$f::QML does not parse"
               cat /tmp/qmlformat.err

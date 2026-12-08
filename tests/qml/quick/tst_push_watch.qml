@@ -67,6 +67,31 @@ Item {
             verify(veyra.nrAnyEnabled)
             watch.setEnhancement(false)
         }
+        // 4.2.1: "Sharper" is switched on with an upscaler this card can run (PushUpscale.js): with one it
+        // cannot run the engine switches the stage off again, and the switch did nothing on such a card.
+        function test_sharper_takes_an_upscaler_the_card_can_run() {
+            const wasChoices = veyra.srBackendChoices, wasQuality = veyra.videoSrQuality
+            veyra.srEnabled = false
+            veyra.videoSrQuality = 2
+            control("watch-sharp").toggled(true)
+            verify(veyra.srEnabled)
+            compare(veyra.videoSrQuality, 2, "an upscaler the card runs is kept")
+            control("watch-sharp").toggled(false)
+            verify(!veyra.srEnabled)
+            veyra.srBackendChoices = [{id: "0", label: "DLSS SR", disabled: true}, {id: "rtx", label: "RTX", disabled: true},
+                                      {id: "5", label: "FSR 3.1 / 4"}, {id: "6", label: "NVIDIA Image Scaling (NIS)"}]
+            // The bridge answers "sr" for the upscaler chosen now, which this card cannot run.
+            const wasCaps = veyra.effectCapabilities
+            veyra.effectCapabilities = Object.assign({}, wasCaps, {sr: {available: false, reason: "needs NVIDIA"}})
+            verify(watch.srOk && control("watch-sharp").enabled, "the switch is usable when any upscaler can run")
+            veyra.effectCapabilities = wasCaps
+            control("watch-sharp").toggled(true)
+            verify(veyra.srEnabled)
+            compare(veyra.videoSrQuality, 5, "a card without the NVIDIA upscalers gets FSR")
+            control("watch-sharp").toggled(false)
+            compare(veyra.videoSrQuality, 5, "switching off changes nothing else")
+            veyra.srBackendChoices = wasChoices; veyra.videoSrQuality = wasQuality; veyra.srEnabled = false
+        }
         SignalSpy { id: navigations; target: veyra; signalName: "navigate" }
         SignalSpy { id: settingsRequests; target: watch; signalName: "requestSettings" }
         // Recording as in Professional mode: record, comparison clip (same dialog), instant replay,
@@ -78,9 +103,30 @@ Item {
             veyra.hasSource = true
             verify(record.enabled)
             const toggles = veyra.recordingToggles
+            // The choices first (dialog "record"); nothing is recorded by the click itself.
+            veyra.setPreference("pushRecordAsk", true)
+            navigations.clear()
+            record.clicked()
+            compare(navigations.count, 1); compare(navigations.signalArguments[0][0], "record")
+            compare(veyra.recordingToggles, toggles); verify(!veyra.recording)
+            // With asking switched off the button records at once, as before 4.0.
+            veyra.setPreference("pushRecordAsk", false)
             record.clicked()
             compare(veyra.recordingToggles, toggles + 1)
             verify(veyra.recording)
+            // Clip markers: the row is there only while a recording runs.
+            const markerRow = control("watch-marker-row"), added = veyra.markersAdded
+            tryVerify(function() { return markerRow.visible }, 3000)
+            control("watch-marker").clicked()
+            compare(veyra.markersAdded, added + 1)
+            compare(markerRow.count, 1)
+            // And it always stops at once, asking or not.
+            veyra.setPreference("pushRecordAsk", true)
+            record.clicked()
+            compare(veyra.recordingToggles, toggles + 2); verify(!veyra.recording)
+            verify(!markerRow.visible, "no recording, nothing to mark")
+            veyra.setPreference("pushRecordAsk", false)
+            record.clicked(); verify(veyra.recording)
             verify(!control("watch-compare").enabled, "no comparison clip while recording")
             record.clicked()
             verify(!veyra.recording)

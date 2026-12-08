@@ -5,7 +5,10 @@ import QtQuick.Layouts
 
 DialogLayer {
     required property var legacyPicker
+    signal guideRequested()
     id: captureDialog
+    property bool onboardingActive: false
+    instantTransition: onboardingActive
     objectName: "capture-dialog"
     key: "capture"
     glyph: "video"
@@ -18,18 +21,31 @@ DialogLayer {
         { label: qsTr("连接并开始"), primary: true, icon: "play" }
     ]
     onActionTriggered: label => {
+        if (onboardingActive) return
         if (label === qsTr("断开")) { veyra.stopPlayback(); return }
         if (label !== qsTr("连接并开始")) { dialogHost.close(); return }
-        if (veyra.startCaptureSession()) { dialogHost.close(); dialogHost.startCapture() }
+        if (veyra.startCaptureSession()) dialogHost.close()
     }
     Connections {
         target: dialogHost
         function onDialogChanged() {
-            if (dialogHost.dialog !== "capture") return
+            if (dialogHost.dialog !== "capture" || captureDialog.onboardingActive) return
+            cardHelp.read()
             veyra.refreshCaptureDevices()
             // The PS5 手柄控制 host list is the PS5 dialog's saved pairings.
             if (veyra.ps5Control.available === true) veyra.ps5Load()
         }
+    }
+    function onboardingTarget(key) {
+        const rows = {
+            "device": videoDeviceRow,
+            "resolution": resolutionRow,
+            "capture-rate": captureRateRow,
+            "format": pixelFormatRow,
+            "input-color": inputColorRow
+        }
+        return key === "connect" ? { item: primaryAction }
+                                 : { item: rows[key], viewport: bodyViewport }
     }
     function labelOf(list, id, fallback) { const f = list.find(x => String(x.id) === String(id)); return f ? f.label : fallback }
     readonly property bool live: veyra.captureSignalLevel !== "idle"
@@ -54,6 +70,17 @@ DialogLayer {
         case "recovering": case "failed": case "nopair": return pc.message || ""
         default: return qsTr("采集卡连上后自动连接 PS5")
         }
+    }
+
+    VButton {
+        objectName: "capture-guide-open"
+        // PushFPS: upstream's guide is its author's own article, in his voice and about his program, so it is not
+        // offered here. PushFPS's help for this is the capture card list and the setup guide.
+        visible: false
+        Layout.alignment: Qt.AlignLeft
+        Layout.bottomMargin: 4
+        text: qsTr("如何选择采集格式？")
+        onClicked: captureDialog.guideRequested()
     }
 
     // dialogs.js .cap-prev: the picture and a signal line under it. The
@@ -120,6 +147,7 @@ DialogLayer {
     DialogSection { text: qsTr("设备") }
     DialogGroup {
         VRow {
+            id: videoDeviceRow
             label: qsTr("视频输入设备")
             hint: veyra.captureQueryBusy ? qsTr("正在查询…当前播放继续") : (veyra.captureDevices.length === 0 ? qsTr("未检测到采集设备") : "")
             RowLayout {
@@ -139,10 +167,32 @@ DialogLayer {
                         anchors.fill: parent
                         visible: !veyra.captureQueryBusy
                         icon: true; ghost: true; iconName: "refresh"; tip: qsTr("刷新设备")
-                        onClicked: veyra.refreshCaptureDevices()
+                        onClicked: { cardHelp.read(); veyra.refreshCaptureDevices() }
                     }
                     VSpinner { anchors.centerIn: parent; visible: veyra.captureQueryBusy }
                 }
+            }
+        }
+        // PushFPS: when no card is listed, or Windows keeps desktop programs away from cameras (a capture card
+        // counts as one), the dialog says what to check and opens the setting. Read when the dialog opens and
+        // at every refresh; nothing is changed from here.
+        VRow {
+            id: cardHelp
+            objectName: "pushfps-capture-help-row"
+            property string access: ""
+            function read() { access = typeof veyra.pushCameraAccess === "function" ? String(veyra.pushCameraAccess() || "") : "" }
+            Component.onCompleted: read()
+            readonly property bool denied: access.length > 0
+            readonly property bool none: !veyra.captureQueryBusy && veyra.captureDevices.length === 0
+            visible: denied || none
+            hintBelow: true
+            label: denied ? qsTr("Windows 不让程序使用摄像头") : qsTr("找不到采集卡？")
+            hint: denied ? qsTr("Windows 把采集卡算作摄像头。请在 Windows 的「隐私和安全性 → 摄像头」里打开「摄像头访问」和「允许桌面应用访问摄像头」，然后点刷新")
+                         : qsTr("依次检查：采集卡插在 USB 3 接口上（通常是蓝色），换一个接口或一根线试试；厂商提供驱动的卡要先装驱动；关掉其他正在使用它的程序（OBS、厂商自己的软件）；在 Windows 的「隐私和安全性 → 摄像头」里允许桌面应用访问摄像头。然后点刷新")
+            VButton {
+                objectName: "pushfps-capture-help-privacy"
+                text: qsTr("打开摄像头权限设置")
+                onClicked: if (typeof veyra.pushOpenCameraPrivacy === "function") veyra.pushOpenCameraPrivacy()
             }
         }
         VRow {
@@ -157,6 +207,7 @@ DialogLayer {
             }
         }
         VRow {
+            id: resolutionRow
             label: qsTr("分辨率")
             hint: qsTr("先选择分辨率，再选择该分辨率支持的帧率和像素格式")
             VSelect {
@@ -180,6 +231,7 @@ DialogLayer {
             }
         }
         VRow {
+            id: captureRateRow
             label: qsTr("帧率")
             hint: qsTr("列出离散帧率及驱动范围内的候选；设备帧率填 0 时沿用此选择，连接时验证实际值")
             VSelect {
@@ -208,6 +260,7 @@ DialogLayer {
             }
         }
         VRow {
+            id: pixelFormatRow
             label: qsTr("像素格式")
             // Never search veyra.captureFormats here: a card can list 15000+ (logs(18)).
             hint: veyra.captureFormatCostHint ? qsTr("该格式比低延迟格式多一道处理环节，高分辨率/高帧率下建议优先低延迟格式") : qsTr("只列出当前分辨率和帧率下的像素格式")
@@ -219,6 +272,22 @@ DialogLayer {
                 value: captureDialog.labelOf(veyra.capturePixelOptions, veyra.capturePixelId, veyra.captureResolutionId.length ? qsTr("请选择像素格式") : qsTr("请先选择分辨率"))
                 options: veyra.capturePixelOptions
                 onPicked: id => veyra.capturePixelId = id
+            }
+        }
+        // PushFPS: everything at the chosen frame rate is compressed, and another rate of this resolution has
+        // an uncompressed format (source/PushCaptureSharper.h). Offered in one click, never switched by itself.
+        VRow {
+            id: sharperRow
+            objectName: "pushfps-capture-sharper-row"
+            readonly property var offer: veyra.captureSharperFormat && veyra.captureSharperFormat.length > 0 ? veyra.captureSharperFormat[0] : null
+            visible: offer !== null && !veyra.captureQueryBusy
+            label: qsTr("有更清晰的格式")
+            hint: offer ? qsTr("这个帧率下这张卡只提供压缩格式（MJPEG），画面会发糊并带压缩痕迹。%1 fps 下可以用不压缩的 %2：30 FPS 的游戏不会少任何画面，60 FPS 的游戏会少一半").arg(offer.fps).arg(offer.pixel) : ""
+            hintBelow: true
+            VButton {
+                objectName: "pushfps-capture-sharper-use"
+                text: sharperRow.offer ? qsTr("改用 %1 fps · %2").arg(sharperRow.offer.fps).arg(sharperRow.offer.pixel) : ""
+                onClicked: veyra.pushUseSharperCaptureFormat()
             }
         }
         VRow {
@@ -250,6 +319,8 @@ DialogLayer {
         }
         VRow {
             objectName: "capture-blackmagic-native-row"
+            // PushFPS: only in a build with Blackmagic's SDK (or to switch off a saved "on").
+            visible: veyra.captureBlackmagicNativeBuilt !== false || veyra.preferences.blackmagicNativeCapture === true
             label: qsTr("Blackmagic 原生采集")
             hint: qsTr("默认关闭。开启使用 DeckLink 原生接口，关闭使用 DirectShow。需安装 Desktop Video 驱动；切换后重新选择设备和格式并连接，不写入驱动永久配置。")
             VSwitch {
@@ -262,11 +333,14 @@ DialogLayer {
         }
         VRow {
             objectName: "capture-magewell-row"
+            // PushFPS: only in a build with Magewell's SDK (or to switch off a saved "on"); without it a
+            // Magewell card captures like any other.
+            visible: veyra.captureMagewellBuilt !== false || veyra.preferences.magewellLowLatency === true
             label: qsTr("美乐威低延迟模式")
             hint: !veyra.captureMagewellDevice
                   ? qsTr("仅美乐威 Pro Capture（PCIe 内置卡）可用；USB Capture 系列不支持")
                   : (veyra.captureMagewellStatus.length > 0 ? veyra.captureMagewellStatus + " · " : "")
-                    + qsTr("采集卡收到 64 行就开始传，整帧更早到达（官方：1080p60 约省 5 ms，4K60 约省 15 ms）。开关后点「连接」重新连接生效")
+                    + qsTr("画面未收齐即可开始传输。持续丢帧时按原格式切回普通采集。重新连接后生效。")
             VSwitch {
                 objectName: "capture-magewell"
                 enabled: veyra.captureMagewellDevice
@@ -304,6 +378,21 @@ DialogLayer {
                 value: captureDialog.labelOf(veyra.captureAudioInputs, veyra.captureAudioChoice, qsTr("不采集音频"))
                 options: veyra.captureAudioInputs
                 onPicked: id => veyra.captureAudioChoice = Number(id)
+            }
+        }
+        // PushFPS: no sound input is chosen, and the card's own was found (it is beyond doubt which one):
+        // say so and offer it. A card set up before 4.0 started with "none" and stayed silent unseen.
+        VRow {
+            id: audioSuggest
+            objectName: "pushfps-capture-audio-suggest-row"
+            readonly property int suggestion: veyra.captureAudioSuggestion === undefined ? -1 : Number(veyra.captureAudioSuggestion)
+            visible: veyra.captureAudioChoice === -1 && suggestion !== -1
+            label: qsTr("没有声音输入")
+            hint: qsTr("现在连接不会有声音。这张采集卡自己的声音输入已经找到：%1").arg(captureDialog.labelOf(veyra.captureAudioInputs, suggestion, ""))
+            VButton {
+                objectName: "pushfps-capture-audio-suggest"
+                text: qsTr("使用它")
+                onClicked: veyra.captureAudioChoice = audioSuggest.suggestion
             }
         }
         VRow {
@@ -525,6 +614,7 @@ DialogLayer {
     DialogSection { text: qsTr("格式与画面") }
     DialogGroup {
         VRow {
+            id: inputColorRow
             label: qsTr("输入色彩（SDR / HDR）")
             hint: qsTr("不确定就选「自动」。采集 HDR：采集格式选 P010，这里选「HDR · PQ」（游戏机、显卡的 HDR10 都是 PQ）。「HDR · HLG」用于广播信号。「SDR · 709」是普通画面。变更需重连")
             VSeg {

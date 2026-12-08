@@ -274,9 +274,10 @@ bool WebRtcSession::sendClientConfig() {
     sent &= sendMessageJson(message("/streaming/characteristics/orientationchanged", {{"orientation", 0}}));
     sent &= sendMessageJson(message("/streaming/characteristics/touchinputenabledchanged", {{"touchInputEnabled", false}}));
     sent &= sendMessageJson(message("/streaming/characteristics/clientdevicecapabilities", json::object()));
+    const auto extent = pushStreamExtent(streamSize_);   // Automatic: 1920 x 1080, as always
     sent &= sendMessageJson(message("/streaming/characteristics/dimensionschanged", {
-        {"horizontal", 1920}, {"vertical", 1080}, {"preferredWidth", 1920}, {"preferredHeight", 1080},
-        {"safeAreaLeft", 0}, {"safeAreaTop", 0}, {"safeAreaRight", 1920}, {"safeAreaBottom", 1080}, {"supportsCustomResolution", true}}));
+        {"horizontal", extent.width}, {"vertical", extent.height}, {"preferredWidth", extent.width}, {"preferredHeight", extent.height},
+        {"safeAreaLeft", 0}, {"safeAreaTop", 0}, {"safeAreaRight", extent.width}, {"safeAreaBottom", extent.height}, {"supportsCustomResolution", true}}));
     return sent;
 }
 
@@ -287,16 +288,21 @@ void WebRtcSession::onMessageChannel(const std::string& text) {
     const std::string type = j.value("type", "");
     if (type == "HandshakeAck") {
         log::info("xbox", "handshake acknowledged");
-        // Control: authorise, then announce pad 0 (the reference client adds, removes and re-adds it).
+        // Control: authorise, then "pad 0 removed"; "added" follows PushPadRegistration::kDelay later
+        // (sendPadAddIfDue). An add, remove and add in one burst can race the console's registration of
+        // the first add and leave the stream without a controller.
         const auto sendControl = [this](const std::string& s) {
             return sendBinary(control_,reinterpret_cast<const uint8_t*>(s.data()),s.size());
         };
         bool initialized=sendControl(json{{"message", "authorizationRequest"}, {"accessKey", "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"}}.dump());
-        initialized &= sendControl(json{{"message", "gamepadChanged"}, {"gamepadIndex", 0}, {"wasAdded", true}}.dump());
-        initialized &= sendControl(json{{"message", "gamepadChanged"}, {"gamepadIndex", 0}, {"wasAdded", false}}.dump());
-        initialized &= sendControl(json{{"message", "gamepadChanged"}, {"gamepadIndex", 0}, {"wasAdded", true}}.dump());
+        const bool removed=sendControl(json{{"message", "gamepadChanged"}, {"gamepadIndex", 0}, {"wasAdded", false}}.dump());
+        initialized &= removed;
+        if (removed) {
+            std::lock_guard lock(gate_->mutex);
+            padRegistration_.removed(std::chrono::steady_clock::now());
+        }
         if (input_ && input_->isOpen()) {
-            const auto report = clientMetadataReport(0, nowMs(), 1);
+            const auto report = clientMetadataReport(0, nowMs(), 0);
             initialized &= sendBinary(input_,report.data(),report.size());
         }
         initialized &= sendClientConfig();
@@ -308,7 +314,11 @@ void WebRtcSession::onMessageChannel(const std::string& text) {
         const std::string target = j.value("target", "");
         const std::string id = j.value("id", "");
         log::info("xbox-message", target + " " + j.value("content", std::string()).substr(0, 300));
-        if (target == "/streaming/sessionLifetimeManagement/serverInitiatedDisconnect") {
+        if (target.rfind("/streaming/touchcontrols", 0) == 0) {
+            // No touch input here: decline touch layouts so the title keeps reading the gamepad.
+            if (type == "TransactionStart")
+                sendMessageJson(json{{"type", "ReceiverCancel"}, {"id", id}, {"cv", ""}}.dump());
+        } else if (target == "/streaming/sessionLifetimeManagement/serverInitiatedDisconnect") {
             sendMessageJson(json{{"type", "TransactionComplete"}, {"content", "\"\""}, {"id", id}, {"cv", ""}}.dump());
             const auto content = json::parse(j.value("content", std::string()), nullptr, false);
             const std::string reason = content.is_object() && content.contains("reason") && content["reason"].is_string()
@@ -339,16 +349,28 @@ void WebRtcSession::onInputChannel(const uint8_t* data, size_t size) {
     }
 }
 
+void WebRtcSession::sendPadAddIfDue() {
+    if (closed_ || !padRegistration_.addDue(std::chrono::steady_clock::now())) return;
+    const std::string added = json{{"message", "gamepadChanged"}, {"gamepadIndex", 0}, {"wasAdded", true}}.dump();
+    if (sendBinary(control_, reinterpret_cast<const uint8_t*>(added.data()), added.size()))
+        log::info("xbox", "controller announced to the console (pad 0 added)");
+    else
+        log::warn("xbox", "pad 0 added could not be sent on the control channel");
+}
+
 void WebRtcSession::sendGamepad(const GamepadFrame& frame) {
     std::lock_guard lock(gate_->mutex);
     if(!gate_->open||!handshakeDone_)return;
+    sendPadAddIfDue();
     const auto report=gamepadReport(++inputSequence_,nowMs(),{frame});
     sendBinary(input_,report.data(),report.size());
 }
 
 void WebRtcSession::videoPresented(uint32_t rtp,int64_t arrival,int64_t submitted,int64_t decoded,int64_t presented) {
     std::lock_guard lock(gate_->mutex);
-    if(!gate_->open||!handshakeDone_||(feedbackSent_&&rtp==lastFeedbackRtp_))return;
+    if(!gate_->open||!handshakeDone_)return;
+    sendPadAddIfDue();   // a stream with no controller report still announces its pad
+    if(feedbackSent_&&rtp==lastFeedbackRtp_)return;
     const auto origin=std::chrono::duration_cast<std::chrono::nanoseconds>(origin_.time_since_epoch()).count()/100;
     const auto ms=[origin](int64_t stamp){return uint32_t(uint64_t(std::max<int64_t>(0,stamp-origin)/10000));};
     const auto report=videoFeedbackReport(++inputSequence_,nowMs(),{rtp,ms(arrival),ms(submitted),ms(decoded),ms(presented)});
@@ -371,7 +393,7 @@ void WebRtcSession::requestKeyframe() {
 
 void WebRtcSession::close() {
     if (closed_.exchange(true)) return;
-    {std::lock_guard lock(gate_->mutex);gate_->open=false;handshakeDone_=false;connected_=false;}
+    {std::lock_guard lock(gate_->mutex);gate_->open=false;handshakeDone_=false;connected_=false;padRegistration_.clear();}
     // Wait for current callbacks via the gate, then detach callbacks before
     // releasing channels. Do not hold the gate while library callbacks reset.
     for(const auto& dc:{chat_,control_,input_,message_})if(dc)dc->resetCallbacks();

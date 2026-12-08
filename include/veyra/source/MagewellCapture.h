@@ -25,6 +25,9 @@ bool isProCaptureDevicePath(std::wstring_view directShowPath);
 // True when this build knows the SDK and LibMWCapture.dll could be loaded. `detail` says
 // which file was used or why not.
 bool runtimeAvailable(std::wstring* detail = nullptr);
+// PushFPS: false in a build made without Magewell's SDK headers: the low-latency mode is then not in the
+// program at all, and the card captures through DirectShow like any other.
+bool builtIn();
 
 // The user's choice (capture dialog). Read when a capture device is connected.
 void setLowLatencyPreference(bool enabled);
@@ -43,11 +46,11 @@ struct VideoRequest {
     unsigned stride = 0;             // bytes per luma/packed row, as the capture layout expects
     size_t frameBytes = 0;           // whole frame in that layout
     bool bottomUp = false;           // RGB DIB orientation of the layout
-    int partialLines = 64;           // DMA starts after this many lines (64/128/256)
 };
 
 struct VideoStats {
     uint64_t frames = 0, timeouts = 0, signalChanges = 0;
+    uint64_t missedInputFrames = 0, earlySubmissions = 0;
     double frameStartToHostMs = 0;   // average: frame started arriving -> whole frame in host memory
 };
 

@@ -1,4 +1,7 @@
 // QML bridge: Capture responsibilities.
+#include "veyra/source/PushCaptureAudioSuggest.h"
+#include "veyra/source/PushCaptureDevicePick.h"
+#include "veyra/source/PushCaptureSharper.h"
 #include "../QmlPlayerBridge_p.h"
 #include "veyra/source/VirtualDesktop.h"
 #include "veyra/source/WasapiAudioInput.h"
@@ -9,6 +12,11 @@
 
 namespace veyra::ui {
 // --- capture dialog ----------------------------------------------------------
+// PushFPS: how long a device query may run before the dialog says the devices have not answered.
+static constexpr int kCaptureQuerySlowSeconds = 10;
+// PushFPS: a query still waiting this long is set aside when another one is asked for (a different
+// device chosen, the list refreshed), so one device whose driver never answers cannot hold the dialog.
+static constexpr int kCaptureQueryAsideSeconds = 15;
 static std::vector<source::CaptureDevice> captureAudioDeviceDetails() {
     auto devices = source::CaptureCardSource::deviceDetails(true);
     for (auto& endpoint : source::WasapiAudioInput::devices(true))
@@ -25,9 +33,13 @@ QVariantList QmlPlayerBridge::captureDevices() const {
     QVariantList out;
     for (const auto& d : impl_->captureVideo) {
         const bool native=source::decklink::isPath(d.path);
-        const bool enabled=impl_->prefBool("blackmagicNativeCapture",false);
+        // PushFPS: only where the build has Blackmagic's SDK; without it the native list is always empty and
+        // the switch would hide the card's DirectShow entry too.
+        const bool enabled=source::decklink::builtIn()&&impl_->prefBool("blackmagicNativeCapture",false);
         if(native&&!enabled)continue;
         if(!native&&enabled&&source::isBlackmagicCaptureDevice(d.name,d.path))continue;
+        // PushFPS's own virtual camera is its output, never a source (source/PushCaptureDevicePick.h).
+        if(source::pushIsOwnCamera(d.name))continue;
         out << QVariantMap{{"id", utf8Of(d.path)}, {"label", captureDeviceUiLabel(d)}, {"embeddedAudio", d.hasEmbeddedAudio}};
     }
     return out;
@@ -46,7 +58,18 @@ void QmlPlayerBridge::setCaptureDeviceId(const QString& value) {
     // is the remembered device.
     impl_->captureColor = impl_->capturePrefs.colorForDevice(impl_->captureDevice);
     if(impl_->captureDevice==impl_->capturePrefs.videoPath)impl_->restoreCaptureForm();
-    else {impl_->captureAudioChoice=source::kCaptureAudioDisabled;impl_->captureAudioMissing=false;}
+    else {
+        // A card that was never set up starts with its own sound input chosen, where that is beyond
+        // doubt (PushFPS 4.0; until then it started without sound and people reported "no sound").
+        // It is shown in the dialog before anything is connected. The remembered card keeps what was
+        // set for it, "none" included.
+        impl_->captureAudioChoice=source::kCaptureAudioDisabled;impl_->captureAudioMissing=false;
+        const int suggestion=captureAudioSuggestion();
+        if(suggestion!=source::kSuggestNone){
+            impl_->captureAudioChoice=suggestion;
+            veyra::log::info("capture-ui",std::format("sound input preselected for a new card: {}",suggestion==source::kSuggestVideoDevice?"the video device's own":"the input that carries the card's name"));
+        }
+    }
     if(!impl_->persistCaptureSelection())emit notice(tr("采集设置保存失败，请检查配置目录是否可写"),true);
     if (!impl_->captureDevice.empty()) queryCapture(1, impl_->captureDevice);
     emit captureChanged();
@@ -190,6 +213,26 @@ void QmlPlayerBridge::setCapturePixelId(const QString& id) {
     }
     setCaptureFormatKey(id);
 }
+// PushFPS: everything offered at the chosen frame rate is compressed (MJPEG), and another rate of this
+// resolution has an uncompressed format: the dialog says so and offers it (source/PushCaptureSharper.h).
+// Nothing is switched by itself.
+static_assert(int(source::CaptureFormatTier::Decoded) == source::kPushCompressedTier, "PushCaptureSharper.h names the tier of a format that needs a decoder");
+QVariantList QmlPlayerBridge::captureSharperFormat() const {
+    return impl_->captureList(impl_->captureSharperCache, impl_->captureResolutionChoice, impl_->captureRateChoice, [this] {
+        QVariantList out;
+        if (const auto* f = source::pushSharperCaptureFormat(impl_->captureFormatList, impl_->captureResolutionChoice, impl_->captureRateChoice))
+            out << QVariantMap{{"fps", int(std::lround(f->fps))}, {"pixel", uiText(f->pixel)}};
+        return out;
+    });
+}
+bool QmlPlayerBridge::pushUseSharperCaptureFormat() {
+    const auto* f = source::pushSharperCaptureFormat(impl_->captureFormatList, impl_->captureResolutionChoice, impl_->captureRateChoice);
+    if (!f) return false;
+    const QString key = utf8Of(f->key);   // a copy: choosing it replaces the choices the format was found by
+    veyra::log::info("capture-ui", std::format("sharper format taken: {:.2f} fps, tier {}", f->fps, f->tier));
+    setCaptureFormatKey(key);
+    return true;
+}
 QVariantList QmlPlayerBridge::captureAudioInputs() const {
     // Only what the user picks explicitly is ever opened (1.4.4 rule).
     QVariantList out{QVariantMap{{"id", source::kCaptureAudioDisabled}, {"label", tr("不采集音频")}}};
@@ -205,6 +248,20 @@ QVariantList QmlPlayerBridge::captureAudioInputs() const {
         out << QVariantMap{{"id", int(i)}, {"label", label}};
     }
     return out;
+}
+// PushFPS 4.0: the card's own sound input, where it is beyond doubt which one that is
+// (source/PushCaptureAudioSuggest.h): an index into the inputs, the video device itself, or -1 for none.
+int QmlPlayerBridge::captureAudioSuggestion() const {
+    const auto& i = *impl_;
+    if (i.captureDevice.empty()) return source::kSuggestNone;
+    for (const auto& d : i.captureVideo) {
+        if (d.path != i.captureDevice) continue;
+        std::vector<source::SuggestInput> inputs;
+        inputs.reserve(i.captureAudio.size());
+        for (const auto& a : i.captureAudio) inputs.push_back({a.name, a.wasapi, a.virtualSpeaker});
+        return source::suggestCaptureAudio(d.name, d.hasEmbeddedAudio, inputs);
+    }
+    return source::kSuggestNone;
 }
 int QmlPlayerBridge::captureAudioChoice() const { return impl_->captureAudioMissing?-4:impl_->captureAudioChoice; }
 void QmlPlayerBridge::setCaptureAudioChoice(int choice) {
@@ -277,6 +334,9 @@ bool QmlPlayerBridge::openCaptureDriverSettings(bool inputSelector) {
     queryCapture(3, i.captureDevice);
     return true;
 }
+// PushFPS: whether this build has the vendors' own capture paths at all (their SDKs are not part of it).
+bool QmlPlayerBridge::captureMagewellBuilt() const { return source::magewell::builtIn(); }
+bool QmlPlayerBridge::captureBlackmagicNativeBuilt() const { return source::decklink::builtIn(); }
 bool QmlPlayerBridge::captureMagewellDevice() const { return source::magewell::isProCaptureDevicePath(impl_->captureDevice); }
 QString QmlPlayerBridge::captureMagewellStatus() const {
     std::wstring runtime;
@@ -340,6 +400,8 @@ void QmlPlayerBridge::queryCapture(int kind, std::wstring device) {
     auto& i = *impl_;
     if (captureQueryBusy()) { i.captureNextQuery=std::pair{kind,std::move(device)};return; }
     i.captureBusy = true; i.captureQueryKind = kind;
+    i.captureQueryStarted = std::chrono::steady_clock::now(); i.captureQuerySlowNoted = false;
+    veyra::log::info("capture-ui", std::format("query kind={} started", kind));
     i.captureStatus = kind == 0 ? tr("正在查询采集设备…当前播放继续") : tr("正在读取设备支持的格式…");
     const auto preferred=kind==2?i.capturePrefs.formatKey:
         kind==3&&!i.captureDriverFormatKey.empty()?i.captureDriverFormatKey:i.captureFormatKey;
@@ -364,9 +426,33 @@ void QmlPlayerBridge::queryCapture(int kind, std::wstring device) {
 }
 void QmlPlayerBridge::tickCapture() {
     auto& i = *impl_;
-    if (!i.captureBusy || i.captureQuery.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    if (!i.captureBusy) return;
+    if (i.captureQuery.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        // PushFPS: the query waits on the devices' drivers and normally answers within a second or two.
+        // After kCaptureQuerySlowSeconds the dialog says so once and what to try, instead of showing
+        // a busy mark with no explanation. Nothing is cancelled: a driver that answers late is still used.
+        if (!i.captureQuerySlowNoted && std::chrono::steady_clock::now() - i.captureQueryStarted >= std::chrono::seconds(kCaptureQuerySlowSeconds)) {
+            i.captureQuerySlowNoted = true;
+            i.captureStatus = tr("采集设备还没有响应。如果一直这样：关闭其他正在使用采集卡或摄像头的软件，把设备拔下再插回，然后重新启动 PushFPS。");
+            veyra::log::warn("capture-ui", std::format("query kind={} still waiting after {} s", i.captureQueryKind, kCaptureQuerySlowSeconds));
+            emit captureChanged();
+        }
+        // A query set aside keeps its thread until the driver answers; its future is kept on purpose
+        // (std::async's future waits for the thread when destroyed) and its answer is never used.
+        if (i.captureNextQuery && std::chrono::steady_clock::now() - i.captureQueryStarted >= std::chrono::seconds(kCaptureQueryAsideSeconds)) {
+            static auto* setAside = new std::vector<std::future<Impl::CaptureQuery>>();
+            setAside->push_back(std::move(i.captureQuery));
+            i.captureBusy = false;
+            veyra::log::warn("capture-ui", std::format("query kind={} set aside after {} s without an answer; {} set aside in all", i.captureQueryKind, kCaptureQueryAsideSeconds, setAside->size()));
+            auto next = std::move(*i.captureNextQuery); i.captureNextQuery.reset();
+            queryCapture(next.first, std::move(next.second));
+        }
+        return;
+    }
     auto q = i.captureQuery.get();
     i.captureBusy = false;
+    veyra::log::info("capture-ui", std::format("query kind={} answered ms={}", q.kind,
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - i.captureQueryStarted).count()));
     if(i.captureNextQuery){auto next=std::move(*i.captureNextQuery);i.captureNextQuery.reset();queryCapture(next.first,std::move(next.second));return;}
     if(FAILED(q.info.code)&&q.formats.empty()){
         if(q.kind!=0&&q.device!=i.captureDevice){emit captureChanged();return;}
@@ -392,13 +478,25 @@ void QmlPlayerBridge::tickCapture() {
         if(allowed(i.capturePrefs.videoPath))pick=i.capturePrefs.videoPath;
         // The two APIs are separate identities. Restore an explicitly used
         // endpoint, or select a unique native endpoint; never map by ordinal.
-        const bool native=i.prefBool("blackmagicNativeCapture",false);
+        const bool native=source::decklink::builtIn()&&i.prefBool("blackmagicNativeCapture",false);
         const auto remembered=wideOf(i.prefs.value(native?"blackmagicNativeLastDevice":"blackmagicDirectShowLastDevice").toString());
         if(pick.empty()&&allowed(remembered))pick=remembered;
         if(pick.empty()&&native){std::vector<std::wstring> candidates;for(const auto& d:i.captureVideo)if(source::decklink::isPath(d.path))candidates.push_back(d.path);if(candidates.size()==1)pick=candidates.front();}
-        if (pick.empty() && !choices.empty() && i.capturePrefs.videoPath.empty()&&!native) pick=wideOf(choices.front().toMap().value("id").toString());
+        // PushFPS: on a PC where no card was used yet, the capture card and not whatever Windows lists first
+        // (the laptop's webcam, a program's virtual camera): source/PushCaptureDevicePick.h.
+        const bool neverSetUp=i.capturePrefs.videoPath.empty()&&!native;
+        if (pick.empty() && !choices.empty() && neverSetUp) {
+            std::vector<std::wstring> names;
+            for (const auto& value : choices) names.push_back(wideOf(value.toMap().value("label").toString()));
+            const int best = source::pushPickCaptureDevice(names);
+            if (best >= 0) pick = wideOf(choices[best].toMap().value("id").toString());
+            veyra::log::info("capture-ui", std::format("first choice: device {} of {} (kind {}; 3 card, 2 unnamed, 1 camera, -1 programs' cameras only)",
+                best, names.size(), best >= 0 ? int(source::pushDeviceKind(names[size_t(best)])) : -1));
+        }
         i.captureStatus = i.captureVideo.empty() ? tr("未找到采集设备。连接后点击刷新。")
-                        : pick.empty() ? tr("上次采集设备未连接。插回后刷新，或手动选择其他设备。") : QString();
+                        : !pick.empty() ? QString()
+                        : neverSetUp ? tr("没有找到采集卡：列表里只有其他程序的虚拟摄像头。接上采集卡后点刷新。")
+                        : tr("上次采集设备未连接。插回后刷新，或手动选择其他设备。");
         if (!pick.empty()) {
             i.captureDevice.clear();
             setCaptureDeviceId(utf8Of(pick));
@@ -461,7 +559,7 @@ bool QmlPlayerBridge::startCaptureSession() {
     int device = -1;
     for (size_t k = 0; k < i.captureVideo.size(); ++k) if (i.captureVideo[k].path == i.captureDevice) device = int(k);
     const auto* format = source::selectCapturePixelFormat(i.captureFormatList,i.captureResolutionChoice,i.captureRateChoice,i.captureFormatKey);
-    if(source::decklink::isPath(i.captureDevice)!=i.prefBool("blackmagicNativeCapture",false)&&captureBlackmagicDevice()){
+    if(source::decklink::isPath(i.captureDevice)!=(source::decklink::builtIn()&&i.prefBool("blackmagicNativeCapture",false))&&captureBlackmagicDevice()){
         emit notice(tr("采集接口已切换，请刷新并重新选择设备和格式"),true);return false;
     }
     if(device<0){emit notice(tr("请先选择采集设备和格式"),true);return false;}
@@ -469,6 +567,16 @@ bool QmlPlayerBridge::startCaptureSession() {
     if(!format->supported){emit notice(tr("设备提供此格式，但当前播放器不支持其尺寸或像素布局，请选择其他格式"),true);return false;}
     if(i.captureAudioMissing){emit notice(tr("上次的音频输入未连接，请插回设备或重新选择音频输入"),true);return false;}
     const int audio = i.captureAudioChoice;
+    // PushFPS: connecting without sound while the card's own input is there is said, so a card set up
+    // before 4.0 (which started with "none") does not stay silent without a word. Once a run and three
+    // times in all: someone who wants no sound from the card is not told at every start for ever.
+    if (audio == source::kCaptureAudioDisabled && !i.captureSilentNoted && i.prefInt("pushCaptureSilentNotices", 0) < 3 &&
+        captureAudioSuggestion() != source::kSuggestNone) {
+        i.captureSilentNoted = true;
+        i.prefs[QStringLiteral("pushCaptureSilentNotices")] = i.prefInt("pushCaptureSilentNotices", 0) + 1;
+        if (!i.savePrefs()) veyra::log::warn("ui-prefs", "the count of no-sound notices was not saved");
+        emit notice(tr("这张采集卡没有选择声音输入，所以没有声音。它自己的声音输入已经找到：打开采集设置，在“音频输入”里选它"), false);
+    }
     const source::CaptureDevice* audioDevice = audio >= 0 && size_t(audio) < i.captureAudio.size() ? &i.captureAudio[size_t(audio)] : nullptr;
     if (audioDevice && audioDevice->virtualSpeaker) {
         if (captureVirtualAudioBusy()) {
@@ -506,6 +614,7 @@ bool QmlPlayerBridge::startCaptureSession() {
     return true;
 }
 void QmlPlayerBridge::openSourceUri(const std::wstring& uri, const std::wstring& label, bool screenFill) {
+    impl_->screenCropPreview = false;
     rememberPosition(true);
     emit mediaOpenRequested();
     impl_->openingSource = true;
@@ -516,9 +625,14 @@ void QmlPlayerBridge::openSourceUri(const std::wstring& uri, const std::wstring&
     // Honor the dialog's initial viewport before input can be taken over.
     // Later explicit aspect choices still replace this session preset.
     if (!impl_->gameModeUri.empty() && uri == impl_->gameModeUri) impl_->aspectMode = 0;
-    const bool screen = uri.find(L"screen") != std::wstring::npos;
+    const bool screen = uri.starts_with(L"screen:");
     veyra::log::info("capture-ui", "open uri " + QString::fromStdWString(uri).toStdString());
-    openAfterCinema(screen ? tr("正在开始屏幕捕获…") : tr("正在打开采集设备 · %1").arg(utf8Of(label)), [this, uri] {
+    // (PushFPS 4.3.1) A capture card opened from the home page: the interface decides where the picture
+    // goes ("afterconnect", Main.qml onNavigate). The new design's home page shows the picture and keeps
+    // it; Legacy, a narrow window and whoever asked for it go to Professional mode, which is what this
+    // always asked for by name. A screen capture goes to the picture alone, as before.
+    const QString homeTarget = screen ? QStringLiteral("min") : QStringLiteral("afterconnect");
+    openAfterLivePage(screen ? tr("正在开始屏幕捕获…") : tr("正在打开采集设备 · %1").arg(utf8Of(label)), [this, uri] {
         if (impl_->preOpen) impl_->preOpen();
         impl_->engine.previewView({});
         impl_->engine.open(impl_->videoWindow, uri, impl_->options);
@@ -529,22 +643,19 @@ void QmlPlayerBridge::openSourceUri(const std::wstring& uri, const std::wstring&
         impl_->gameModeUri.clear();
         updateGameMode();
         refreshSubtitles({});
-    });
+    }, homeTarget);
 }
 
-void QmlPlayerBridge::openAfterCinema(const QString& pending, std::function<void()> open) {
+void QmlPlayerBridge::openAfterLivePage(const QString& pending, std::function<void()> open, const QString& homeTarget) {
     const int gen = ++impl_->liveOpenGen;
     const bool fromHome = impl_->currentPage.isEmpty() || impl_->currentPage == QLatin1String("home");
+    if (fromHome) emit navigate(homeTarget);
     if (!fromHome || !impl_->gameModeUri.empty()) {
         // Game mode does not wait for the cinema animation or feature startup.
-        if (fromHome) emit navigate(QStringLiteral("min"));
         impl_->pendingLiveText.clear(); open(); return;
     }
-    // User report 2026-09-29: the window blacked out and jumped into 极简 when
-    // the engine opened in the same instant as the page switch and the window's
-    // height spring. Switch first, say that it is connecting, then open once
-    // the page (.22s out + 150 ms + rise) and the .7s height spring have settled.
-    emit navigate(QStringLiteral("min"));
+    // Open after the destination has laid out its video viewport. Cinema also
+    // needs this delay for its window-height animation.
     impl_->pendingLiveText = pending;
     emit snapshotChanged();
     const int delay = reducedMotion() ? 0 : 820;
@@ -660,7 +771,7 @@ bool QmlPlayerBridge::setScreenOption(const QString& key, const QVariant& value)
     emit captureChanged();
     return true;
 }
-bool QmlPlayerBridge::startScreenCapture() {
+bool QmlPlayerBridge::startScreenCapture(bool cropPreview) {
     const auto o = screenOptions();
     source::ScreenCaptureOptions value;
     bool found = false;
@@ -677,6 +788,7 @@ bool QmlPlayerBridge::startScreenCapture() {
     // second, late pointer otherwise), the picture must match the screen 1:1 for
     // clicks to land where they are seen (no crop), and the yellow border goes.
     const bool game = o.value("passthrough").toBool();
+    if (cropPreview && game) return false;
     // 游戏模式 hands the foreground to the captured window, and activating a window
     // on another virtual desktop makes Windows switch to that desktop, away from
     // the picture. Checked live: the window may have moved since the list was read.
@@ -699,23 +811,44 @@ bool QmlPlayerBridge::startScreenCapture() {
         if (SUCCEEDED(SHQueryUserNotificationState(&state)) && state == QUNS_RUNNING_D3D_FULL_SCREEN)
             emit notice(tr("检测到独占全屏的游戏：Windows 不允许其它窗口盖在它上面，请把游戏改成无边框窗口或窗口化"), true);
     } else impl_->gameModeUri.clear();
+    if (cropPreview) value.left = value.top = value.right = value.bottom = 0;
     bool otherDesktop = false;
     for (const auto& t : impl_->screenList) if (t.handle == value.target) otherDesktop = t.otherDesktop;
     veyra::log::info("screen-ui", std::format("start kind={} method={} fps={} cursor={} crop={},{},{},{} fill={} gameMode={} otherVirtualDesktop={}", int(value.kind), int(value.method),
         value.fps, value.cursor, value.left, value.top, value.right, value.bottom, o.value("fill").toBool(), game, otherDesktop));
-    openSourceUri(value.uri(), wideOf(screenTargetLabel()), o.value("fill").toBool());
+    openSourceUri(value.uri(), wideOf(screenTargetLabel()), !cropPreview && o.value("fill").toBool());
+    impl_->screenCropPreview = cropPreview;
+    impl_->liveKind = QStringLiteral("screen");
+    impl_->liveLabel = screenTargetLabel();
     impl_->screenFitClient = impl_->screenFitImage = QSize();
+    if(cropPreview) applyAspect(true);
     if (gameMode()) { updateGameGeometry(); updateGameMode(); emit gameModeChanged(); }
     emit compareChanged();
-    rememberSource(QStringLiteral("screen"), screenTargetLabel());
+    if(!cropPreview) rememberSource(QStringLiteral("screen"), screenTargetLabel());
     // PushFPS: a window or screen has no sound of its own here (the browser or player plays it), so
     // recordings take the PC's sound (process loopback without PushFPS, PushAuxAudio.h). Turned on
     // once, the first time; after that it is the user's switch (recording settings, video playback
     // mode, streaming mode's mixer).
-    if (!impl_->prefs.contains(QStringLiteral("mixDesktopOn"))) {
+    if (!cropPreview && !impl_->prefs.contains(QStringLiteral("mixDesktopOn"))) {
         setPreference(QStringLiteral("mixDesktopOn"), true);
         veyra::log::info("screen-ui", "desktop audio for recordings turned on (first screen capture)");
     }
+    return true;
+}
+bool QmlPlayerBridge::applyScreenCrop(int left,int top,int right,int bottom) {
+    if (!impl_->screenCropPreview || impl_->openingSource || sourceKind() != QLatin1String("screen") ||
+        std::min({left,top,right,bottom}) < 0 ||
+        int64_t(left)+right+16 > sourceWidth() || int64_t(top)+bottom+16 > sourceHeight()) {
+        emit notice(tr("裁剪范围超出画面"),true);
+        return false;
+    }
+    const auto previous=impl_->prefs.value("screen");
+    auto crop=previous.toMap();
+    crop["left"]=left; crop["top"]=top; crop["right"]=right; crop["bottom"]=bottom;
+    impl_->prefs["screen"]=crop;
+    if (!startScreenCapture()) { impl_->prefs["screen"]=previous; return false; }
+    impl_->savePrefs();
+    emit captureChanged();
     return true;
 }
 bool QmlPlayerBridge::gameMode() const { return impl_->gameModeSessionId != 0; }

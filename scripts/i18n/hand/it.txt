@@ -1428,3 +1428,184 @@ zh:亮|Luce
 1425|Avvia registrazione
 1426|Durata
 1427|Ritmo dei fotogrammi fluido
+zh:令牌|Token
+zh:端口|Porta
+zh:标记|Marcatori
+zh:问题|Problema
+zh:提示|Nota
+zh:已更改|Modificato
+zh:特大|Molto grande
+zh:高对比度|Contrasto elevato
+zh:锐利缩放|Ridimensionamento nitido
+zh:本机控制|Controllo locale
+zh:重新检查|Controlla di nuovo
+zh:建议更改|Consigliato
+zh:可以试试|Da provare
+zh:复制令牌|Copia token
+zh:换一个|Nuovo token
+zh:怎么用|Come usarlo
+zh:打开说明|Apri la guida
+zh:检查我的设置|Controlla le mie impostazioni
+zh:标记这一刻|Segna questo momento
+zh:画面读数大小|Dimensione dell'indicatore a schermo
+zh:同时录一份竖屏副本|Registra anche una copia verticale
+zh:打开采集设置|Apri le impostazioni di acquisizione
+zh:改用「高」|Usa Alto
+zh:补帧没有开|Frame generation è disattivato
+zh:没有选声音输入|Nessun ingresso audio scelto
+zh:试试「%1」|Prova %1
+zh:标记 %1|Marcatore %1
+zh:已标记 %1|Segnato a %1
+zh:找出影响画质的设置|Trova cosa riduce la qualità
+zh:正在读取数据…|Lettura dei dati…
+zh:没有发现需要改的地方|Niente da cambiare
+zh:录制时标记这一刻|Segna questo momento durante la registrazione
+zh:端口 %1 无法使用，可能被别的程序占用|Impossibile usare la porta %1; forse la usa un altro programma
+zh:已关闭：没有打开任何端口|Disattivato: nessuna porta è aperta
+zh:正在监听 127.0.0.1:%1（仅本机）|In ascolto su 127.0.0.1:%1 (solo questo PC)
+zh:竖屏副本已保存：%1|Copia verticale salvata: %1
+zh:竖屏副本：%1|Copia verticale: %1
+zh:补帧开着，但没有生成的画面显示出来|Frame generation è attivo, ma nessun fotogramma generato arriva sullo schermo
+zh:「保持 HUD 清晰」开着|Keep the HUD sharp è attivo
+zh:采集卡送来的是压缩画面|La scheda di acquisizione invia un'immagine compressa
+zh:上半部分|Metà superiore
+zh:下半部分|Metà inferiore
+zh:下面三分之一（字幕、对话）|Terzo inferiore (sottotitoli, dialoghi)
+zh:再读一次|Leggi di nuovo
+zh:去设置|Configura
+zh:已复制|Copiato
+zh:文字的语言|Lingua del testo
+zh:正在翻译…|Traduzione…
+zh:正在读取…|Lettura…
+zh:翻译|Traduci
+zh:自动（Windows 的语言）|Automatico (le tue lingue di Windows)
+zh:语言设置|Impostazioni lingua
+zh:读到 %1 行|%1 righe lette
+zh:读取|Leggi
+zh:读取失败，请再试一次|La lettura non è riuscita. Riprova
+zh:读取画面上的文字|Leggi il testo nell'immagine
+zh:读哪一部分|Parte dell'immagine
+zh:本地翻译模型正在下载|Il modello di traduzione locale è in download
+zh:自定义 API 还没有设置好|L'API personalizzata non è ancora configurata
+zh:本地模型正在下载… %1%|Download del modello locale… %1%
+zh:按「读取」来读正在播放的画面|Premi Leggi per leggere l'immagine in riproduzione
+zh:先让画面播放起来，再来读取|Avvia prima un'immagine, poi leggila
+zh:Windows 没有可用的文字识别语言。在 Windows 的语言设置里添加一种语言（带「光学字符识别」）后再试|Windows non ha una lingua con cui leggere il testo. Aggiungi una lingua nelle impostazioni della lingua di Windows (con «Riconoscimento ottico dei caratteri») e riprova
+zh:Windows 里没有装文字识别语言：在语言设置里添加语言（带「光学字符识别」）|In Windows non è installata alcuna lingua per il riconoscimento del testo: aggiungi una lingua nelle impostazioni della lingua (con «Riconoscimento ottico dei caratteri»)
+zh:取一帧画面，由 Windows 在这台电脑上识别其中的文字，可以复制或翻译。快捷键 %1|Prende un fotogramma dell'immagine e fa leggere il testo a Windows, su questo PC. Il testo si può copiare o tradurre. Scorciatoia: %1
+zh:取正在播放的一帧画面，由 Windows 在这台电脑上识别其中的文字。识别过程不联网，这一帧用完即删|Prende un fotogramma dell'immagine in riproduzione e fa leggere il testo a Windows, su questo PC. La lettura non usa la rete e il fotogramma viene poi eliminato
+zh:只能读 Windows 里装了文字识别的语言。要读日文、韩文等，先在 Windows 的语言设置里添加它|Si possono leggere solo le lingue per cui Windows ha il riconoscimento del testo. Per giapponese, coreano e così via, aggiungi prima la lingua nelle impostazioni della lingua di Windows
+zh:只读一部分时字更大，读得更准|Una parte dell'immagine viene letta più in grande e quindi con più precisione
+zh:在这台电脑上翻译，文字不会离开这台电脑。第一次需要一点时间加载模型|Tradotto su questo PC: il testo non lo lascia. La prima volta serve un momento per caricare il modello
+zh:打开后立即读取；窗口开着时再按一次，读现在的画面|Apre e legge subito; premuto di nuovo con la finestra aperta, legge l'immagine com'è adesso
+zh:按下「翻译」后，读到的文字会发送给 %1|Quando premi Traduci, il testo letto viene inviato a %1
+zh:文字太长，只翻译了开头的一部分|Il testo è troppo lungo: è stato tradotto solo l'inizio
+zh:本地模型还没有下载（约 %1 GB，只需一次）|Il modello locale non è ancora stato scaricato (circa %1 GB, una sola volta)
+zh:正在保存截图或导出图片，请稍后再试|È in corso il salvataggio di uno screenshot o di un'esportazione di immagine. Riprova tra un momento
+zh:没有拿到画面：现在没有画面在播放|Nessun fotogramma ricevuto: al momento non c'è alcuna immagine in riproduzione
+zh:这一帧里没有读到文字。试试只读画面的一部分，或换一种语言|In questo fotogramma non è stato trovato testo. Prova a leggere solo una parte dell'immagine o un'altra lingua
+zh:PushFlow 的模型每生成一帧，都要把前后两个真实帧各编码一遍。开启后，每个真实帧只编码一次，结果留给下一对画面和同一对里的其他时刻使用，所以 3× 和 4× 省得更多。画面应当和不开启时一样：启动时会在你的显卡上和完整模型对比，不一致就不使用。能省多少取决于你的显卡|Per ogni fotogramma che genera, il modello di PushFlow codifica di nuovo entrambi i frame reali. Con questo su, ogni telaio reale è codificato una volta e il risultato è mantenuto per la coppia successiva e per gli altri momenti della stessa coppia, così 3× e 4× salvare di più. L'immagine dovrebbe essere la stessa come senza di essa: all'inizio è confrontato con l'intero modello sulla scheda grafica, e non è usato se differiscono. Quanto fa risparmiare dipende dalla scheda grafica
+zh:开启 Predict 后，屏幕上显示的是预测帧。录制、即时回放和直播记录的是屏幕上的画面，所以也会包含这些预测帧。Dual 让它们改用真实的画面：真实帧本身，以及同一对真实帧之间真实的中间帧（Predict 已经算出了它，几乎不增加开销），时间上比屏幕晚一帧。你看到的画面和延迟都不变。只在 Predict 正在运行并且倍率是 2X 时起作用；对比短片仍然记录屏幕上的画面；录下的声音会比画面早一帧（30 FPS 时约 33 毫秒）|Con Predict su, lo schermo mostra fotogrammi di previsione. Le registrazioni, i replay istantanei e i flussi registrano ciò che è sullo schermo, quindi contengono anche quelle previsioni. Doppio dà loro il vero quadro invece: i veri telai stessi, e la vera cornice intermedia di ogni coppia di cornici reali (Predict ha già funzionato, quindi costa quasi nulla), una cornice dietro lo schermo. Quello che vedi e il suo ritardo non cambiano. Agisce solo mentre Predict è in esecuzione a 2X; le clip di confronto registrano ancora ciò che è sullo schermo; il suono registrato è una cornice davanti all'immagine (circa 33 ms a 30 FPS)
+zh:普通补帧要等下一个真实帧到达，才能在两帧之间生成画面，所以真实画面会晚大约一帧才显示。Predict 不等：最新的真实帧处理完就显示，它之后的画面由已经到达的两帧预测出来。延迟更低，但预测可能出错：物体突然改变方向或新物体出现时，预测帧会和实际不同，直到下一个真实帧纠正。不可信的位置保持最新真实帧不动，不会凭空生成画面。只用于采集卡、串流等实时画面，不用于视频文件和导出。延迟降低多少、画面是否可以接受，取决于你的显卡和游戏，由你来判断|La generazione del telaio ordinario deve aspettare il prossimo telaio reale prima che possa fare le cornici tra, quindi l'immagine reale è mostrata circa una cornice in ritardo. Predict non aspetta: la nuova cornice reale viene mostrata non appena viene elaborata, e le cornici dopo che sono previste dalle due cornici reali che sono già arrivati. Il ritardo è inferiore, ma una previsione può essere sbagliata: quando qualcosa cambia direzione improvvisamente o qualcosa di nuovo appare, il frame di previsione differisce da quello che realmente accade fino a quando il prossimo frame reale lo corregge. Dove il moto non è fidato, la nuova cornice reale è lasciata così com'è; nulla è inventato. Solo per immagini dal vivo come una scheda di cattura o un flusso, non per i file video o l'esportazione. Quanto ritardo fa risparmiare e se l'immagine è accettabile dipende dalla scheda grafica e dal gioco: sta a te giudicare
+zh:Response 的设想是：在主机自己的画面到达之前，先根据右摇杆把画面转动一点。第一步只测量，不改动画面：画面自身的运动是否跟随右摇杆、有多强、晚多少。它只观察两样已经在 PushFPS 里的东西：PushFPS 自己发给主机的右摇杆（目前只有 PS5 Remote Play；接在主机上的手柄看不到），以及 Predict 运行时 PushFlow 算出的画面整体运动。不读取任何按键，不写入磁盘，不发送到任何地方；关闭开关或更换画面来源时全部清除。玩几分钟、多转动视角，这里就会显示结果，性能报告里也有|L'idea di Risposta è di girare l'immagine un po' dalla chiavetta destra prima che arrivi il telaio della console. Il primo passo misura soltanto e non cambia nulla nell'immagine: il proprio movimento dell'immagine segue il bastone giusto, quanto forte, e quanto tardi? Osserva solo due cose che sono già dentro PushFPS: la chiavetta destra PushFPS stessa invia alla console (solo PS5 Remote Play per ora; un controller collegato alla console non è visto), e l'intero movimento dell'immagine che PushFlow funziona mentre Predict corre. Nessun pulsante è letto, nulla è scritto su disco, nulla viene inviato ovunque, ed è tutto chiaro quando l'interruttore è spento o la fonte cambia. Giocare per qualche minuto e girare la fotocamera molto: il risultato appare qui e nel report delle prestazioni
+zh:愿意的话请复制结果发给我们：真实显卡的数据都来自大家|Se vuoi, copia il risultato e inviacelo: i dati delle schede grafiche reali arrivano tutti dagli utenti
+zh:欢迎在 GitHub 上分享这张卡的使用结果|Condividi su GitHub come funziona questa scheda
+zh:本机控制保存的令牌无法读取，已生成新的令牌：请在设置里重新复制|Il token salvato del controllo locale non è leggibile, quindi ne è stato creato uno nuovo: copialo di nuovo nelle impostazioni
+zh:FSR 4 ML 需要支持的 RX 9000 和驱动，不可用时自动改用 FSR 3.1|FSR 4 ML ha bisogno di un driver RX 9000 supportato e di un FSR 3.1 quando non disponibile
+zh:60→30：每两帧保留一帧，游戏不足30帧时跳过重复画面。自动去除：检测并跳过重复画面。|60→30 tiene un fotogramma ogni due e salta le immagini ripetute quando il gioco scende sotto i 30 FPS. La rimozione automatica rileva le immagini duplicate e le salta.
+zh:欢迎使用 PushFPS|Ti diamo il benvenuto in PushFPS
+zh:用一分钟看一遍：接上采集卡，选好帧率，开始游戏。按 Esc 可以随时退出，以后在首页还能再看。|Un minuto per vedere come funziona: collega la scheda di acquisizione, scegli la frequenza dei fotogrammi e gioca. Con Esc esci dalla guida quando vuoi, e puoi riaprirla dalla pagina Home.
+zh:主机的 HDMI 接到采集卡，采集卡接到这台电脑。点「采集卡」打开采集设置。|L'HDMI della console va alla scheda di acquisizione, e la scheda di acquisizione a questo PC. Fai clic su Scheda di acquisizione per aprirne le impostazioni.
+zh:选好设备和格式后，在这里连接。画面出现后，剩下的都在首页的「快速设置」里。|Scelti il dispositivo e il formato, collegati qui. Quando compare l'immagine, tutto il resto è in Configurazione rapida, nella pagina Home.
+zh:告诉 PushFPS 你玩的是什么|Di’ a PushFPS a cosa giochi
+zh:选你的主机和游戏本身的帧率。多数主机游戏是 30 FPS；选对了，重复的画面才会被去掉，补帧才干净。|Scegli la console e la frequenza dei fotogrammi a cui gira il gioco stesso. La maggior parte dei giochi per console gira a 30 FPS. Con il valore giusto le immagini ripetute vengono rimosse e la generazione dei fotogrammi resta pulita.
+zh:选择目标帧率|Scegli la frequenza dei fotogrammi di destinazione
+zh:60、120，或者跟随显示器。PushFPS 在游戏的每两帧之间生成新的画面，补到这个帧率。|60, 120 o quanto regge il tuo schermo. PushFPS crea nuovi fotogrammi tra ogni due fotogrammi del gioco per raggiungerla.
+zh:想要更清晰、更有层次的画面，就打开它。风格和处理尺寸可以在下面调，不喜欢随时关掉。|Attivalo per un'immagine più nitida e con più profondità. Lo stile e la dimensione di lavoro si regolano subito sotto, e puoi disattivarlo quando vuoi.
+zh:常用工具都在这一排|Gli strumenti sono in questa riga
+zh:「为我的电脑优化」实测这台电脑并选出合适的设置；「检查我的设置」找出影响画质的地方；「游戏预设」让小地图和 HUD 保持清晰。这里还能录对比片段和开播。|Ottimizza per il mio PC misura questo PC e sceglie le impostazioni adatte. Controlla le mie impostazioni trova ciò che riduce la qualità dell'immagine. Preset di gioco mantiene nitidi la minimappa e l'HUD. Anche le clip di confronto e la diretta partono da qui.
+zh:可以开始了|Tutto pronto
+zh:更细的设置在专业模式里，录制和直播各有自己的页面。想再看一遍引导，点首页下方的「查看新手引导」。|Le impostazioni più fini sono nella Modalità Pro, e registrazione e diretta hanno pagine proprie. Per rivedere questa guida, fai clic su Apri la guida rapida in fondo alla pagina Home.
+zh:查看新手引导|Apri la guida rapida
+zh:片段尺寸|Dimensione della clip
+zh:近无损|Quasi senza perdita
+zh:标准码率：文件较小，适合直接分享|Bitrate standard: file più piccoli, adatti a essere condivisi subito
+zh:固定画质编码：细节清楚、画面干净，文件大小随画面内容变化|Codificato a qualità fissa: dettagli chiari e immagine pulita. La dimensione del file segue ciò che è sullo schermo
+zh:几乎看不出和原画的差别。文件很大（4K 每分钟可达数 GB），建议录到固态硬盘|Difficile da distinguere da ciò che era sullo schermo. I file sono grandi (una clip 4K può occupare diversi GB al minuto): registra su un SSD
+zh:长时间录制时每隔一段时间接着写入一个新文件；各段之间不丢画面也不丢声音，可以无缝接起来。单个文件更小，出问题时损失更少|Una registrazione lunga prosegue in un nuovo file a intervalli regolari. Tra le parti non si perde né immagine né audio, quindi si uniscono senza stacchi. Ogni file è più piccolo, e si perde meno se qualcosa va storto
+zh:文件快到这个大小时，在关键帧处接着写入新文件；各段之间不丢画面也不丢声音。0 表示关闭，下次录制时生效|Quando un file si avvicina a questa dimensione, la registrazione prosegue in un nuovo file su un fotogramma chiave. Tra le parti non si perde né immagine né audio. 0 lo disattiva; vale dalla prossima registrazione
+zh:交换两侧|Scambia i lati
+zh:开启放大|Attiva l'upscaling
+zh:放大到屏幕|Upscaling al mio schermo
+zh:正在使用 %1|In uso: %1
+zh:画面是 %1p，屏幕是 %2p|L'immagine è a %1p, il tuo schermo a %2p
+zh:画面是 %1p，屏幕是 %2p：开启后全屏更清晰|L'immagine è a %1p, il tuo schermo a %2p: più nitida a schermo intero con questa opzione
+zh:左边增强后，右边原画|Migliorata a sinistra, originale a destra
+zh:在画面上按住左键拖动分割线：左边增强、右边原画。|Tieni premuto il pulsante sinistro sull'immagine e trascina la linea di divisione: migliorata a sinistra, originale a destra.
+zh:全屏时画面只是被拉大到屏幕大小，所以看起来发软。开启放大后由显卡把画面放大到屏幕分辨率，更清晰，也更吃显卡；帧率掉了就关掉|A schermo intero l'immagine viene solo allargata alla dimensione dello schermo, per questo appare morbida. Con l'upscaling attivo la scheda grafica la ingrandisce alla risoluzione dello schermo: più nitida, ma più lavoro per la scheda. Disattivalo se la frequenza dei fotogrammi cala
+zh:采集的画面比屏幕小时，全屏只是把它拉大，看起来发软。开启后由显卡把画面放大到屏幕分辨率，边缘和文字更清晰，也更吃显卡。放大方式可以在专业模式的「画质」里更换|Quando l'immagine acquisita è più piccola dello schermo, a schermo intero viene solo allargata e appare morbida. Con questa opzione la scheda grafica la porta alla risoluzione dello schermo: bordi e testo più nitidi, ma più lavoro per la scheda. Il metodo si cambia in modalità professionale, in Qualità
+zh:把画面分成两半：一边是没有 AI 画面增强的原画，另一边是增强后的画面，方便边调边看。在专业模式的画面上或全屏时，按住鼠标左键可以拖动分割线；两侧可以交换|Divide l'immagine in due: un lato è l'originale senza il miglioramento dell'immagine con IA, l'altro l'immagine migliorata, così puoi regolare mentre guardi. Sull'immagine della modalità professionale o a schermo intero, tieni premuto il pulsante sinistro del mouse per trascinare la linea di divisione; i lati si possono scambiare
+zh:开关、风格、微调和其他画面设置现在都在「画质」页|L'interruttore, lo stile, la regolazione fine e le altre impostazioni dell'immagine ora sono nella scheda Qualità
+zh:设计|Design
+zh:新版|Nuovo
+zh:旧版|Classico
+zh:新版把导航、预览和全部快速设置放在同一个窗口里；旧版是 4.2 及更早版本的界面。两种设计的功能完全相同|Nuovo riunisce la navigazione, l'anteprima e tutta la configurazione rapida in un'unica finestra. Classico è l'interfaccia della versione 4.2 e delle precedenti. I due design hanno esattamente le stesse funzioni
+zh:更多外观设置|Altre impostazioni dell'aspetto
+zh:语言、启动方式和窗口选项在「设置」里|La lingua, l'avvio e le opzioni della finestra sono in Impostazioni
+zh:打开 PushFPS 时播放约 2 秒的开场动画，单击或按任意键可跳过|Riproduce un'introduzione di 2 secondi all'apertura di PushFPS; fai clic o premi un tasto per saltarla
+zh:展开导航栏|Espandi la navigazione
+zh:收起导航栏|Riduci la navigazione alle icone
+zh:显示右侧设置栏|Mostra il pannello delle impostazioni a destra
+zh:隐藏右侧设置栏|Nascondi il pannello delle impostazioni a destra
+zh:当前补帧方式自行估算运动，不使用此选项|Questo metodo di generazione dei fotogrammi calcola il movimento da sé e non usa questa scelta
+zh:连接采集卡后打开专业模式|Apri la Modalità Pro alla connessione di una scheda di acquisizione
+zh:关闭时留在首页，画面显示在首页中间|Disattivato: resti nella Home, dove l'immagine viene riprodotta al centro
+zh:“连接后自动全屏”已开启：连接后总是进入专业模式并全屏|"Schermo intero alla connessione" è attivo: la connessione apre sempre la Modalità Pro a schermo intero
+zh:准星保持|Blocco del mirino
+zh:准星静止而背后的画面在动时，补帧会把准星当成背景一起移动：它从原位消失，在两侧各出现一个较淡的重影。开启后，PushFPS 在屏幕中央找出准星，补帧前先把它从画面里取出，补帧后再原样放回。准星刚出现或其线条正在收放时，需要先静止片刻才会被识别。|Quando il mirino è fermo e l'immagine dietro si muove, la generazione di fotogrammi sposta il mirino insieme allo sfondo: sparisce dal suo posto e ai due lati compare una copia più tenue. Con questa opzione attiva, PushFPS trova il mirino al centro dello schermo, lo toglie dall'immagine prima della generazione di fotogrammi e lo rimette invariato subito dopo. Un mirino appena comparso, o le cui linee si stanno ancora aprendo o chiudendo, deve restare fermo un istante prima di essere riconosciuto.
+zh:已关闭：画面移动时准星可能闪烁或出现重影|Disattivato: il mirino può sfarfallare o lasciare immagini fantasma quando l'immagine si muove
+zh:已开启：准星不交给补帧，补出的每一帧里都原样放回|Attivo: il mirino resta fuori dalla generazione di fotogrammi e viene rimesso invariato in ogni fotogramma generato
+zh:当前补帧方式暂不支持：可用于 NVIDIA VFG、AMD FRC 和 PushFlow|Non ancora con questo metodo di generazione di fotogrammi: funziona con NVIDIA VFG, AMD FRC e PushFlow
+zh:正在运行：已找到准星，补出的每一帧里都原样放回|In funzione: mirino trovato. Viene rimesso invariato in ogni fotogramma generato
+zh:正在运行：画面中央还没有找到准星（背后的画面动起来才会识别）|In funzione: nessun mirino trovato finora al centro dell'immagine (viene riconosciuto quando l'immagine dietro si muove)
+zh:已开启：有画面播放并且补帧开启后开始运行|Attivo: parte quando un'immagine è in riproduzione con la generazione di fotogrammi attiva
+zh:这种补帧方式暂不支持，请换一种补帧方式|Non ancora con questo metodo di generazione di fotogrammi: scegline un altro
+zh:统计|Statistiche
+zh:返回|Indietro
+zh:延迟|Latenza
+zh:画面尺寸|Dimensioni immagine
+zh:输出帧率|Frame rate in uscita
+zh:声音延迟|Ritardo audio
+zh:去除的重复帧|Frame duplicati rimossi
+zh:镜头切换|Cambi di scena
+zh:没赶上的运动|Movimento non pronto in tempo
+zh:这台电脑的额外等待|Attesa aggiuntiva su questo computer
+zh:译文停留时间|La traduzione resta per
+zh:原字幕结束或换成下一句后，译文继续显示这么久，方便读完；下一句的译文一出来就换上。设为 0 就和原字幕一起消失|Quando la riga originale finisce o inizia la successiva, la traduzione resta per questo tempo così da poterla leggere; la traduzione successiva la sostituisce appena è pronta. Con 0 sparisce insieme alla riga originale
+zh:正在停止播放…|Arresto della riproduzione…
+zh:停止播放并测试|Ferma la riproduzione e prova
+zh:已测试：半精度在这块显卡上并不更快，继续使用全精度|Provato: la mezza precisione non è più veloce su questa scheda grafica, quindi resta in uso la precisione piena
+zh:先测试这块显卡；通过后才能开启。测试需要先停止播放|Prova prima questa scheda grafica; si può attivare dopo che la prova è stata superata. Per la prova bisogna prima fermare la riproduzione
+zh:FSR 的运动估算可以更省|La stima del movimento per FSR può essere più leggera
+zh:FSR 补帧前，PushFPS 先从画面里估算运动。改用更省的估算后每帧少占显卡，中低端显卡更容易跟上；物体边缘会粗一些，看起来变差就撤销|Prima che FSR generi un fotogramma, PushFPS stima il movimento dall'immagine. Una stima più leggera impegna meno la scheda grafica a ogni fotogramma e aiuta le schede di fascia media e bassa a tenere il passo; i bordi degli oggetti diventano un po' più grezzi. Annulla se l'immagine peggiora
+zh:改用更省的运动估算|Usa la stima del movimento più leggera
+zh:发给 PS5 的带宽请求，主机不保证达到。有线网络下 30 Mbps 或更高会更清晰；画面卡顿就调低|La banda richiesta alla PS5; la console non garantisce di raggiungerla. Su una rete cablata 30 Mbps o più danno un'immagine più nitida; abbassa il valore se l'immagine va a scatti
+zh:有画面播放时开始放大|L'upscaling parte quando un'immagine è in riproduzione
+zh:画面显示得不比原尺寸大，现在不需要放大|L'immagine non è mostrata più grande della sua dimensione: per ora non c'è nulla da ingrandire
+zh:这台电脑的图形接口不能运行放大：需要 Vulkan、Metal 或 OpenGL 4.3|L'interfaccia grafica di questo computer non può eseguire l'upscaling: servono Vulkan, Metal o OpenGL 4.3
+zh:放大没能在这块显卡上启动，画面照常显示|L'upscaling non è partito su questa scheda grafica; l'immagine viene mostrata come al solito
+zh:放大到屏幕分辨率|Upscaling alla risoluzione del tuo schermo
+zh:0 只放大不锐化；50 为 NVIDIA 默认。一次最多放大 2 倍，更大的倍数由普通缩放补足。|0 ingrandisce senza nitidezza; 50 è il valore predefinito di NVIDIA. NIS ingrandisce fino a 2× per passaggio; i fattori più grandi vengono completati con il ridimensionamento normale.
+zh:帧节奏修复|Correzione del ritmo dei fotogrammi
+zh:Linux 和 macOS 预览版：补帧、帧节奏修复和实时 HUD 锁定都是 PushFPS 自己的技术，不需要 NVIDIA、AMD 或 Intel 的组件。|Anteprima per Linux e macOS: la generazione dei fotogrammi, la Correzione del ritmo dei fotogrammi e Live HUD Lock sono tecnologie di PushFPS e non richiedono componenti NVIDIA, AMD o Intel.
+zh:一键打开所有不影响画质的低延迟设置：显卡只排队一帧（NVIDIA 显卡用 NVIDIA 低延迟），连接后进入全屏（绕过桌面合成，少等一次刷新），屏幕支持 G-SYNC/FreeSync 时用可变刷新同步（不撕裂、不跳帧）。补帧、AI 增强、HUD 锁定和帧节奏修复保持不变。关闭后恢复之前的设置|Attiva in un colpo tutte le impostazioni a bassa latenza che non costano qualità d'immagine: la scheda grafica mette in coda un solo fotogramma (NVIDIA Low Latency sulle schede NVIDIA), schermo intero alla connessione (salta il compositore del desktop, un aggiornamento di attesa in meno) e sincronizzazione a frequenza variabile sugli schermi G-SYNC/FreeSync (niente tearing né fotogrammi saltati). Generazione dei fotogrammi, miglioramento IA, blocco dell'HUD e Correzione del ritmo dei fotogrammi restano come sono. Disattivandola tornano le impostazioni di prima
+zh:已开启：运动估计用「快速」，帧节奏修复关闭。关闭后恢复原来的设置|Attivo: il movimento viene stimato in modo veloce e la Correzione del ritmo dei fotogrammi è disattivata. Disattivandolo torna quello che era impostato prima
+zh:帧节奏修复 · 已重排 %1%|Correzione del ritmo dei fotogrammi · %1% riallineato
+zh:帧节奏修复 · 等待去重测出帧率|Correzione del ritmo dei fotogrammi · in attesa che la rimozione dei duplicati misuri il frame rate
+zh:引擎未接受帧节奏修复，原设置保留|Il motore non ha accettato la Correzione del ritmo dei fotogrammi; resta l'impostazione precedente
+zh:黑边|Bande
+zh:裁切|Ritaglia
+zh:拉伸|Allunga
+zh:裁剪和缩放|Ritaglia e ridimensiona
+zh:宽屏填充|Riempimento widescreen
+zh:氛围填充|Ambiente

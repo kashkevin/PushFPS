@@ -29,6 +29,29 @@ was too slow for live play, so the admission control skipped every pair and Push
 frame rate (field report, 17 November 2026). A 4K picture now uses 960×540 / 1280×720 / 1920×1080 motion and
 the full-resolution rebuild.
 
+### Choosing the motion size (3.2.7)
+
+*Professional → PushFlow motion size*: **Auto** (the table above, and what every version before had), or
+**540p**, **720p** or **1080p**, used whatever the tier. The tier still chooses the model; the picture is
+rebuilt at full size from the real frames either way, so sharpness does not change. A picture is never
+enlarged: on a 1080p picture, 1080p means the network runs at the picture's own size.
+
+Why it is a choice and not a new rule: on drawn pictures the models do not behave the same at every size, and
+not in one direction ([measured](PUSHFLOW2.md#measured-what-the-models-do-when-motion-is-too-fast)). A smaller
+size costs the card less and sometimes follows a fast object further; a larger one is more exact for small
+motion. Which suits a game can only be measured on that game: change the size, run *Frame generation quality
+test*, and compare **Worst place**, which is where a left-out object shows.
+
+- The row says the size the network really runs at while PushFlow plays, and the performance report carries
+  it (`pushFlowMotionSize`).
+- Changing it rebuilds PushFlow like changing the tier does (a short pause in generated frames).
+- If the card cannot keep up, the watch that lowers the tier first puts a chosen size that is larger than the
+  tier's own back to Auto, and says so. Every step it takes is a cheaper one.
+- Code: `pushflow::motion::networkScale`, `setMotionHeight`, `slowStep` in
+  `include/veyra/pushflow/PushFlowMotion.h`; preference `pushFlowMotion`; `PushFlowMotionRow.qml`. It is not
+  part of the settings a preset stores. Unverified on real hardware: it was built and tested on the software
+  renderer, where the Fast tier at a chosen size gives the same picture as the Balanced tier at that size.
+
 ### Precision
 
 Every model ships in full precision (fp32, the reference) and, where it agrees on the CPU, in half precision
@@ -44,7 +67,42 @@ running. A passed test turns the switch on (preference `pushFlowHalf`, result in
 then still compares both at start and stays on fp32 if they do not match. `VEYRA_PUSHFLOW_PRECISION=fp16`
 forces the half model for developers.
 
+### The motion contract
+
+What the network gives besides its picture, in one place: `include/veyra/pushflow/PushFlowMotion.h`.
+
+- **Two grids.** For every pixel of the new frame, where to read the previous real frame and where to read the
+  current one. They are sampling positions for this one moment, not the motion from one real frame to the
+  next, and dividing them by the time does not make them that.
+- **A mask.** How much of each of the two readings goes into the pixel. It is a blend weight, not a measure of
+  how sure the network is: it is just as decided where the network is wrong
+  ([measured](PUSHFLOW2.md#measured-what-the-models-do-when-motion-is-too-fast)).
+- The header also holds a reference of the rebuild; the shader is checked against it pixel by pixel on the
+  software renderer, from the network's own grids and mask (`testPushFlow`).
+
+**Motion that is too fast.** An object that moves further between two real frames than the network can follow
+is left out of the generated frame (it is not shown twice). On drawn pictures that happens somewhere above
+a fifth of the picture's width per frame, and working the motion out at a smaller size sometimes brings the
+object back (the motion size can be chosen since 3.2.7, above). Since 3.2.8 an experiment that starts off,
+**Guard** (*Professional → PushFlow 2: Guard*), shows the nearer real frame at such a place, so the object
+steps at the game's rate instead of blinking out; it is checked on drawn pictures only. The frame quality
+test shows the fault since 3.2.7 as its **worst place**; [PushFlow 2](PUSHFLOW2.md) has the measurements,
+the rule Guard uses, and what is still not known.
+
 ## Why PushFlow could stay at the game's frame rate
+
+**The cause none of the work below found (fixed in 3.2.2).** Until 3.2.2 PushFlow never generated a frame
+inside PushFPS. The engine's graph asks `EnhanceGraph::fgCreated()` whether a frame generation method exists
+before it offers a pair of frames to one, and that function listed every method except PushFlow. With
+PushFlow selected the graph offered nothing (`fgCandidates` = 0), no error was raised, and the picture stayed
+at the source's frame rate. PichotM found it on an RTX 4090 (PS5 Remote Play) and fixed it with one line;
+with the fix he measured 60 → about 120 FPS.
+
+Every PushFlow test at the time drove `PushFlowBackend` directly, so they all passed, and the causes in the
+table below were found by reading code rather than by watching PushFlow fail in the program. They are real
+and worth having, but none of them could matter while the graph never asked for a frame.
+`tests/integration/PushFlowGraphTests.cpp` now runs PushFlow through the graph in every build (a moving
+square at 2X and 3X: every pair offered, every generated frame back and between its neighbours).
 
 PushFlow never refuses to run: the frame budget (`FgRecoveryBudget`) skips every pair whose generated frames
 would arrive too late, so a PushFlow that is too slow, or only looks too slow, shows as "stuck at 30 FPS"
@@ -130,7 +188,7 @@ with real game and video footage, and whether the Quality tier should also estim
 **Not measured yet:** speed on real NVIDIA, AMD and Intel cards. PushFlowBench (below) exists so these
 numbers come from real hardware, not estimates.
 
-## Shutting a session down (3.2.1)
+## Shutting a session down (3.2.2)
 
 A crash file from the field (17 November 2026, version 3.1.5, Xbox streaming) ends inside ONNX Runtime while
 PushFlow is shut down for a live settings rebuild. Read against the pinned ONNX Runtime 1.20.1:
@@ -143,7 +201,7 @@ PushFlow is shut down for a live settings rebuild. Read against the pinned ONNX 
   make the provider release its queue after each run, so a session that ends between two full waits can still
   hold some.
 
-What PushFlow does since 3.2.1, for every source:
+What PushFlow does since 3.2.2, for every source:
 
 - before a session is released it asks the provider to finish and release its queue
   (`SynchronizeBoundOutputs`), while the pool is still there;
@@ -158,7 +216,7 @@ queued pairs (or none) and shuts it down at once, N times in four session kinds.
 
 | Teardown | Sessions | Faults caught | Pool held |
 |---|---|---|---|
-| 3.2.1 | 24 | 0 | yes |
+| 3.2.2 | 24 | 0 | yes |
 | As 3.2.0 (`VEYRA_PUSHFLOW_TEST_UNGUARDED=1`) | 24 | 0 | no |
 
 So the check did **not** reproduce the crash: the old teardown ran clean on WARP too. It shows that the new
@@ -186,7 +244,7 @@ with dynamic shapes and `--compare-sync` one that waits after every inference (t
 
 ## Roadmap status
 
-The engineering roadmap (17 November 2026) lists 31 items. Where PushFlow stands after 3.2.1:
+The engineering roadmap (17 November 2026) lists 31 items. Where PushFlow stands after 3.2.2:
 
 | Item | Status |
 |---|---|

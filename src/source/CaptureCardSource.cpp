@@ -1,4 +1,5 @@
 #include "veyra/source/CaptureCardSource.h"
+#include "veyra/sink/AudioGain.h"
 #include "veyra/source/DeckLinkCapture.h"
 #include "veyra/source/CaptureFrameRate.h"
 #include "veyra/source/WasapiAudioInput.h"
@@ -9,6 +10,7 @@
 #include "veyra/pipeline/CaptureUploadFrame.h"
 #include "veyra/source/NativeCaptureSink.h"
 #include <unordered_set>
+#include "veyra/source/PushTimedProbe.h"
 #include <avrt.h>
 #include "veyra/source/CaptureBuffer.h"
 #include "veyra/source/CaptureFormatRank.h"
@@ -411,6 +413,7 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
     // Decoding happens on the DirectShow callback thread for now (one decoder);
     // a bounded parallel decode queue is a later refinement.
     bool compressedPath=false;CaptureCodec codec=CaptureCodec::None;
+    unsigned compressedRangeOverride=0;   // PushFPS: a manual range for compressed capture (CaptureColorOverride.h value)
     CaptureCompressedDecoder compressedDecoder;
     ID3D12Device* decodeDevice=nullptr;ID3D12CommandQueue* decodeQueue=nullptr;
     uint64_t compressedDecoded=0,compressedErrors=0;
@@ -452,18 +455,12 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
     AudioInputRecovery audioRecovery;
     SourceInfo info;CaptureMediaLayout layout;Clock::time_point lastFrame;
     bool signalProbeEnabled=false;Clock::time_point nextSignalProbe{};CaptureSignalProbeState signalProbe;
-    // Magewell Pro Capture low-latency video (MagewellCapture.h). While it runs, the DirectShow
-    // video samples are ignored and its frames enter the same native mailbox below; if it stops
-    // on its own, DirectShow delivery resumes by itself.
+    // SDK video and DirectShow use the same native mailbox. With separate audio the
+    // negotiated DirectShow graph stays stopped until SDK capture needs a fallback.
     std::unique_ptr<magewell::LowLatencyVideo> magewell;
     magewell::VideoRequest magewellRequest;bool magewellWanted=false;
-    std::atomic<bool> magewellDelivering{false};   // set after start, cleared before stop
-    std::atomic<uint64_t> externalFrames{0};
-    // DirectShow keeps capturing while the SDK runs unless the graph is stopped. Two 4K60
-    // P010 DMA streams (~1.5 GB/s each) exceed a Pro Capture card's PCIe link: both fell to
-    // ~28 fps and the SDK frames took 42-49 ms to land (field log 2026-10-01). The graph
-    // is stopped once the SDK has delivered, when no DirectShow audio shares it.
-    bool magewellCanPauseGraph=false,directShowPaused=false;
+    std::atomic<bool> magewellDelivering{false};
+    bool magewellDeferredGraph=false;
     // How old a frame already is, by the driver's own timestamp, when DirectShow hands it to
     // us: graph clock now - (run reference + sample start). Anything the driver queued
     // shows up here and nowhere else (some GC573 users report high latency, others not).
@@ -487,7 +484,6 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
     int64_t pendingNativePts100ns=0;
     void deliverExternal(const uint8_t* data,size_t bytes,double deviceSeconds,bool discontinuity,int64_t duration100ns=0,int64_t nativePts100ns=0){
         const auto arrival=Clock::now();
-        externalFrames.fetch_add(1,std::memory_order_relaxed);
         AVFrame* staged=nullptr;bool written=false,commitPicture=false;
         // A new picture's reference copy runs when this call returns, after the publish below.
         struct CommitAfterPublish{Impl& p;const uint8_t* data;bool& owed;~CommitAfterPublish(){if(owed)commitCaptureSample(p.layout,data,p.pictureReference);}} commitLater{*this,data,commitPicture};
@@ -499,7 +495,7 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
             if(!staged||!written||!pendingFrame){++dropped;return;}
             // Continue the stream's timeline from the last DirectShow sample instead of jumping
             // to the card's clock, so the audio mapping and cadence checks see one timeline.
-            if(!externalTimeAnchored){
+            if(!externalTimeAnchored||(discontinuity&&received&&deviceSeconds+externalTimeOffset<=pendingTime)){
                 externalTimeOffset=(received?pendingTime+(nominalDuration100ns>0?double(nominalDuration100ns)/1e7:1.0/60):0.0)-deviceSeconds;
                 externalTimeAnchored=true;
             }
@@ -671,7 +667,7 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
         }
     }
     HRESULT STDMETHODCALLTYPE SampleCB(double time,IMediaSample* sample)override{
-        if(!compressedPath&&magewellDelivering.load()&&magewell->running())return S_OK;   // the SDK delivers video
+        if(magewellDelivering.load())return S_OK;
         // Register the DirectShow delivery thread with MMCSS once; the handle
         // lives for the thread (revert happens when the thread exits).
         static thread_local HANDLE mmcss=[]{DWORD index=0;HANDLE h=AvSetMmThreadCharacteristicsW(L"Pro Audio",&index);if(!h)log::warn("capture","MMCSS unavailable for the capture callback thread");return h;}();(void)mmcss;
@@ -790,6 +786,49 @@ struct CaptureCardSource::Impl:ISampleGrabberCB {
     }
     HRESULT STDMETHODCALLTYPE BufferCB(double,BYTE*,long)override{return E_NOTIMPL;}
 };
+// PushFPS: whether a video device also carries sound is found by opening its filter, the one step of
+// listing devices that waits on the device's driver. A driver that never answers (a report of the
+// capture dialog waiting for ever with two Elgato cards) used to hold the whole list. Each device is
+// now asked on a thread of its own and waited for kEmbeddedAudioWaitMs; one that has not answered by
+// then is listed without the sound mark (the dialog still offers "try the device's own sound") and
+// the list goes on with the next device. The thread is left to finish when the driver answers; while
+// it waits the same device is not asked again, and an answer that comes late is used next time.
+// Devices are still asked one after another, never all at once. Logged before and after, by name.
+static constexpr int kEmbeddedAudioWaitMs=3000;
+struct EmbeddedAudioAnswer{bool audio=false;HRESULT hr=E_FAIL;};
+static PushTimedProbes<std::wstring,EmbeddedAudioAnswer>& embeddedAudioProbes(){static PushTimedProbes<std::wstring,EmbeddedAudioAnswer> probes;return probes;}
+static bool embeddedAudioOf(const ComPtr<IMoniker>& moniker,const std::wstring& name,const std::wstring& path){
+    using Outcome=PushTimedProbes<std::wstring,EmbeddedAudioAnswer>::Outcome;
+    const auto asked=std::chrono::steady_clock::now();
+    log::info("capture-devices",std::format("asking name=\"{}\" pathTag={}",narrowForLog(name),pathTag(path)));
+    const auto result=embeddedAudioProbes().ask(path.empty()?L"name:"+name:path,[moniker]{
+        EmbeddedAudioAnswer answer;
+        const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        {ComPtr<IBaseFilter> filter;ComPtr<IPin> audioPin;
+         answer.hr=moniker->BindToObject(nullptr,nullptr,IID_PPV_ARGS(&filter));
+         if(SUCCEEDED(answer.hr)&&SUCCEEDED(findAudioOutputPin(filter.Get(),audioPin)))answer.audio=true;}
+        if(SUCCEEDED(com))CoUninitialize();
+        return answer;
+    },std::chrono::milliseconds(kEmbeddedAudioWaitMs));
+    const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-asked).count();
+    switch(result.outcome){
+    case Outcome::Answered:
+        log::info("capture-devices",std::format("answered pathTag={} bindHr=0x{:08X} embeddedAudio={} ms={}",pathTag(path),uint32_t(result.value.hr),result.value.audio?1:0,ms));
+        return result.value.audio;
+    case Outcome::AnsweredEarlier:
+        log::info("capture-devices",std::format("answered after an earlier list pathTag={} embeddedAudio={}",pathTag(path),result.value.audio?1:0));
+        return result.value.audio;
+    case Outcome::StillWaiting:
+        log::warn("capture-devices",std::format("still no answer from an earlier list pathTag={}: listed without its sound mark",pathTag(path)));
+        return false;
+    case Outcome::NoThread:
+        log::warn("capture-devices",std::format("no thread to ask pathTag={} on: listed without its sound mark",pathTag(path)));
+        return false;
+    case Outcome::NoAnswer:break;
+    }
+    log::warn("capture-devices",std::format("no answer pathTag={} after ms={}: listed without its sound mark, the list goes on",pathTag(path),ms));
+    return false;
+}
 CaptureCardSource::CaptureCardSource():p_(std::make_unique<Impl>()){}
 HANDLE CaptureCardSource::frameEvent()const{return p_->frameEvent;}
 CaptureCardSource::~CaptureCardSource(){close();if(p_->frameEvent){CloseHandle(p_->frameEvent);p_->frameEvent=nullptr;}}
@@ -799,9 +838,7 @@ std::vector<CaptureDevice> CaptureCardSource::deviceDetails(bool audio){
         CaptureDevice device;device.name=propertyString(moniker.Get(),L"FriendlyName");
         if(device.name.empty())device.name=L"Unknown capture device";
         device.path=monikerPath(moniker.Get());
-        if(!audio){ComPtr<IBaseFilter> filter;ComPtr<IPin> audioPin;
-            if(SUCCEEDED(moniker->BindToObject(nullptr,nullptr,IID_PPV_ARGS(&filter)))&&SUCCEEDED(findAudioOutputPin(filter.Get(),audioPin)))device.hasEmbeddedAudio=true;
-        }
+        if(!audio)device.hasEmbeddedAudio=embeddedAudioOf(moniker,device.name,device.path);
         result.push_back(std::move(device));
     }
     if(!audio)for(auto& device:decklink::devices())result.push_back({std::move(device.name),std::move(device.path),true,false});
@@ -971,9 +1008,18 @@ void CaptureCardSource::setCpuUnpack(bool enabled){
     log::warn("capture-unpack",std::format("legacy CPU per-pixel unpack={} (diagnostic; takes effect on the next connect)",enabled?1:0));
 }
 bool CaptureCardSource::setAudioGain(float gain){
+    gain=sink::clampAudioGain(gain);
     if(p_->wasapi){p_->wasapi->setGain(gain);return p_->wasapi->snapshot().available;}
     auto& p=*p_;if(p.audioSession){p.audioSession->setGain(gain);return p.audioSession->snapshot().available;}if(!p.graph||!p.audioFilter)return false;
     if(gain==p.lastAudioGain)return p.audioGainSupported;
+    // All adjustable PCM paths above use the application renderer. The legacy
+    // DirectShow attenuation API cannot amplify (nor may encoded passthrough
+    // bytes be multiplied). Do not falsely report a 300% gain as applied.
+    if(gain>1.0f){
+        p.lastAudioGain=gain;p.audioGainSupported=false;
+        log::warn("capture-audio","boost requires decoded PCM; legacy attenuation/receiver passthrough cannot amplify");
+        return false;
+    }
     ComPtr<IBasicAudio> audio;HRESULT hr=p.graph.As(&audio);
     if(SUCCEEDED(hr)){long attenuation=gain<=0?-10000:long(std::clamp(2000.0*std::log10(double(gain)),-10000.0,0.0));hr=audio->put_Volume(attenuation);}
     p.lastAudioGain=gain;p.audioGainSupported=SUCCEEDED(hr);log::info("capture-audio",std::format("application gain={} hr=0x{:X}",gain,unsigned(hr)));return p.audioGainSupported;
@@ -1276,12 +1322,22 @@ bool CaptureCardSource::configure(const SourceOpenDesc& desc){close();error_.cle
         }
     }
     if(colorOverride){
-        if(compressedPath){error_=L"压缩采集使用码流颜色信息；手动颜色和范围请选择原生采集格式。";log::error("capture-color","Manual color override requires raw capture; compressed override is not silently ignored");return false;}
+        // PushFPS: a compressed capture (MJPEG) takes a manual range: many cards send limited codes in MJPEG
+        // while JPEG says full, which leaves the picture grey. The colour space still comes from the stream.
+        if(compressedPath&&captureColorSpace(colorOverride)){error_=L"压缩采集使用码流颜色信息；手动颜色和范围请选择原生采集格式。";log::error("capture-color","Manual color space requires raw capture; compressed override is not silently ignored");return false;}
+        if(compressedPath){p.compressedRangeOverride=captureColorOverride(0,captureColorRange(colorOverride));log::info("capture-color",std::format("compressed capture keeps manual range={} (1=limited 2=full)",captureColorRange(colorOverride)));}else{
         const auto space=captureColorSpace(colorOverride);
         if((space==1||space==2)&&p.layout.format!=AV_PIX_FMT_P010&&p.layout.format!=AV_PIX_FMT_P016){error_=L"手动 HDR 需要 P010/P016 格式；SDR 信号请选择自动或 Rec.709。";log::error("capture-color","Explicit HDR requires P010/P016");return false;}
         applyCaptureColorOverride(p.layout.color,colorOverride);
         log::info("capture-color",std::format("manual space={} range={} effective transfer={} matrix={} primaries={} range={} (0=auto, space 1=PQ 2=HLG 3=709, range 1=limited 2=full)",space,captureColorRange(colorOverride),int(p.layout.color.transfer),int(p.layout.color.matrix),int(p.layout.color.primaries),int(p.layout.color.range)));
+        }
     }
+    // PushFPS: a native planar 4:2:0 capture (NV12 / P010 / P016) has one colour sample for every 2 x 2
+    // pixels. Drawn as it comes, each sample covers its whole block, and a coloured edge (small text, a HUD
+    // outline) steps in 2-pixel blocks. The colour conversion can instead place each sample where the format
+    // sites it and blend between neighbours, which PS5 Remote Play already does. MJPEG and other compressed
+    // capture keep what they had: their 4:2:0 is made here, by the decoder.
+    if(!compressedPath&&p.layout.planes==2)p.layout.color.reconstructChroma=true;
     p.info={};p.info.kind=pipeline::SourceKind::CaptureCard;p.info.width=p.layout.width;p.info.height=p.layout.height;p.info.displayAspect=p.layout.height>0?double(p.layout.width)/p.layout.height:0.0;p.info.averageFps=p.layout.duration>0?1e7/p.layout.duration:0;p.info.duration=pipeline::Rational::unknown();p.info.color=p.layout.color;
     if(expectedFps>0){
         const bool accepted=captureFrameRateMatches(expectedFps,p.layout.duration);
@@ -1330,7 +1386,7 @@ bool CaptureCardSource::configure(const SourceOpenDesc& desc){close();error_.cle
         }
         if(!audioReady){
             p.audioError=L"采集音频设备或 PCM 格式不可用；视频继续运行";
-            log::warn("capture-audio","audio connection unavailable; retaining video capture");
+            log::warn("capture-audio","audio connection unavailable; retaining video capture (no audio recovery: it would stop the video)");
             if(p.audioFilter)p.graph->RemoveFilter(p.audioFilter.Get());
             p.audioFilter.Reset();
         }
@@ -1414,7 +1470,7 @@ bool CaptureCardSource::configure(const SourceOpenDesc& desc){close();error_.cle
         if(mw){
             p.magewellRequest={};p.magewellRequest.directShowPath=devicePath;p.magewellRequest.format=*mw;
             p.magewellRequest.width=l.width;p.magewellRequest.height=l.height;p.magewellRequest.stride=l.stride;
-            p.magewellRequest.frameBytes=l.sampleBytes;p.magewellRequest.bottomUp=l.bottomUp;p.magewellRequest.partialLines=64;
+            p.magewellRequest.frameBytes=l.sampleBytes;p.magewellRequest.bottomUp=l.bottomUp;
             p.magewellWanted=true;
         }else{
             log::warn("magewell",std::format("low latency not available for this capture format (packing={} compressed={}); using DirectShow",int(l.packing),compressedPath));
@@ -1849,6 +1905,13 @@ bool CaptureCardSource::start(){
     else if(p.audioSession&&p.audioSessionDeferred)log::info("capture-audio-bitstream","audio session starts with the first decoded bitstream frame");
     else if(p.audioSession&&!p.audioSession->start())log::warn("capture-audio","audio start failed; retaining video capture");
     p.audioRecovery.reset(GetTickCount64());
+    // Recovery watches the PCM session's packets. Without one (the audio input
+    // never connected, or the sound goes undecoded to a receiver) nothing ever
+    // counts as progress, and each attempt would stop the video's graph.
+    if(!p.audioSession&&!p.vendorAudio){
+        p.audioRecovery.disable();
+        if(p.audioPassthrough)log::info("capture-audio-reconnect","receiver passthrough has no PCM to watch; audio recovery off");
+    }
     if(p.decklink){
         if(p.control){const HRESULT hr=p.control->Run();log::info("decklink-audio",std::format("Run separate audio hr=0x{:08X}",uint32_t(hr)));}
         p.lastFrame=Impl::Clock::now();
@@ -1864,29 +1927,34 @@ bool CaptureCardSource::start(){
      if(SUCCEEDED(p.graph.As(&fg))&&SUCCEEDED(p.graph.As(&mf))){
          if(!p.referenceClock)fg->SetDefaultSyncSource();
          if(SUCCEEDED(mf->GetSyncSource(&p.ageClock))&&p.ageClock&&FAILED(p.ageClock->GetTime(&p.runReference)))p.runReference=0;}}
-    p.lastFrame=Impl::Clock::now();const auto hr=p.control->Run();p.info.opened=SUCCEEDED(hr);
-    if(p.vendorDelivering)p.vendorDelivering->store(p.info.opened);
-    if(p.info.opened&&p.wasapi&&!p.wasapi->start())p.audioError=L"WASAPI 音频启动失败；视频继续运行";
-    if(p.info.opened&&p.magewellWanted){
+    p.lastFrame=Impl::Clock::now();
+    p.magewellDeferredGraph=false;
+    if(p.magewellWanted){
         p.externalTimeAnchored=false;
         p.magewell=std::make_unique<magewell::LowLatencyVideo>();
         std::wstring why;
-        p.externalFrames=0;p.directShowPaused=false;
-        // Audio from a DirectShow device lives in the same graph and would stop with it.
-        p.magewellCanPauseGraph=!p.audioSink&&!p.audioFilter&&!p.audioPassthrough;
         if(!p.magewell->start(p.magewellRequest,[&p](const uint8_t* data,size_t bytes,double t,bool d){p.deliverExternal(data,bytes,t,d);},why)){
             log::warn("magewell",std::format("low latency not started; DirectShow video continues ({})",narrowForLog(why)));
             p.magewell.reset();
         }else{
             p.magewellDelivering=true;
-            if(!p.magewellCanPauseGraph)log::warn("magewell","audio comes from a DirectShow device in the capture graph, so DirectShow video keeps running beside the SDK; "
+            // Starting both paths at 4K can saturate the card's DMA before
+            // the SDK produces a single frame. Run the graph only for shared audio.
+            p.magewellDeferredGraph=!p.audioSink&&!p.audioFilter&&!p.audioPassthrough;
+            if(p.magewellDeferredGraph)log::info("magewell","DirectShow video deferred while the SDK owns capture");
+            else log::warn("magewell","audio comes from a DirectShow device in the capture graph, so DirectShow video keeps running beside the SDK; "
                 "choose the card's WASAPI audio endpoint for the full frame rate at 4K");
         }
     }
+    const auto hr=p.magewellDeferredGraph?S_OK:p.control->Run();
+    p.info.opened=SUCCEEDED(hr);
+    if(!p.info.opened&&p.magewell){p.magewell->stop();p.magewellDelivering=false;}
+    if(p.vendorDelivering)p.vendorDelivering->store(p.info.opened);
+    if(p.info.opened&&p.wasapi&&!p.wasapi->start())p.audioError=L"WASAPI 音频启动失败；视频继续运行";
     veyra::log::info("capture",std::format("Run hr=0x{:X} actual={}x{} nominalFps={:.3f} mailbox=1 ownedBuffers=2",unsigned(hr),p.info.width,p.info.height,p.info.averageFps));return p.info.opened;
 }
 void CaptureCardSource::recoverAudio(float gain,unsigned syncMode,int offsetMs){
-    auto& p=*p_;if(!p.info.opened||!p.control||p.wasapi)return;
+    auto& p=*p_;if(!p.info.opened||!p.control||p.wasapi||p.magewellDeferredGraph)return;
     bool vendorFailed=false;
     if(p.vendorAudio){
         const auto vendor=p.vendorAudio->state();
@@ -1905,8 +1973,19 @@ void CaptureCardSource::recoverAudio(float gain,unsigned syncMode,int offsetMs){
         if(!reported){reported=true;log::warn("capture-audio-reconnect","embedded audio pin is absent on this device; recovery disabled, select a separate audio device");}
         return;
     }
-    const auto state=p.audioSession?p.audioSession->snapshot():sink::CaptureAudioState{};
-    if(!vendorFailed&&!p.audioRecovery.due(state.inputBlocks,GetTickCount64()))return;
+    if(!vendorFailed){
+        if(p.audioRecovery.disabled()||!p.audioSession)return;
+        const auto state=p.audioSession->snapshot();
+        if(!p.audioRecovery.due(state.inputBlocks,GetTickCount64())){
+            if(p.audioRecovery.exhausted()){
+                p.audioRecovery.disable();
+                p.audioError=L"采集音频设备或 PCM 格式不可用；视频继续运行";
+                log::warn("capture-audio-reconnect",std::format("no PCM after {} attempts; audio recovery off so the video is not stopped again",
+                    AudioInputRecovery::kMaxAttempts));
+            }
+            return;
+        }
+    }
     // DirectShow audio/video pins share one graph. Briefly stop it to mutate
     // only the audio branch; do not renegotiate or replace the video device.
     const HRESULT stopped=p.control->Stop();
@@ -1926,8 +2005,20 @@ void CaptureCardSource::recoverAudio(float gain,unsigned syncMode,int offsetMs){
     {std::lock_guard lock(p.mutex);p.pending=false;p.forceDiscontinuity=true;}
     ++epoch_;p.lastFrame=Impl::Clock::now();
     const HRESULT resumed=p.control->Run();p.info.opened=SUCCEEDED(resumed);
-    p.audioError=connected&&p.info.opened?L"":L"采集音频暂不可用，正在重试原音频设备";
-    log::info("capture-audio-reconnect",std::format("connected={} Run hr=0x{:08X} epoch={} awaitingActualPCM=1",connected,uint32_t(resumed),epoch_));
+    if(connected&&vendorFailed){
+        // The DirectShow input replaces the vendor graph: watch it from now on.
+        p.audioRecovery.reset(GetTickCount64());
+        if(!p.audioSession)p.audioRecovery.disable();
+    }
+    if(!connected){
+        // A reconnect that failed is not tried again: each try stops the video.
+        p.audioRecovery.disable();
+        p.audioError=L"采集音频设备或 PCM 格式不可用；视频继续运行";
+        log::warn("capture-audio-reconnect",std::format("connected=false Run hr=0x{:08X} epoch={} audio recovery off",uint32_t(resumed),epoch_));
+    }else{
+        p.audioError=p.info.opened?L"":L"采集音频暂不可用，正在重试原音频设备";
+        log::info("capture-audio-reconnect",std::format("connected=true Run hr=0x{:08X} epoch={} awaitingActualPCM=1",uint32_t(resumed),epoch_));
+    }
 }
 bool CaptureCardSource::reconnect(float gain,unsigned syncMode,int offsetMs){
     CaptureSelection selection;
@@ -1978,18 +2069,23 @@ SourceReadStatus CaptureCardSource::read(pipeline::FramePacket& packet,const AVF
 SourceReadStatus CaptureCardSource::tryRead(pipeline::FramePacket& packet,const AVFrame** frame){return readWithWait(packet,frame,0);}
 SourceReadStatus CaptureCardSource::readWithWait(pipeline::FramePacket& packet,const AVFrame** frame,unsigned milliseconds){auto& p=*p_;*frame=nullptr;if(!p.info.opened)return SourceReadStatus::Error;
     if(p.decklink&&p.decklink->needsReopen()){error_=p.decklink->error();log::warn("decklink-reconnect",narrowForLog(error_));return SourceReadStatus::Error;}
-    // Magewell: stop DirectShow video once the SDK has proved itself (30 frames), and run
-    // it again if the SDK thread ends, so video never stops altogether.
-    if(p.magewellDelivering.load()&&p.control){
-        const bool sdk=p.magewell&&p.magewell->running();
-        if(sdk&&!p.directShowPaused&&p.magewellCanPauseGraph&&p.externalFrames.load(std::memory_order_relaxed)>=30){
-            const HRESULT hr=p.control->Stop();p.directShowPaused=SUCCEEDED(hr);
-            log::info("magewell",std::format("DirectShow video stopped while the SDK delivers (frees the card's DMA bandwidth) hr=0x{:08X}",uint32_t(hr)));
-        }else if(!sdk&&p.directShowPaused){
-            const HRESULT hr=p.control->Run();p.directShowPaused=false;
-            {std::lock_guard lock(p.mutex);p.forceDiscontinuity=true;}
-            log::warn("magewell",std::format("SDK capture ended; DirectShow video resumed hr=0x{:08X}",uint32_t(hr)));
+    // running() goes false only after the SDK releases its DMA buffers and channel.
+    // Do not change the audio route. Mark the first DirectShow frame as a clock boundary.
+    if(p.magewellDelivering.load()&&!p.magewell->running()){
+        {
+            std::lock_guard lock(p.mutex);
+            if(p.pending){p.pending=false;++p.dropped;}
+            p.recentArrivals.clear();
+            p.driverDiscontinuity.reset();
+            p.forceDiscontinuity=true;
         }
+        if(p.magewellDeferredGraph&&p.ageClock&&FAILED(p.ageClock->GetTime(&p.runReference)))p.runReference=0;
+        p.lastFrame=Impl::Clock::now();
+        p.magewellDelivering=false;
+        const auto hr=p.magewellDeferredGraph?p.control->Run():S_OK;
+        p.magewellDeferredGraph=false;
+        log::warn("magewell",std::format("SDK capture ended; DirectShow video resumed hr=0x{:08X}",uint32_t(hr)));
+        if(FAILED(hr))return SourceReadStatus::Error;
     }
     long code=0;LONG_PTR a=0,b=0;while(p.events&&p.events->GetEvent(&code,&a,&b,0)==S_OK){if(code==EC_DEVICE_LOST||code==EC_ERRORABORT)log::warn("capture-reconnect",std::format("DirectShow event={} detail=0x{:X}",code,uint64_t(a)));p.events->FreeEventParams(code,a,b);if(code==EC_DEVICE_LOST||code==EC_ERRORABORT)return SourceReadStatus::Error;}
     double time=0;int64_t nativeTime100ns=0;uint32_t flags=0;uint64_t sequence=0;pipeline::Rational duration;AVFrame* delivered=nullptr;AVFrame* expiredHardware=nullptr;bool feedDecode=false;
@@ -2033,6 +2129,12 @@ SourceReadStatus CaptureCardSource::readWithWait(pipeline::FramePacket& packet,c
         // stays the declared fallback. D3D12VA surfaces report NV12 by
         // contract (the capture ingress contract is 8-bit for this path).
         colorInfo=pipeline::resolveFrameColor(*delivered,p.layout.color);
+        // PushFPS: a manual range wins over what the stream says, and the frame says it too, because the graph
+        // reads the frame's own range again when it resolves colour.
+        if(p.compressedRangeOverride){
+            applyCaptureColorOverride(colorInfo,p.compressedRangeOverride);
+            delivered->color_range=colorInfo.range==pipeline::ColorRange::Limited?AVCOL_RANGE_MPEG:AVCOL_RANGE_JPEG;
+        }
         if(delivered->format==AV_PIX_FMT_D3D12&&colorInfo.pixelFormat==pipeline::SourcePixelFormat::Unknown)colorInfo.pixelFormat=pipeline::SourcePixelFormat::NV12;
     }
     delivered->pts=p.decklink?nativeTime100ns:static_cast<int64_t>(time*10000000);delivered->duration=duration.isUnknown()?0:duration.to100ns();delivered->time_base={1,10000000};packet={};packet.pts={delivered->pts,10000000};packet.duration=duration;packet.colorInfo=colorInfo;packet.sourceKind=pipeline::SourceKind::CaptureCard;packet.sequence=sequence;packet.flags=flags;packet.sourceEpoch=1;
@@ -2045,8 +2147,10 @@ void CaptureCardSource::close()noexcept{
     auto& p=*p_;
     // Native stop detaches and joins callbacks before freeing mailbox/audio.
     if(p.decklink){p.decklink->stop();p.decklink.reset();}
-    p.magewellDelivering=false;
-    if(p.magewell){p.magewell->stop();p.magewell.reset();}if(p.control){const HRESULT hr=p.control->Stop();if(FAILED(hr))log::error("capture-close",std::format("Stop failed hr=0x{:08X}; releasing graph",uint32_t(hr)));}if(p.grab){const HRESULT hr=p.grab->SetCallback(nullptr,0);if(FAILED(hr))log::error("capture-close",std::format("detach callback hr=0x{:08X}",uint32_t(hr)));}
+    if(p.magewell){p.magewell->stop();p.magewell.reset();}
+    if(p.control){const HRESULT hr=p.control->Stop();if(FAILED(hr))log::error("capture-close",std::format("Stop failed hr=0x{:08X}; releasing graph",uint32_t(hr)));}
+    if(p.grab){const HRESULT hr=p.grab->SetCallback(nullptr,0);if(FAILED(hr))log::error("capture-close",std::format("detach callback hr=0x{:08X}",uint32_t(hr)));}
+    p.magewellDelivering=false;p.magewellDeferredGraph=false;
     if(p.wasapi)p.wasapi->stop();p.wasapi.reset();
     p.elgatoHdr.reset();
     if(p.vendorDelivering)p.vendorDelivering->store(false);
@@ -2066,7 +2170,7 @@ void CaptureCardSource::close()noexcept{
     if(p.pendingHardware)av_frame_free(&p.pendingHardware);if(p.hardwareRead)av_frame_free(&p.hardwareRead);
     p.compressedDecoder.close();
     if(p.decodeDevice){p.decodeDevice->Release();p.decodeDevice=nullptr;}if(p.decodeQueue){p.decodeQueue->Release();p.decodeQueue=nullptr;}
-    p.pendingIsHardware=false;p.compressedPath=false;p.codec=CaptureCodec::None;p.compressedDecoded=p.compressedErrors=0;
+    p.pendingIsHardware=false;p.compressedPath=false;p.compressedRangeOverride=0;p.codec=CaptureCodec::None;p.compressedDecoded=p.compressedErrors=0;
     p.info={};
     p.sequence=p.received=p.dropped=p.lastDrop=0;p.pending=p.callbackError=p.configured=p.forceDiscontinuity=false;p.lastPts=p.readAgeMs=0;
     p.recentArrivals.clear();

@@ -1,0 +1,165 @@
+# START-HERE.txt of a package with this label (slipstream_package.py label_text): the text before
+# the separator line replaces @SHORTEST_AND_NEW@, the text after it @NEURAL_INSTALL@.
+# Lines starting with # are left out. ASCII only.
+THE SHORTEST WAY
+  1. Double-click  Install-Slipstream.cmd          10 to 20 minutes. Your settings are kept.
+  2. Start PushFPS. BEFORE YOU PLAY, put back two settings that your last session changed:
+       - quick setup: "Smooth frame pacing" ON  (it was OFF from 20:09 on 3 December)
+       - Professional mode, Frame generation: "Remove duplicate frames" OFF; also OFF there:
+         "Adaptive multiplier" and "Frame Pacing Repair" (each of them switches it back on)
+     Then go full screen and click the picture once, so PushFPS is the active window.
+  3. Play "THE TEST SESSION" below (about 90 minutes, one switch at a time). Do not change
+     other settings while playing: some of them still restart frame generation (1 to 3 s).
+  4. Leave the PushFPS folder connected and tell me in one line per part what you SAW.
+  NOTHING NEW IN THIS PACKAGE HAS RUN ON YOUR PC OR ON ANY REAL GRAPHICS CARD. Nothing is called
+  fixed or smoother until your log shows it. "Simulated" and "estimate" mean: not measured yet.
+
+RECOMMENDED SETTINGS   (part 1 of the test; your Package 19 settings otherwise)
+  - Capture: your Elgato 4K S at 3840x2160, 30 FPS, as now; RTX Video HDR makes the HDR10
+    picture (full 4K is kept).
+  - Frame generation: NVIDIA VFG, 3X, quality Medium, Smoothness mode as you use it.
+  - ON: Smooth frame pacing, Live HUD Lock, HUD Guard, Soft-edged crosshair, Steadier fine
+    detail, Evidence crops.
+  - OFF: Remove duplicate frames, Adaptive multiplier, Frame Pacing Repair, Detail restore,
+    Turn assist, AI picture enhancement, Lower delay.
+
+WHAT YOUR LAST SESSION SHOWED   (3 December, 20:04 to 21:08, your own log; MEASURED)
+  96 seconds fell under 60 FPS:
+  - 69 s: the game repeated a picture while "Remove duplicate frames" was on. A fault in
+    PushFPS then dated the next picture a whole game frame (33 ms) too early; frame pairs
+    arrived "already late", were thrown away, and the delay climbed (up to about 100 ms at
+    21:00:27) while you saw 30 FPS. This is the "delay up, FPS 30" stutter.
+  - 16 s: a setting changed while playing restarted frame generation: real frames only, shown
+    at once, for 1 to 3 s. This is the "delay very low, FPS 30" stutter.
+  - 9 s: the capture card stopped sending pictures for a moment (the card's freezes).
+  - Turn assist + Detail restore at quality Medium: each pair's GPU work up to 16 to 18 ms
+    (8.3 ms without them; one output frame is 11.1 ms), so in fast turns pairs were late and
+    Smoothness mode sometimes fell to 2X.
+  - Scene resets: 21 in the hour, each a whole-picture change (menus, map, cutscenes most
+    likely), each one pair: not the cause of the drops.
+  - PushFPS's graphics priority was already High whether it was the active window or not; the
+    difference behind is how Windows shows it (see LIMITATIONS).
+
+AT A GLANCE: WHAT IS NEW   (all of it runs by itself; each part has an undo line, see TO UNDO)
+    A. "Remove duplicate frames" no longer throws pairs away after a repeated game frame
+    B. Smoothness mode: no 3X/2X flip-flop; it holds 2X a full minute after a real step down
+    C. Clicking another monitor: no 45-70 ms freeze followed by a burst of old frames
+    D. A slightly late generated frame no longer squeezes the frames after it (active window)
+    E. Turn assist switches instantly; Detail restore's first switch-on no longer freezes
+    F. Detail restore and Turn assist step aside for a pair instead of making it late
+    G. Detail restore does less GPU work per pair, most of all in turns
+  No new settings, no new picture features. Proven on real hardware: NOTHING NEW.
+
+WHAT PACKAGE 20 CHANGES
+  A. REMOVE DUPLICATE FRAMES AFTER A REPEATED GAME FRAME
+     - The picture after the game's repeat now keeps its own capture time, so the schedule no
+       longer jumps by 33 ms. The pair that spans the skipped game frame goes out on the same
+       display slots as a normal pair and is never counted as GPU trouble.
+     - Build machine (two engine runs, software graphics, game repeats 1 to 15 a second,
+       Package 19 -> Package 20): pairs skipped 116 / 35 -> 8 / 12, generated frames shown
+       410 / 673 -> 900 / 908, falls to 2X 1 -> 0 (1.97 generated frames per real frame at 3X).
+     - Limits: interpolation needs the next real picture, so the game's OWN hitch (a repeated
+       frame) still shows as a hitch, with or without this switch, at the same delay. On your
+       30 Hz card this switch cannot make it smoother; keep it OFF unless you test it (part 2).
+       On the build machine the delay reading still rose 9 to 14 ms while the game repeated
+       15 pictures a second with the switch on; the reason is not found yet.
+  B. SMOOTHNESS MODE
+     - Pairs that no graphics card could have made in time (their time already past) and the
+       pairs of A no longer count as GPU trouble. After a step down to 2X it waits 60 s (was
+       10 s) before trying 3X again, so it can no longer flip 3X-2X-3X within seconds.
+  C. CLICKING ANOTHER MONITOR (focus change)
+     - Your log: each time PushFPS stopped being the active window, Windows showed nothing for
+       45-70 ms, then the old frames came out in a burst. Now a real frame that waited more
+       than 20 ms for the display gives way to the newer ready one, so the picture resumes
+       with the newest frame and the delay is back to normal within a few frames.
+     - Build machine (two runs, 5 simulated 50-70 ms losses each): bursts of old frames after
+       0 and 2 of 5 losses (Package 19: 5 and 4); first picture after a loss 39 / 44 ms old
+       (Package 19: 71 / 79 ms).
+  D. LATE GENERATED FRAMES (PushFPS the active window, variable refresh)
+     - When a pair's first generated frame goes out late, the lateness is shared by the frames
+       after it instead of squeezing the next one; the real frame keeps its time.
+     - SIMULATED on your timing: frames on the even grid 93.8 % -> 96.3 %; shortest interval
+       9.55 -> 10.20 ms. Not measured.
+  E. SWITCHING TURN ASSIST AND DETAIL RESTORE
+     - Turn assist is now switched live like Detail restore: no restart of frame generation,
+       Live HUD Lock and HUD Guard keep their state. Its first switch-on prepares everything
+       beside the engine; if graphics memory is short it stays off and says so.
+     - Detail restore's first switch-on no longer freezes the picture (0.4 s in Package 19).
+  F. DETAIL RESTORE AND TURN ASSIST STEP ASIDE INSTEAD OF COSTING A FRAME
+     - When a pair would miss its time, Detail restore sits that pair out first, then Turn
+       assist; they come back one at a time when there is room again (holds of at least 60
+       pairs, longer after a quick repeat, so they do not flicker on and off).
+     - SIMULATED from your measured numbers (Medium, both on): Detail restore on about 77 % of
+       pairs (about 89 % at quality Low), stepping aside about 3.5 times a minute for 2 s or
+       more each; Turn assist never stepped aside. A pair without Detail restore shows NVIDIA's
+       frame as with the switch off: fine texture is less sharp in that pair.
+  G. DETAIL RESTORE COST
+     - Fewer passes per pair (one blur per real frame, three dispatches instead of six), and
+       after a Turn assist pair part of the next pair's work is done after the pair instead of
+       before its first generated frame. ESTIMATES: about 1 to 2 ms less in turns. Your log:
+       [fg-health] detailFirst / detailPair, P95 and P99. The picture is the same
+       (checked against the reference on the build machine).
+
+THE TEST SESSION, ABOUT 90 MINUTES   (same game and places if you can; full screen; PushFPS the
+                                      active window unless the part says otherwise; change ONLY
+                                      the switch named; play normally, with fast turns too)
+  1. Recommended settings, 30 minutes (the baseline). Any stutter? How often, how bad?
+  2. "Remove duplicate frames" ON, choice "Automatic removal", 15 minutes; then OFF. Do the
+     long "delay up, FPS 30" stutters of your last session come back?
+  3. Turn assist ON (it switches instantly now), 10 minutes; then OFF. Fast turns smoother?
+  4. Detail restore ON, 10 minutes; then OFF. Sharper while turning? Any flicker of sharpness?
+  5. Both ON, 15 minutes; then both OFF. Smooth as in part 1? Any drop to 2X or 30 FPS?
+  6. Click your other monitor 5 times in 5 minutes (a few seconds each), clicking the picture
+     again each time: a freeze or a burst of old frames? Then 5 minutes with PushFPS NOT the
+     active window (click another monitor and leave it).
+  Then one line per part: what you saw and felt. Every interruption is in the log with its
+  time, length and cause, and I will count them per part.
+
+KNOWN LIMITATIONS, PLAINLY
+  - Nothing new has run on a real graphics card or on your PC; every gain above is from the
+    build machine (software graphics, timing not meaningful) or a simulation.
+  - PushFPS not the active window: another program's always-on-top window covers your gaming
+    monitor, so Windows copies PushFPS's picture into the desktop at a fixed 180 Hz: frames
+    are held unevenly and the delay reading is higher. A mode that makes the holds even is
+    built but stays OFF: in simulation it shows every frame about 3 ms later. Tell me which
+    overlays you run (NVIDIA overlay, Discord, Xbox Game Bar, Steam, RivaTuner...), or say
+    yes and I will look, read only, which program it is.
+  - Your game's own hitches (repeated frames) stay visible: no setting can fill them without
+    more delay.
+  - Changing quality, the multiplier, Live HUD Lock or HUD Guard while playing still restarts
+    frame generation for 1 to 3 s.
+  - Capture freezes (the card stops for about a quarter second, often at quarter hours): not
+    fixed; they come from the card side.
+  - Detail restore with Turn assist at quality Medium: it sits out some pairs (F).
+  - Reviews: an independent reviewer checked the Detail restore / Turn assist changes and
+    found 2 faults (Detail restore could flicker on and off every 3 s; Turn assist was taken
+    off for Detail restore's cost), now repaired with tests; the repairs were not re-reviewed.
+    The timing changes (A to D) were checked by their own tests and engine runs only.
+
+TO UNDO  (one line in slipstream.ini next to the experimental copy's PushFPS.exe,
+          %LOCALAPPDATA%\Programs\PushFPS-slipstream-exp)
+       VEYRA_TEST_RP_LEGACY_PACKAGE19 = 1
+  puts back Package 19's behaviour for everything above. One part alone:
+       A  VEYRA_TEST_RP_LEGACY_DEDUP_REPEAT = 1   and   VEYRA_TEST_RP_LEGACY_WIDE_PAIR = 1
+       B  VEYRA_TEST_RP_LEGACY_SMOOTH_TROUBLE = 1
+       C  VEYRA_TEST_RP_LEGACY_RIDE_THROUGH = 1
+       D  VEYRA_TEST_RP_LEGACY_LATE_SPREAD = 1
+       E  VEYRA_TEST_RP_LEGACY_TURN_LIVE = 1     and   VEYRA_TEST_RP_LEGACY_DETAIL_CREATE = 1
+       F  VEYRA_TEST_RP_LEGACY_FEATURE_BUDGET = 1
+       G  VEYRA_TEST_RP_LEGACY_DETAIL_WORDS = 1, _DETAIL_FUSE = 1, _DETAIL_AHEAD = 1,
+          _TURN_DECIDE = 1 (each with the VEYRA_TEST_RP_LEGACY prefix)
+  The older undo lines still work and include this one. Package 19 stays downloadable (GitHub
+  run named in Package 19's START-HERE); Package 7's copy stays installed in its own folder.
+----- the install question (section 1) -----
+   THE ONE QUESTION: the neural layer needs NVIDIA's own runtime file. The installer keeps it only
+   when you say yes, and only when the file is an NVIDIA-signed original; it never installs a
+   modified file. Without it everything else works, and the neural arms of the kit say
+   "not installed: skipped". To answer in advance:
+       Install-Slipstream.cmd -NeuralRuntime Yes       (or No; Ask is the default)
+   UPDATING an earlier experimental copy (Package 7, 8A or 8B): an NVIDIA runtime copy that came with
+   an earlier package without your yes is removed at this update, and a layer saved on it becomes
+   unavailable. Answering no removes every copy, also one you added in Settings. Answer yes, or add
+   it later in that copy's Settings, Components and licenses.
+   THE OTHER THREE COPIES (original, stable, Package 7) use their older installers: on an NVIDIA PC
+   they keep the NVIDIA-signed runtime file from Veyra's package without asking, as PushFPS 3.2.1
+   does. Their neural layer still stays off until you turn it on.

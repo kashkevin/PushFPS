@@ -1,5 +1,5 @@
-PushFPS 3.1 setup guide: the best settings to start from
-==========================================================
+PushFPS setup guide: the best settings to start from
+====================================================
 
 PushFPS is built on Veyra by Likely7. This guide is also on the website:
 https://dosukasol.github.io/PushFPS/#guide
@@ -12,6 +12,7 @@ Contents
   5. Windows settings
   6. When to use HDR (playing, recording, streaming)
   7. Quick checklist
+  8. Remote Play setup (PS5 and Xbox, without a capture card)
 
 
 1. START HERE: RECOMMENDED PUSHFPS SETTINGS
@@ -26,8 +27,11 @@ set these in the Quick setup (Home or Pro mode):
                            (per refresh rate: "Which target for your monitor" below)
   Game preset ............ pick the game if it is listed (GTA VI has one): it sets the HUD boxes
   Smooth frame pacing .... ON (default): every generated frame is shown once
-  Frame Pacing Repair .... ON: evens out uneven 30 FPS games before frames are generated
+  Frame Pacing Repair .... OFF (default). Turn it on only if a game locked at 30 or 40 FPS still
+                           judders: it evens out uneven frame delivery before frames are generated
   Live HUD Lock .......... ON: keeps text, crosshairs and the minimap sharp
+  Crosshair Hold ......... ON for shooters (Quick setup, HUD): the crosshair is kept out of frame
+                           generation, so it does not flicker or double when the camera moves
   Adaptive multiplier .... ON for games that dip below their frame rate
   AI picture enhancement . OFF to start (it uses a lot of GPU). Turn it on later if you have headroom
   Lowest latency ......... ON for action games. It changes nothing about picture quality
@@ -42,6 +46,7 @@ Which target for your monitor
 
   Monitor      30 FPS game (GTA VI)            60 FPS game                  Good to know
   60 Hz        60 (2x)                         Off                          Use Lowest latency only
+  90 Hz        90 (3x)                         Off                          Offered in place of 120 on a 90 Hz screen
   75/100 Hz    60 (2x)                         Off                          G-SYNC/FreeSync on, or Windows at 60 Hz
   120 Hz       120 (4x)                        120 (2x)                     The sweet spot for console games
   144/165 Hz   120 (4x)                        120 (2x)                     G-SYNC/FreeSync on, or Windows at 120 Hz
@@ -66,6 +71,8 @@ Which target for your monitor
 Change one thing at a time, play a minute, then decide.
 
   If you see ...                              Try ...
+  Crosshair flickers or doubles when the      Crosshair Hold on (Quick setup, HUD)
+  camera moves
   Smeared HUD or text in fast motion          Live HUD Lock on, use the game preset or Automatic HUD
                                               detection, or a lower target (60 instead of 120)
   Wobbly edges or artifacts in fast motion    A lower target, or a higher frame generation quality in Pro mode
@@ -77,8 +84,12 @@ Change one thing at a time, play a minute, then decide.
                                               Medium to start, High at 2x if your card keeps up (section 4)
   Soft or blocky picture                      RTX Video Super Resolution at Medium (the default) on
                                               NVIDIA, NVIDIA Image Scaling on any card, or AI picture
-                                              enhancement (RTX 40/50)
+                                              enhancement (NVIDIA RTX, Radeon RX 7000/9000; needs the
+                                              installer's experimental extras: run Install-PushFPS.cmd
+                                              again and answer y when it asks)
   Frame rate drops with AI enhancement on     AI enhancement off, or a lower target
+  An AMD or Intel card cannot keep up (FSR)   "Check my setup" on the home page, then "Use the lighter
+                                              motion estimate" (Undo puts it back)
   Washed-out or too dark picture              Match the colour settings in the capture dialog to the
                                               console: HDR or SDR, Limited or Full range
   Black picture from a PlayStation            Turn HDCP off on the PS5 (see below)
@@ -141,8 +152,10 @@ Nintendo Switch 2
 Videos on your PC (YouTube in a browser, video apps, files): use Video playback mode (the play
 button in the top bar). Pick the window, switch on Smoother and Sharper, press F11.
 
-No capture card? Streaming sources work too (PS5 Remote Play, Moonlight from a Sunshine PC, Xbox).
-For PS5 Remote Play pick 1080p 60 FPS with H.265 (the default for new pairings).
+No capture card? Streaming sources work too (PS5 Remote Play, Moonlight from a Sunshine PC, Xbox):
+section 8 sets up Remote Play step by step.
+For PS5 Remote Play pick 1080p 60 FPS with H.265 (the default for new pairings). On a wired network
+a requested bitrate of 30 Mbps or more gives a sharper picture; lower it if the picture stutters.
 
 
 4. CAPTURE CARD SETTINGS
@@ -179,8 +192,12 @@ Which capture card
                  KUHAIMI G50. Plug into a real 10 Gbps port (USB 3.2 Gen 2) on the PC: on 5 Gbps
                  they capture less.
   PCIe ......... 4K60 HDR. AVerMedia GC573, Elgato 4K Pro
-  Tested with PushFPS: Elgato 4K X, HD60 X and 4K S. The other models are Veyra's developer's picks
-  and are not tested with PushFPS yet. Any card that shows up as a camera in Windows works.
+  Tested with PushFPS: Elgato 4K X, HD60 X and 4K S. Reported working by users: Elgato HD60 S,
+  Elgato HD60 Pro, AVerMedia Live Gamer Ultra 2.1 (GC553G2), AVerMedia Live Streamer Ultra HD
+  (GC571), ezcap Game Link Raw, FEELWORLD C4K, the Monster Capture Card, the Magewell Pro
+  Capture HDMI 4K Plus LT, the UGREEN 15389 (CM629), the UGREEN 25854 and the Benfei
+  Video/Audio Capture Card. The other models are Veyra's developer's picks.
+  Any card that shows up as a camera in Windows works.
 
 NVIDIA Video Frame Generation: Medium or High?
   For 30 FPS games it gives the least ghosting and wobble of the methods (RTX 40/50; RTX 30
@@ -195,8 +212,8 @@ NVIDIA Video Frame Generation: Medium or High?
 PushFlow: which tier?
   PushFlow is PushFPS's own frame generation (RIFE through DirectML) and runs on NVIDIA, AMD and
   Intel cards, 2x to 4x. Start with Balanced. Fast estimates motion at half resolution for slower
-  cards; Quality uses the full model and is the heaviest. Its speed on real cards has not been
-  measured yet: let "Optimise for my PC" check what yours keeps up with.
+  cards; Quality uses the full model and is the heaviest. Let "Optimise for my PC" check what your
+  card keeps up with.
 
 
 5. WINDOWS SETTINGS
@@ -258,12 +275,85 @@ Tips
   [ ] Console at 60 Hz (120 Hz only if your capture card captures 120 Hz), VRR off
   [ ] Capture card on a USB 3 port directly on the PC, 60 FPS (or 120), NV12 or P010, not MJPEG
   [ ] Quick setup: console, game frame rate 30, target from the monitor table (60 or 120), game preset
-  [ ] Smooth frame pacing, Frame Pacing Repair and Live HUD Lock on
+  [ ] Smooth frame pacing and Live HUD Lock on (Frame Pacing Repair only if a locked game judders)
   [ ] Optimise for my PC with the game on screen
   [ ] Lowest latency on for action games
   [ ] G-SYNC/FreeSync on, monitor at its highest refresh rate, fullscreen (F11)
   [ ] HDR only when every step is HDR; SDR for streams and shared clips
 
-Problems? In PushFPS: Settings > Report a problem copies diagnostic information.
+8. REMOTE PLAY SETUP (PS5 AND XBOX, WITHOUT A CAPTURE CARD)
+-----------------------------------------------------------
+
+Console and PC on the same home network. You set it up once.
+
+PS5
+
+  On your PS5
+  1. Turn Remote Play on: Settings > System > Remote Play > Enable Remote Play.
+  2. Get the pairing number: Settings > System > Remote Play > Pair Device (older system software
+     calls it Link Device). The PS5 shows 8 digits for 5 minutes. Leave them on screen.
+
+  In PushFPS
+  3. Open PS5 streaming and press Search. It finds your PS5 and fills in its address. Nothing found?
+     Type the IP address the PS5 shows under Settings > Network > Connection Status > View
+     Connection Status.
+  4. Press Get Account ID. Sony's own sign-in page opens in your browser. Sign in, copy the address
+     the browser ends on (it starts with https://remoteplay.dl.playstation.net) into the box under it
+     and press Fill in: PushFPS fills in your Account ID. Your PSN name itself does not work.
+     Never paste an "NPSSO" code anywhere: it is your signed-in PSN session.
+  5. Type the 8 digits and press Pair and save.
+  6. Press Connect. If the PS5 asks for the sign-in PIN of your PS5 user, type it under Sign-in PIN
+     in the same window.
+
+  Controller: connect it to the PC with a USB cable, or pair it with the PC's Bluetooth. PushFPS
+  passes it on to the PS5 while its window is in front.
+
+  You pair once. Next time: open PS5 streaming and press Connect. To start a PS5 that is in rest
+  mode with the Wake button, also turn on Stay Connected to the Internet and Enable Turning On PS5
+  from Network under Settings > System > Power Saving > Features Available in Rest Mode.
+
+Xbox (unofficial and experimental: it can stop working when Microsoft changes its service)
+
+  On your Xbox
+  1. Turn remote features on: Settings > Devices & connections > Remote features > Enable remote
+     features.
+  2. Set the power option to Sleep: Settings > General > Power options > Sleep.
+
+  In PushFPS
+  3. Open Xbox streaming and press Sign in. PushFPS shows a code. Enter it at microsoft.com/link and
+     sign in with the Microsoft account your Xbox uses. PushFPS never sees your password.
+  4. Pick your console and press Start streaming. Not in the list? Press Refresh. The Xbox has to be
+     signed in with the same account.
+  5. Use this PC's controller: connect it to the PC (USB cable, wireless adapter or Bluetooth) and
+     leave the Controller switch on.
+
+Not working?
+
+  The PS5 will not pair
+  - Account ID comes from Get Account ID (Sony's sign-in, step 4), not your PSN name.
+  - The 8 digits: no space, and a new number once 5 minutes have passed.
+  - No address? Press Search, or type the PS5's IP address.
+  - PS5 and PC on the same network: no guest Wi-Fi, no VPN. If Windows asks whether PushFPS may use
+    the network, allow it.
+
+  The controller does nothing
+  - Connect it to the PC, not to the console.
+  - Keep PushFPS in front: click its window once. It only passes the controller on while it is the
+    active window.
+  - PS5: View only off. Xbox: Controller on.
+  - More than one controller or wheel connected? Unplug the others and connect again.
+
+  The Xbox is not in the list
+  - Sign in on the console with the same Microsoft account.
+  - Remote features on, power option Sleep, then press Refresh.
+
+  It stutters, drops out or closes
+  - Use a network cable for the console, and for the PC if you can.
+  - PS5: lower Requested bitrate, or set Decoding to CPU software.
+  - Xbox: turn on Software video decoding.
+
+
+Problems? In PushFPS: Settings > About > Report a problem copies diagnostic information.
+Questions? Ask on the PushFPS Discord: https://discord.gg/N88znNpSgC
 Website: https://dosukasol.github.io/PushFPS/    Source: https://github.com/DosukaSOL/PushFPS
 PushFPS is free software under the GNU GPL-3.0, a modified version of Veyra by Likely7.

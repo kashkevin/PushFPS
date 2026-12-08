@@ -30,6 +30,7 @@
 #include "veyra/engine/PushHudSampler.h"
 #include "veyra/engine/PushQualityProbe.h"
 #include "veyra/engine/PushInputLatencyProbe.h"
+#include "veyra/engine/VirtualCamera.h"
 #include "veyra/engine/DisplayStateService.h"
 namespace veyra::source { struct RemotePlayConnectDesc; class RemotePlaySessionSource; struct MoonlightConnectDesc; class MoonlightSessionSource; struct XboxConnectDesc; class XboxSessionSource; }
 namespace veyra::remoteplay { struct ControllerState;struct ControllerFeedback; }
@@ -39,6 +40,9 @@ namespace veyra::engine {
 class FrameFlowWindow;
 struct PreviewGpuSession;
 struct PlayerOptions { bool nr=false,sr=false,fg=false,realtime=true; uint32_t fgMultiplier=2; EnhancementSettings settings;
+    // 「自动」抑制态由 settings.fgAutoMultiplier + 源帧率/输出上限在 EngineController
+    // 的每帧循环里判定（previewFgMultiplier=1），不在这里另存状态：PlayerOptions 会在
+    // 每次 applySettings 之后由 from() 重建，放在这里的字段会丢。
     std::optional<ChainRuntimeOrder> nodeOrder; // in-process only; not export shared memory
     int audioStreamIndex=-1; // export selection; -1 selects the container default
     double exportStartSeconds=0.0; // export-only trim; first complete frame at/after this time
@@ -52,8 +56,16 @@ struct PlayerOptions { bool nr=false,sr=false,fg=false,realtime=true; uint32_t f
     bool deinterlace=true; // automatic file deinterlace, preserves progressive bypass
     bool hardwareDecodeOnly=false; // user setting "强制硬解": files fail instead of falling back to software
     media::NetworkSettings network; // buffering / reconnect / damaged-picture choices for network sources and servers
+    // Separate audio address for a DASH source (Bilibili): the video container has
+    // no audio track, so the audio pipeline opens this instead.
+    std::wstring audioPath;
     EnhancementSettings snapshot()const{auto s=settings;s.nr=nr;s.sr=sr;s.multiplier=fg?fgMultiplier:1;s.nrPolicy=realtime?(settings.nrPolicy==pipeline::NrSizePolicy::Native?pipeline::NrSizePolicy::Realtime:settings.nrPolicy):pipeline::NrSizePolicy::Native;return s;}
-    static PlayerOptions from(EnhancementSettings s,std::optional<ChainRuntimeOrder> order=std::nullopt){PlayerOptions o;o.nr=s.nr;o.sr=s.sr;o.fg=s.multiplier>1;o.fgMultiplier=std::max(2u,s.multiplier);o.realtime=s.nrPolicy!=pipeline::NrSizePolicy::Native;o.settings=s;o.nodeOrder=order;return o;}
+    static PlayerOptions from(EnhancementSettings s,std::optional<ChainRuntimeOrder> order=std::nullopt,const PlayerOptions* keep=nullptr){
+        PlayerOptions o;o.nr=s.nr;o.sr=s.sr;o.fg=s.multiplier>1;o.fgMultiplier=std::max(2u,s.multiplier);o.realtime=s.nrPolicy!=pipeline::NrSizePolicy::Native;o.settings=s;o.nodeOrder=order;
+        // Per-open state that EnhancementSettings does not carry: a rebuild would
+        // otherwise drop the DASH audio address and the site's request headers.
+        if(keep){o.audioPath=keep->audioPath;o.network.requestHeaders=keep->network.requestHeaders;o.network.userAgent=keep->network.userAgent;}
+        return o;}
 };
 enum class TransportState { Empty, Opening, Playing, Paused, Ended, Stopping, Failed };
 struct PlayerSnapshot {
@@ -93,6 +105,10 @@ struct PlayerSnapshot {
     std::wstring backendWarning;
     std::wstring sourceNotice;
     std::wstring colorStatus;
+    // Custom (format label): the source's HDR format as one word ("Dolby Vision
+    // P7", "HDR Vivid", "HDR10+", "HDR10", "HLG", "SDR"). The start-up badge and
+    // the player bar both read it; empty for captures and images.
+    std::wstring sourceHdrLabel;
     std::wstring videoHdrStatus;
     // Beauty nodes: whether the graph runs any, the faces the shared tracker saw a
     // few frames ago, and a problem that keeps them from finding faces.
@@ -119,6 +135,16 @@ struct PlayerSnapshot {
     // The source's own HDR numbers, straight from the container. They survive the
     // hardware-decode path, where there is no CPU luma to measure a histogram from.
     unsigned sourceMasteringPeakNits=0;
+    // Dolby Vision: stream-level profile/RPU flag plus the current frame's L1 peak.
+    unsigned sourceDoviProfile=0;
+    bool sourceDoviRpu=false;
+    unsigned sourceDoviMaxNits=0;
+    // True when the source declares a Dolby Vision enhancement layer, which is
+    // what drives the "auto" composite switch in the UI.
+    bool sourceDoviEnhancement=false;
+    // True when the source carries HDR10+ (SMPTE ST 2094-40) scene metadata. The
+    // follow switch serves this too, so the UI has to know the format to name it.
+    bool sourceHdr10Plus=false;
     unsigned sourceMaxCllNits=0;
     unsigned sourceMaxFallNits=0;
     // Custom: the live coverage the presenter measured with its 64x36 probe (see
@@ -141,10 +167,33 @@ struct PlayerSnapshot {
     // PushFPS Frame Pacing Repair counters (PushPacingRepair.h): kept frames seen, re-timed.
     uint64_t pacingFrames=0,pacingRepaired=0;
     int hudLockState=0;  // PushFPS Live HUD Lock: EnhanceGraph::hudLockState()
+    int hudStillState=0; // PushFPS still rule: EnhanceGraph::hudStillState()
+    int crosshairHoldState=0; // PushFPS Crosshair Hold: EnhanceGraph::crosshairHoldState()
+    int crosshairHoldPixels=0; // pixels it held in the frame sampled last (0 = no crosshair found there)
+    int subtitleHoldState=0;  // PushFPS Subtitle Hold: EnhanceGraph::subtitleHoldState()
+    int subtitleHoldPixels=0; // pixels of the subtitle band it held in the frame sampled last
+    uint64_t crosshairHoldFrames=0; // real frames the pass has seen since it was made
     // PushFlow while it runs: precision ("fp32"/"fp16"), full-resolution rebuild, inference p50/p95 (ms).
-    std::string pushFlowPrecision; bool pushFlowRebuild=false; double pushFlowP50Ms=0, pushFlowP95Ms=0;
+    std::string pushFlowPrecision; bool pushFlowRebuild=false; double pushFlowP50Ms=0, pushFlowP95Ms=0; uint32_t pushFlowMotionWidth=0, pushFlowMotionHeight=0;
+    // PushFPS: PushFlow 2's encoder cache ("" not asked for, "on", or why it is not used) and what it did.
+    std::string pushFlowEncoderCache; uint64_t pushFlowEncoderRuns=0, pushFlowFeaturesKept=0, pushFlowFeaturesMade=0; double pushFlowWholeMs=0, pushFlowSplitMs=0, pushFlowSplitCheckDb=0;
+    // PushFPS: PushFlow 2's Guard ("" not asked for, "on", or why not) and the frames it judged, mended and held.
+    std::string pushFlowGuard; uint64_t pushFlowGuardFrames=0, pushFlowGuardMended=0, pushFlowGuardHeld=0;
+    // PushFPS: PushFlow 2's Predict ("" not asked for, "on", or why not): forecast frames made, the pixels
+    // counted in them, how many of those the motion would move and how many of those were held, and the
+    // forecasts not shown because the next real frame was already due.
+    std::string pushFlowPredict; uint64_t pushFlowPredictFrames=0, pushFlowPredictCounted=0, pushFlowPredictMoving=0, pushFlowPredictHeld=0, pushFlowPredictSuperseded=0;
+    // PushFPS: PushFlow 2's Dual ("" not asked for, "on", "needs-predict", "needs-2x") and the frames it has
+    // handed to recordings and streams in place of the ones shown: real frames, true in-between frames.
+    std::string pushFlowDual; uint64_t pushFlowDualReal=0, pushFlowDualBetween=0;
+    // PushFPS: PushFlow 2's Memory, a measurement: pairs measured (with Predict), and how far apart two real
+    // frames are where the motion joins them (0..255, averaged over pairs).
+    uint64_t pushFlowMotionPairs=0; float pushFlowAlignedApart=0;
     uint64_t frames=0,generated=0;
     uint64_t captureReceived=0,captureDropped=0,nrEvaluated=0,nvofExecuted=0;
+    // PushFPS: Present call to the vblank that showed the frame (milliseconds, -1 unknown), and how the
+    // picture reaches the screen: 0 composed by the desktop, 1 an overlay plane, 2 directly, -1 unknown.
+    double presentToScanoutMs=-1,presentToScanoutP95Ms=-1;int compositionMode=-1;
     uint64_t captureRateSkipped=0,processedCompleted=0;
     bool captureHalfRate=false;
     bool captureSampledBlack=false; // Sparse CPU-source samples, not no-signal detection.
@@ -175,6 +224,7 @@ struct PlayerSnapshot {
     // now, 3 possible, 4 active. presentationVrrSync: the 可变刷新 switch made
     // Automatic present like Vsync for it.
     unsigned displayVrr=0;
+    bool displayVrrAmd=false; // the level above came from the AMD driver (FreeSync)
     bool presentationVrrSync=false;
     // Runtime-reported DLSSG MultiFrameCountMax: 1 = 2X only, 5 = 6X.
     // 0 = not queried yet (no session). The UI uses this to offer only the
@@ -192,6 +242,7 @@ struct PlayerSnapshot {
     // 1 = 2X). 0 = no FSR session has reported yet.
     int fsrMaxGeneratedFrames=0;
     std::string fsrProviderVersion;
+    std::string fsrSrProviderVersion;   // PushFPS 4.2.1: the FSR upscaler's version, "" while FSR does not upscale
     bool running=false,failed=false,image=false,capture=false,remotePlay=false;
     // The session ended because the GPU stopped completing work (frame-ready timeout or a
     // removed device / driver reset), not because the source failed.
@@ -200,6 +251,7 @@ struct PlayerSnapshot {
     bool remoteRecovering=false;unsigned remoteReconnectAttempts=0;std::wstring remoteRecoveryMessage;
     remoteplay::SessionInbox::Snapshot remoteStream;
     double remoteReceivedFps=0,remoteDecodedFps=0;bool remoteRatesReady=false;uint64_t remoteReceived=0,remoteDecoded=0,remoteIngressDropped=0;
+    bool remoteMicrophoneLive=false;   // PushFPS voice chat: the console hears this PC's microphone now
 #ifdef VEYRA_ENABLE_MOONLIGHT
     bool moonlightActive=false;source::MoonlightStats moonlight;
 #endif
@@ -215,6 +267,10 @@ public:
     bool prewarmEnhancement(EnhancementSettings,unsigned width=1920,unsigned height=1080);
     void setEnhancementPrewarmEnabled(bool);
     bool requestSettings(EnhancementSettings,std::optional<ChainRuntimeOrder> = std::nullopt,uint64_t* acceptedRevision=nullptr);
+    // PushFPS: something outside the settings that shapes the graph has changed (PushFlow's motion size,
+    // pushflow/PushFlowMotion.h). The current settings get a new revision, so the run loop describes the
+    // graph again and rebuilds it if the description differs, exactly as after a settings change.
+    void refreshGraph();
     void requestPresentation(PresentationSettings);
     void open(HWND video,const std::wstring& path,PlayerOptions options);
 #ifdef VEYRA_ENABLE_REMOTEPLAY
@@ -222,6 +278,8 @@ public:
     remoteplay::ControllerFeedback remotePlayFeedback();
     void remotePlayController(const remoteplay::ControllerState&);
     void remotePlayLoginPin(std::string);
+    // PushFPS voice chat: mute or unmute this PC's microphone in a PS5 stream (not PS5 controller control).
+    void remotePlayMicrophoneMuted(bool);
     // PS5 手柄控制 beside a capture card: a controller-only Remote Play session
     // (the console's keepalive video and audio are dropped on receipt). Start and
     // stop are queued to a dedicated thread, so callers never wait for the
@@ -263,7 +321,7 @@ public:
     bool setPlaybackRate(double rate);
     void setFullscreenMemoryProtection(bool enabled);
     void observeHdrCoverage(bool on){hdrCoverageObserved_=on;}
-    void previewView(PreviewView view){if(!std::isfinite(view.zoom)||!std::isfinite(view.centerX)||!std::isfinite(view.centerY)||!std::isfinite(view.displayAspect)||view.displayAspect<0||view.mode<0||view.mode>6)return;std::lock_guard lock(mutex_);view.zoom=std::clamp(view.zoom,.05f,64.0f);if(view.displayAspect==0)view.displayAspect=previewView_.displayAspect;view.rotationDegrees=previewView_.rotationDegrees;view.userQuarterTurns=previewView_.userQuarterTurns;previewView_=view;}
+    void previewView(PreviewView view){if(!std::isfinite(view.zoom)||!std::isfinite(view.centerX)||!std::isfinite(view.centerY)||!std::isfinite(view.displayAspect)||view.displayAspect<0||view.mode<0||view.mode>6)return;std::lock_guard lock(mutex_);view.zoom=std::clamp(view.zoom,.05f,64.0f);view.cropLeft=PreviewView::cropSide(view.cropLeft);view.cropTop=PreviewView::cropSide(view.cropTop);view.cropRight=PreviewView::cropSide(view.cropRight);view.cropBottom=PreviewView::cropSide(view.cropBottom);if(view.displayAspect==0)view.displayAspect=previewView_.displayAspect;view.rotationDegrees=previewView_.rotationDegrees;view.userQuarterTurns=previewView_.userQuarterTurns;previewView_=view;}
     bool rotatePreviewClockwise(uint64_t session){std::lock_guard lock(mutex_);if(session!=snapshot_.sessionId||(!snapshot_.running&&!snapshot_.image))return false;previewView_.rotateClockwise();return true;}
     PreviewView previewView()const{std::lock_guard lock(mutex_);return previewView_;}
     void setVolume(float gain,bool mute);
@@ -280,6 +338,14 @@ public:
     bool requestRecording(const RecordingSettings& options,std::wstring& error);
     void stopRecording();
     RecordingStatus recordingSnapshot()const;
+    // PushFPS: the second recording (the vertical copy). It never changes the first one.
+    bool requestSecondRecording(const RecordingSettings& options,std::wstring& error);
+    void stopSecondRecording();
+    RecordingStatus secondRecordingSnapshot()const;
+    bool setVirtualCamera(bool enabled,uint32_t fps,std::wstring& error);
+    bool uninstallVirtualCamera(std::wstring& error);
+    bool installVirtualCamera(std::wstring& error);
+    VirtualCameraStatus virtualCameraSnapshot()const;
     // Instant replay (#103): while enabled, the last options.replaySeconds of
     // whatever is presented stay in memory, across sessions; saveReplay()
     // writes them to a new file in the background. Any thread.
@@ -341,6 +407,10 @@ private:
     // Live recorder: every session's presenter records into it; it owns its
     // encoder and writer threads. Created before the engine thread starts.
     std::unique_ptr<LiveRecorder> recorder_=std::make_unique<LiveRecorder>();
+    // PushFPS: a second recording beside the first, with its own size and shape (the vertical copy
+    // for TikTok, Shorts and Reels: one session, two files). It takes the same presented frames,
+    // has its own encoder, writer and file, and is idle unless a copy was asked for.
+    std::unique_ptr<LiveRecorder> secondRecorder_=std::make_unique<LiveRecorder>();
     // The instant replay buffer, a second recorder; both take the presented
     // frame through captures_.
     std::unique_ptr<LiveRecorder> replay_=std::make_unique<LiveRecorder>(true);
@@ -348,13 +418,17 @@ private:
     std::unique_ptr<PushHudSampler> hud_=std::make_unique<PushHudSampler>();
     // PushFPS going live: a third recorder in stream mode.
     std::unique_ptr<LiveRecorder> stream_=std::make_unique<LiveRecorder>(LiveRecorder::Mode::Stream);
-    PresentCaptureFanout recordings_{*recorder_,*replay_};
+    PresentCaptureFanout recorders_{*recorder_,*secondRecorder_};
+    PresentCaptureFanout recordings_{recorders_,*replay_};
     PresentCaptureFanout liveOutputs_{recordings_,*stream_};
     std::unique_ptr<PushQualityProbe> quality_=std::make_unique<PushQualityProbe>();
     std::unique_ptr<PushInputLatencyProbe> inputLatency_=std::make_unique<PushInputLatencyProbe>();
     PresentCaptureFanout probes_{*quality_,*inputLatency_};
     PresentCaptureFanout hudAndQuality_{*hud_,probes_};
-    PresentCaptureFanout captures_{liveOutputs_,hudAndQuality_};
+    // 2.2.0's virtual camera: one more optional consumer of presented frames.
+    std::unique_ptr<VirtualCamera> virtualCamera_=std::make_unique<VirtualCamera>();
+    PresentCaptureFanout outputsAndProbes_{liveOutputs_,hudAndQuality_};
+    PresentCaptureFanout captures_{outputsAndProbes_,*virtualCamera_};
     // Declared before worker_: it outlives the engine thread's presenters.
     DisplayStateService displayStates_;
     std::thread worker_;
@@ -368,6 +442,11 @@ private:
     EnhancementSettings desired_;uint64_t nextRevision_=1;
     std::optional<ChainRuntimeOrder> desiredNodeOrder_; // protected by mutex_, paired with desired_
     std::atomic<bool> stop_{false},paused_{false},muted_{false};
+    // PushFlow 2's Predict, engine thread only: the newest real frame's time and when it is due, so a
+    // forecast made from the frame before it is never shown after it; and how many were dropped for that.
+    int64_t predictNewestReal100ns_=0,predictNewestDue100ns_=0;uint64_t predictSuperseded_=0;
+    // PushFlow 2's Dual, engine thread only: frames handed to recordings in place of the ones shown.
+    uint64_t dualRealGiven_=0,dualBetweenGiven_=0;
     std::atomic<bool> captureAudioMonitoring_{true};
     std::atomic<float> volume_{1};uint64_t sessionId_=0;
     std::atomic<double> seekSeconds_{-1};

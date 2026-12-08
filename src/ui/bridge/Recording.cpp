@@ -45,6 +45,15 @@ engine::PushCanvas QmlPlayerBridge::pushCanvas(int fit) const {
     // canvasStretch: the layout editor stretched the game picture to its box (Ctrl resize).
     c.fit = impl_->prefBool("canvasStretch", false) ? engine::PushCanvasFit::Stretch : engine::PushCanvasFit(std::clamp(fit, 0, 2));
     c.background = uint32_t(impl_->prefInt("canvasBackground", 0)) & 0xFFFFFFu;
+    // PushFPS crop and resize (View.cpp): with "also in recordings and streams" on, the outputs cut the
+    // same sides as the screen. Off (the default) they keep the whole picture, as they always did.
+    if (impl_->prefBool("pushCropOutputs", false)) {
+        const auto crop = pushCropValues();
+        if (crop[0] || crop[1] || crop[2] || crop[3]) {
+            c.cropLeft = crop[0] / 1000.0f; c.cropTop = crop[1] / 1000.0f;
+            c.cropRight = crop[2] / 1000.0f; c.cropBottom = crop[3] / 1000.0f;
+        }
+    }
     return c.sanitized();
 }
 
@@ -58,6 +67,8 @@ engine::RecordingSettings QmlPlayerBridge::recordingOptions() const {
     options.microphone = recordingMicrophone();
     options.microphoneId = recordingMicrophoneId().toStdWString();
     options.microphoneTrack = recordingMicrophoneTrack();
+    // A new file every so many MiB (0 = off). Under 64 a part would be shorter than its own start-up.
+    if (const int mib = impl_->prefInt("recordSplitMiB", 0); mib > 0) options.splitBytes = uint64_t(std::clamp(mib, 64, 1048576)) << 20;
     options.replaySeconds = uint32_t(replaySeconds());
     // PushFPS outputs and canvas: the recording's own size and the game picture's place on it.
     options.outputWidth = uint32_t(std::clamp(impl_->prefInt("recordWidth", 0), 0, 8192));
@@ -65,6 +76,8 @@ engine::RecordingSettings QmlPlayerBridge::recordingOptions() const {
     options.canvas = pushCanvas(impl_->prefInt("recordFit", 0));
     options.splitMinutes = uint32_t(std::clamp(impl_->prefInt("recordSplitMinutes", 0), 0, 240));
     if (const int kbps = impl_->prefInt("recordBitrateKbps", 0); kbps > 0) options.bitrateKbps = uint32_t(std::clamp(kbps, 300, 400000));
+    // PushFPS record dialog: "smaller files" asks for a share of the automatic rate (100 unless chosen).
+    options.bitrateScalePercent = uint32_t(std::clamp(impl_->prefInt("pushRecordBitrateScale", 100), 25, 200));
     // PushFPS advanced recording: only while 设置 → 录制 → 高级 is on; otherwise
     // the standard encoding (the RecordingSettings defaults).
     if (impl_->prefBool("recordAdvanced", false)) {
@@ -108,7 +121,27 @@ void QmlPlayerBridge::startRecording(const QString& source) {
     if (!hasSource()) { logRecordingRequest("start", source, binding, impl_->lastShortcutKey, "refused=no-source"); emit notice(tr("没有正在播放的画面，无法录制"), true); return; }
     logRecordingRequest("start", source, binding, impl_->lastShortcutKey, "requested");
     std::wstring error;
-    if (!impl_->engine.requestRecording(recordingOptions(), error)) { emit notice(uiText(error), true); return; }
+    const auto options = recordingOptions();
+    if (!impl_->engine.requestRecording(options, error)) { emit notice(uiText(error), true); return; }
+    pushRecordingNotices(options.audio, options.microphone, false);   // a card scene or a muted mixer: said now (PushStudio.cpp)
+    // The vertical copy (4.1, preference pushRecordVerticalCopy, off unless switched on): a second file
+    // beside the recording, 1080 x 1920, from the same frames, for TikTok, Shorts and Reels. It has its own
+    // encoder and the standard encode at the automatic rate for its size, at 60 frames a second at most
+    // (what those sites take). When it cannot start, the recording itself goes on, and it is said.
+    // Never beside a recording that is already tall: that would be the same file twice.
+    if (impl_->prefBool("pushRecordVerticalCopy", false) && !(options.outputHeight > options.outputWidth && options.outputWidth > 0)) {
+        auto copy = options;
+        copy.nameSuffix = L"-vertical";
+        copy.outputWidth = 1080; copy.outputHeight = 1920;
+        copy.canvas = pushCanvas(impl_->prefInt("pushRecordVerticalFit", 1) == 0 ? 0 : 1);   // 1: the picture fills it (sides cut)
+        copy.bitrateMbps = 0; copy.bitrateKbps = 0;
+        copy.fpsLimit = options.fpsLimit ? std::min<uint32_t>(options.fpsLimit, 60u) : 60u;
+        copy.hevc = false; copy.matroska = false; copy.splitMinutes = 0; copy.splitBytes = 0;
+        copy.rateControl = 1; copy.quality = 22; copy.preset = 4; copy.keyframeSeconds = 2; copy.multipass = 0; copy.psychoAq = false;
+        std::wstring why;
+        if (!impl_->engine.requestSecondRecording(copy, why)) emit notice(tr("竖屏副本没有开始：%1").arg(uiText(why)), true);
+        veyra::log::info("ui-record", std::format("vertical copy requested fit={} fpsLimit={} started={}", int(copy.canvas.fit), copy.fpsLimit, why.empty()));
+    }
     // Shown at once; the poll fills in the file and the counters.
     impl_->recordingState["active"] = true;
     impl_->recordingState["failed"] = false;
@@ -119,10 +152,46 @@ void QmlPlayerBridge::stopRecording(const QString& source) {
     if (!recording()) { logRecordingRequest("stop", source, binding, impl_->lastShortcutKey, "refused=not-recording"); return; }
     logRecordingRequest("stop", source, binding, impl_->lastShortcutKey, "requested");
     impl_->engine.stopRecording();
+    impl_->engine.stopSecondRecording();   // the vertical copy ends with its recording (nothing happens when there is none)
     impl_->recordingState["active"] = false;
     emit recordingChanged();
 }
 void QmlPlayerBridge::toggleRecording(const QString& source) { if (recording()) stopRecording(source); else startRecording(source); }
+// --- clip markers (engine/PushClipMarkers.h) ----------------------------------------------------
+// A moment of the recording in progress, noted in "<recording>-markers.txt" beside the file. The time
+// is the time in the file being written, from the recorder's own clock. The markers file is written
+// again at every marker, so a recording that ends badly still has its markers. Nothing is added to
+// the recording itself.
+bool QmlPlayerBridge::pushAddMarker(const QString& source) {
+    const auto live = impl_->engine.recordingSnapshot();
+    if (!live.active) { emit notice(tr("没有在录制：标记是加在录像里的"), true); return false; }
+    if (live.compare) { emit notice(tr("对比片段不能加标记"), true); return false; }
+    if (live.path.empty() || !(live.fileSeconds > 0)) { emit notice(tr("录制还没有写入画面，请稍后再标记"), true); return false; }
+    const QString path = QString::fromStdWString(live.path);
+    const QFileInfo file(path);
+    const std::string key = path.toStdString();
+    auto& book = impl_->markerBook;
+    const QString label = tr("标记 %1").arg(int(book.count(key)) + 1);
+    // Staged, written, and only then taken into the book: a marker whose file could not be written
+    // is not counted and does not turn up in a later save (engine/PushClipMarkers.h).
+    auto pending = book.stage(key, live.fileSeconds, label.toStdString());
+    const std::size_t number = pending.number;
+    if (!number) { emit notice(tr("这个录像的标记已经满了（%1 个）").arg(int(engine::clipmarks::kMaxMarkers)), true); return false; }
+    const QString sidecar = file.dir().filePath(QString::fromStdString(engine::clipmarks::sidecarName(file.fileName().toStdString())));
+    const std::string text = engine::clipmarks::fileText(file.fileName().toStdString(), pending.markers);
+    QSaveFile out(sidecar);
+    const bool written = out.open(QIODevice::WriteOnly) && out.write(text.data(), qint64(text.size())) == qint64(text.size()) && out.commit();
+    const std::string at = engine::clipmarks::timeText(live.fileSeconds);
+    // The log names neither the file nor its folder (a folder can hold the Windows user name).
+    veyra::log::info("push-markers", std::format("marker {} at {} source={} written={}", number, at,
+                                                 source.isEmpty() ? std::string("unnamed") : source.toStdString(), written));
+    if (!written) { emit notice(tr("标记没有保存：无法写入录像所在的文件夹"), true); return false; }
+    book.commit(std::move(pending));
+    impl_->recordingState["markers"] = int(number);
+    emit recordingChanged();
+    emit notice(tr("已标记 %1").arg(QString::fromStdString(at)), false);
+    return true;
+}
 // --- instant replay (#103) -----------------------------------------------------
 // The buffer follows 设置 → 即时回放 and the recording settings; armed from
 // startup, it takes frames only while something is presented.
@@ -134,21 +203,22 @@ void QmlPlayerBridge::syncReplay() {
                                               recordingMicrophone() ? (recordingMicrophoneTrack() ? "track" : "mixed") : "off"));
     pollReplay();
 }
-void QmlPlayerBridge::saveReplay(const QString& source) {
+bool QmlPlayerBridge::saveReplay(const QString& source) {
     const QString binding = source.startsWith(QStringLiteral("shortcut")) ? shortcuts().value("replay").toString() : QString();
     if (!replayEnabled()) {
         logRecordingRequest("replay-save", source, binding, impl_->lastShortcutKey, "refused=off");
-        emit notice(tr("即时回放未开启：设置 → 播放 → 即时回放"), true);
-        return;
+        emit notice(tr("即时回放未开启：设置 → 录制 → 即时回放"), true);
+        return false;
     }
     std::wstring error;
     if (!impl_->engine.saveReplay(wideOf(recordingDirectory()), error)) {
         logRecordingRequest("replay-save", source, binding, impl_->lastShortcutKey, "refused");
         emit notice(uiText(error), true);
-        return;
+        return false;
     }
     logRecordingRequest("replay-save", source, binding, impl_->lastShortcutKey, "requested");
     pollReplay();
+    return true;
 }
 // Whole seconds and 10 MB steps: the state changes about once a second, not
 // at the poll rate.
@@ -163,7 +233,7 @@ void QmlPlayerBridge::pollReplay() {
     state["failed"] = live.failed;
     state["error"] = live.error.empty() ? QString() : uiText(live.error);
     state["path"] = QString::fromStdWString(live.path);
-    state["encoder"] = QString::fromStdWString(live.encoder);
+    state["encoder"] = uiText(live.encoder);
     state["audio"] = live.audio;
     state["microphone"] = live.microphone;
     state["microphoneError"] = live.microphoneError.empty() ? QString() : uiText(live.microphoneError);
@@ -185,7 +255,8 @@ void QmlPlayerBridge::pollReplay() {
                 const int limit = recordingFpsLimit();
                 const double shown = snap.submissionFps.value_or(snap.fps);
                 const uint32_t fps = uint32_t(std::clamp(limit > 0 ? std::min<double>(limit, shown > 1 ? shown : limit) : shown, 1.0, 480.0));
-                videoKbps = engine::recordingAutoBitrateMbps(out.width, out.height, fps, recordingHevc()) * 1000.0;
+                videoKbps = engine::recordingAutoBitrateMbps(out.width, out.height, fps, recordingHevc(),
+                                                             uint32_t(std::clamp(impl_->prefInt("pushRecordBitrateScale", 100), 25, 200))) * 1000.0;
             }
             const double audioKbps = recordingAudio() ? (impl_->prefBool("recordAdvanced", false) ? double(std::clamp(impl_->prefInt("recordAudioKbps", 192), 64, 320)) : 192.0) : 0.0;
             if (videoKbps > 0) fullMb = (videoKbps + audioKbps) * wanted / 8.0 / 1000.0;

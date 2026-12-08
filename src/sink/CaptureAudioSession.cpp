@@ -1,7 +1,9 @@
 #include "veyra/sink/CaptureAudioSession.h"
+#include "veyra/sink/AudioGain.h"
 #include "veyra/sink/WasapiAudioSink.h"
 #include "veyra/sink/ArrivalClockMapping.h"
 #include "veyra/sink/CaptureAudioDsp.h"
+#include "veyra/sink/PushAudioTrim.h"
 #include "veyra/sink/CaptureSyncTarget.h"
 #include "veyra/diagnostics/CapturePcmRecording.h"
 #include <algorithm>
@@ -49,6 +51,7 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
     std::atomic<bool> stop{false};
     std::atomic<float> gain{1};
     std::atomic<unsigned> mode{0};std::atomic<int> offset{0};
+    std::atomic<bool> measuredDelay{false};
     double videoPts=0,videoHost=0;bool haveVideo=false;
     std::optional<int64_t> videoArrival;
     uint64_t videoObservation=0;
@@ -107,11 +110,14 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
         CaptureRateCorrection rateCorrection;
         int64_t nextCorrection=0;
         int64_t lastReset=0;
+        int64_t largeSkewSince=0;
+        int64_t settleWaitSince=0;
+        int largeSkewDirection=0;
         int64_t nextSyncLog=0;
         int64_t nextPeakLog=0;
         // Sample findings since the last report (see the report below).
         uint64_t heldPadding=0,heldNonFinite=0,heldOverRange=0;double heldPeak=0;bool sampleReported=false;
-        unsigned appliedMode=mode.load();int appliedOffset=offset.load();
+        unsigned appliedMode=mode.load();int appliedOffset=offset.load();int appliedTrim=pushAudioTrimMs();
         CaptureSyncTarget syncTarget;
         CaptureSyncTarget::Result syncEstimate;
         uint64_t lastVideoObservation=0;
@@ -123,6 +129,8 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
         bool endpointEventReady=false;
         auto clearCorrection=[&]{
             filteredError=correctionPpm=0;nextCorrection=hostTime()+2500000;
+            largeSkewSince=0;
+            largeSkewDirection=0;
             const int result=rateCorrection.set(swr,0);
             if(result<0){log::error("capture-audio",std::format("clear compensation failed code={}",result));return false;}
             std::lock_guard lock(mutex);state.driftCorrectionPpm=0;return true;
@@ -165,7 +173,7 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
             // Wait before collecting callbacks, so PCM arriving during the
             // endpoint wait is available for this fill instead of padded silence.
             if(renderer.started()&&!endpointEventReady){if(!renderer.waitForEvent()){if(!recoverEndpoint())break;continue;}endpointEventReady=true;}
-            Chunk chunk;bool reset=false,syncChanged=false;double vPts=0,vHost=0,ingress=0;bool video=false;int64_t arrival=0;
+            Chunk chunk;bool reset=false,syncChanged=false;double vPts=0,vHost=0,ingress=0,blockMs=0;bool video=false;int64_t arrival=0;
             std::optional<int64_t> vArrival;uint64_t observation=0;
             {
                 std::unique_lock lock(mutex);
@@ -175,10 +183,14 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
                 vArrival=videoArrival;observation=videoObservation;
                 ingress=ingressMapping;
                 arrival=lastArrival;
+                blockMs=state.inputBlockMs;
             }
-            if(mode!=appliedMode||offset!=appliedOffset){
-                syncChanged=true;reset=true;appliedMode=mode;appliedOffset=offset;
-                log::info("capture-audio-sync",std::format("mode={} offsetMs={} reanchor=explicit-audio-setting",appliedMode,appliedOffset));
+            // PushFPS: the lip-sync trim (PushAudioTrim.h) is a setting like the two above: a change
+            // re-anchors the sound once, exactly as a changed offset does.
+            const int trim=pushAudioTrimMs();
+            if(mode!=appliedMode||offset!=appliedOffset||trim!=appliedTrim){
+                syncChanged=true;reset=true;appliedMode=mode;appliedOffset=offset;appliedTrim=trim;
+                log::info("capture-audio-sync",std::format("mode={} offsetMs={} trimMs={} reanchor=explicit-audio-setting",appliedMode,appliedOffset,appliedTrim));
             }
             if(syncChanged&&!clearCorrection()){fail(L"音频同步补偿重置失败");break;}
             if(reset||chunk.discontinuity){
@@ -290,13 +302,17 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
             const bool fresh=video&&now>=vHost&&now-vHost<500;
             if(appliedMode==0&&fresh&&observation!=lastVideoObservation){
                 const bool previousFallback=syncEstimate.fallback;
-                syncEstimate=syncTarget.observe(vHost-vPts-ingress,vHost,vArrival?std::optional<double>(double(*vArrival)/10000):std::nullopt);
+                // A stream whose PTS are our own estimate (PS5) has no source A/V clock to trust: only the
+                // measured residence of the shown frame counts (its audio anchor adds ~35 ms of its own).
+                const bool measured=measuredDelay.load()&&vArrival.has_value();
+                const double raw=measured?vHost-double(*vArrival)/10000:vHost-vPts-ingress;
+                syncEstimate=syncTarget.observe(raw,vHost,vArrival?std::optional<double>(double(*vArrival)/10000):std::nullopt);
                 lastVideoObservation=observation;
                 if(previousFallback!=syncEstimate.fallback)
                     log::warn("capture-audio-clock",std::format("fallback={} rawMs={:.3f} localVideoMs={:.3f} acceptedMs={:.3f} basis=matched-original-arrival hardwareOffsetUnmeasured=1",syncEstimate.fallback,syncEstimate.rawMs,syncEstimate.localMs,syncEstimate.targetMs));
             }
             if(!fresh)syncTarget.invalidate();
-            const double requested=appliedMode==0?syncEstimate.targetMs:appliedMode==1?double(appliedOffset):0;
+            const double requested=pushAudioRequestedMs(unsigned(appliedMode),syncEstimate.targetMs,appliedOffset,appliedTrim);
             const double maxDelay=appliedMode==0?maxAutoDelayMs:250.0;
             const double target=std::clamp(requested,0.0,maxDelay);
             const double mapping=ingress+target;
@@ -308,15 +324,20 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
             // The capture callback is negotiated at 10ms, while shared-mode
             // WASAPI commonly returns a ~22ms endpoint buffer. Starting with
             // only one callback leaves half of that endpoint exposed to
-            // scheduler jitter. Keep one full 20ms safety window for capture;
-            // this is startup/re-anchor buffering, not a claimed end-to-end
-            // latency measurement.
-            const double startupPrefillMs=std::min(renderer.capacityMs(),20.0);
-            if(!renderer.started()&&haveHead&&1000.0*(pcm.size()/layout.channels)/kAudioRate>=startupPrefillMs&&(appliedMode!=0||fresh)){
+            // scheduler jitter. Retain one callback of reserve past the
+            // endpoint capacity when starting or re-anchoring.
+            const double startupPrefillMs=capturePrefillMs(renderer.capacityMs(),blockMs);
+            const size_t prefill=size_t(std::ceil(startupPrefillMs*kAudioRate/1000));
+            const size_t queuedFrames=pcm.size()/layout.channels;
+            // A measured-delay source (PS5) starts its sound once the delay has settled, two seconds at most.
+            const bool waitsToSettle=measuredDelay.load()&&appliedMode==0;
+            if(renderer.started()||!waitsToSettle||!fresh)settleWaitSince=0;
+            else if(!settleWaitSince)settleWaitSince=hostTime();
+            const bool settled=!waitsToSettle||syncEstimate.settled||(settleWaitSince&&hostTime()-settleWaitSince>=20000000);
+            if(!renderer.started()&&haveHead&&queuedFrames>=prefill&&(appliedMode!=0||(fresh&&settled))){
                 // Live recovery discards expired sound rather than replaying
                 // an obsolete half-second after a GPU stall or graph reset.
-                const size_t prefill=size_t(std::ceil(startupPrefillMs*kAudioRate/1000));
-                const size_t expired=std::min(pcm.size()/layout.channels-prefill,size_t(std::max(0.0,(now-mapping-headPts-5)*kAudioRate/1000)));
+                const size_t expired=std::min(queuedFrames-prefill,size_t(std::max(0.0,(now-mapping-headPts-5)*kAudioRate/1000)));
                 {std::lock_guard lock(mutex);discardPcm(expired);state.recoveryDiscardedFrames+=expired;}
                 if(expired)log::info("capture-audio-reanchor",std::format("expiredFrames={} expiredMs={:.3f} targetMs={:.3f} reason=startup-or-recovery",expired,1000.0*expired/kAudioRate,target));
                 const bool due=now>=mapping+headPts;
@@ -365,10 +386,13 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
                 // Large video-delay changes need a bounded re-anchor. Never
                 // chase every jitter sample by stopping the audio endpoint.
                 const auto observed=hostTime();const double audioPts=renderer.mediaTimeMs();
+                if(!fresh||!std::isfinite(audioPts)){largeSkewSince=0;largeSkewDirection=0;}
                 if(appliedMode==0&&fresh&&std::isfinite(audioPts)&&observed>=nextCorrection){
                     const double error=audioPts-(double(observed)/10000-mapping);
                     filteredError=.75*filteredError+.25*error;nextCorrection=observed+2500000;
-                    if(observed-lastReset>10000000&&std::abs(error)>60){
+                    const int direction=error>60?1:error< -60?-1:0;
+                    if(direction!=largeSkewDirection){largeSkewSince=direction?observed:0;largeSkewDirection=direction;}
+                    if(largeSkewSince&&observed-largeSkewSince>=5000000&&observed-lastReset>10000000){
                         renderer.fadeAndReset(*this,stop);lastReset=hostTime();filteredError=correctionPpm=0;
                         if(!clearCorrection()){fail(L"音频漂移校正重置失败");break;}
                         std::lock_guard lock(mutex);++state.resets;
@@ -403,7 +427,8 @@ struct CaptureAudioSession::Impl : AudioPcmSource {
                 state.endpointBufferedMs=renderer.bufferedMs();
                 const auto audioPts=renderer.mediaTimeMs();
                 const double observedNow=double(hostTime())/10000;
-                state.skewMs=fresh&&std::isfinite(audioPts)?std::optional<double>(audioPts-(state.syncClockFallback?observedNow-mapping:vPts+observedNow-vHost)):std::nullopt;
+                const bool targetClock=state.syncClockFallback||(appliedMode==0&&measuredDelay.load());
+                state.skewMs=fresh&&std::isfinite(audioPts)?std::optional<double>(audioPts-(targetClock?observedNow-mapping:vPts+observedNow-vHost)):std::nullopt;
                 if(hostTime()>=nextSyncLog){
                     nextSyncLog=hostTime()+20000000;
                     if(appliedMode==0)log::info("capture-audio-reserve",std::format("queuedAtCorrectionMs={:.3f} minimumMs={:.3f} rateLimited={} correctionPpm={:.1f} (real scheduling reserve, not extra video delay)",correctionQueuedMs,startupPrefillMs,correctionReserveLimited,correctionPpm));
@@ -476,7 +501,8 @@ bool CaptureAudioSession::push(const void* data,size_t bytes,double pts,bool dis
 }
 void CaptureAudioSession::videoPresented(double pts,int64_t time,std::optional<int64_t> arrival){std::lock_guard lock(p_->mutex);p_->videoPts=pts;p_->videoHost=double(time)/10000;p_->videoArrival=arrival;++p_->videoObservation;p_->haveVideo=true;}
 void CaptureAudioSession::videoReset(bool resetAudio){std::lock_guard lock(p_->mutex);p_->haveVideo=false;if(resetAudio&&p_->mode==0)p_->pendingReset=true;p_->wake.notify_all();}
-void CaptureAudioSession::setGain(float value){p_->gain=std::clamp(value,0.0f,1.0f);}
+void CaptureAudioSession::setMeasuredVideoDelay(bool value){p_->measuredDelay=value;}
+void CaptureAudioSession::setGain(float value){p_->gain=clampAudioGain(value);}
 void CaptureAudioSession::setSync(unsigned mode,int offset){p_->mode=std::min(mode,2u);p_->offset=std::clamp(offset,-250,250);}
 CaptureAudioState CaptureAudioSession::snapshot()const{std::lock_guard lock(p_->mutex);return p_->state;}
 }

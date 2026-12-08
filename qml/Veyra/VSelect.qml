@@ -4,6 +4,8 @@ import QtQuick.Layouts
 Rectangle {
     id: sel
     property string value: ""
+    property string displayValue: value
+    readonly property bool compactLabel: displayValue !== value
     readonly property var selectedOption: options.find(o => o.label === value) || ({})
     readonly property color valueColor: selectedOption.danger === true ? Theme.err
                                        : selectedOption.gold === true ? Theme.warn : Theme.t1
@@ -13,11 +15,13 @@ Rectangle {
     signal picked(string id)
 
     implicitWidth: 150
-    implicitHeight: 30
+    implicitHeight: compactLabel ? 30 : Math.max(30, valueLabel.implicitHeight + 8)
     radius: 9
     color: hover.hovered ? Theme.ink(0.09) : Theme.ink(0.05)
     border.width: 1
-    border.color: Theme.stroke
+    // (The new design: the edge lights up in the accent under the pointer. Legacy: as it was.)
+    border.color: Theme.modern && hover.hovered && enabled ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.75) : Theme.stroke
+    Behavior on border.color { enabled: Theme.modern; ColorAnimation { duration: Theme.d(160) } }
     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
     TapHandler { gesturePolicy: TapHandler.WithinBounds; onTapped: menu.openAt(sel, "down") }
 
@@ -29,17 +33,18 @@ Rectangle {
             id: valueLabel
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            text: sel.value
+            text: sel.displayValue
             color: sel.valueColor
             font.family: Theme.fontUi
             font.pixelSize: Theme.fsBody
             font.weight: Font.Medium
-            elide: Text.ElideRight
+            wrapMode: sel.compactLabel ? Text.NoWrap : Text.Wrap
+            elide: sel.compactLabel ? Text.ElideRight : Text.ElideNone
         }
         VIcon { name: "down"; size: 14; color: Theme.t3 }
     }
 
-    ToolTip.visible: hover.hovered && valueLabel.truncated
+    ToolTip.visible: hover.hovered && (sel.compactLabel || valueLabel.truncated)
     ToolTip.delay: 500
     ToolTip.text: sel.value
 

@@ -20,6 +20,8 @@
 //
 // Scope note: this exposes what the engine can actually do today. Playback
 // speed measurement and requested file-preview rate are separate values.
+#include <array>
+#include "veyra/engine/Subtitles.h"
 #include <QObject>
 #include <QString>
 #include <QRectF>
@@ -42,6 +44,7 @@ namespace veyra::ui {
 
 class MoonlightModel;
 class XboxModel;
+class LiveTranslation;
 
 class QmlPlayerBridge : public QObject {
     Q_OBJECT
@@ -50,6 +53,13 @@ class QmlPlayerBridge : public QObject {
     // measurement the getter says so. There is no "display fps": panel scanout
     // is not measured, and overlays such as RTSS also count Present calls, which
     // is the submit rate below (with its 1% low).
+    // Automatic FG and Dolby Vision: automatic frame-generation multiplier and
+    // the Dolby Vision follow / P7 composite switches.
+    Q_PROPERTY(bool fgAutoMultiplierEnabled READ fgAutoMultiplier WRITE setFgAutoMultiplier NOTIFY settingsChanged)
+    Q_PROPERTY(bool fgAutoMultiplierAvailable READ fgAutoMultiplierAvailable NOTIFY settingsChanged)
+    Q_PROPERTY(bool doviFollow READ doviFollow WRITE setDoviFollow NOTIFY settingsChanged)
+    Q_PROPERTY(bool doviP7Compose READ doviP7Compose WRITE setDoviP7Compose NOTIFY settingsChanged)
+    Q_PROPERTY(bool doviFollowAverage READ doviFollowAverage WRITE setDoviFollowAverage NOTIFY settingsChanged)
     Q_PROPERTY(QString outputSummary READ outputSummary NOTIFY snapshotChanged)
     Q_PROPERTY(QString srStageSummary READ srStageSummary NOTIFY snapshotChanged)
     Q_PROPERTY(QString srStageNote READ srStageNote NOTIFY snapshotChanged)
@@ -60,6 +70,7 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(QString flowBackend READ flowBackend NOTIFY snapshotChanged)
     Q_PROPERTY(int opticalFlowChoice READ opticalFlowChoice NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList stageTimings READ stageTimings NOTIFY snapshotChanged)
+    Q_PROPERTY(QVariantList cpuTimings READ cpuTimings NOTIFY snapshotChanged)
     Q_PROPERTY(QVariantMap nodeTimings READ nodeTimings NOTIFY snapshotChanged)
     Q_PROPERTY(QVariantMap nodeAnchors READ nodeAnchors NOTIFY nodeAnchorsChanged)
     Q_PROPERTY(double stageBudgetMs READ stageBudgetMs NOTIFY snapshotChanged)
@@ -144,8 +155,13 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(QString captureFrameRateId READ captureFrameRateId WRITE setCaptureFrameRateId NOTIFY captureChanged)
     Q_PROPERTY(QVariantList capturePixelOptions READ capturePixelOptions NOTIFY captureChanged)
     Q_PROPERTY(QString capturePixelId READ capturePixelId WRITE setCapturePixelId NOTIFY captureChanged)
+    // PushFPS: an uncompressed format at another frame rate of the chosen resolution, when the chosen rate
+    // only has compressed ones (source/PushCaptureSharper.h). Empty, or one entry {fps, pixel}.
+    Q_PROPERTY(QVariantList captureSharperFormat READ captureSharperFormat NOTIFY captureChanged)
     Q_PROPERTY(QVariantList captureAudioInputs READ captureAudioInputs NOTIFY captureChanged)
     Q_PROPERTY(int captureAudioChoice READ captureAudioChoice WRITE setCaptureAudioChoice NOTIFY captureChanged)
+    // PushFPS: the card's own sound input where that is beyond doubt (an id as in captureAudioInputs; -1 none).
+    Q_PROPERTY(int captureAudioSuggestion READ captureAudioSuggestion NOTIFY captureChanged)
     Q_PROPERTY(bool captureVirtualAudioInstalled READ captureVirtualAudioInstalled NOTIFY captureChanged)
     Q_PROPERTY(bool captureVirtualAudioRemovalBlocked READ captureVirtualAudioRemovalBlocked NOTIFY snapshotChanged)
     Q_PROPERTY(bool captureVirtualAudioBusy READ captureVirtualAudioBusy NOTIFY captureChanged)
@@ -159,6 +175,9 @@ class QmlPlayerBridge : public QObject {
     // Magewell Pro Capture low-latency mode (MagewellCapture.h): whether the selected device is
     // one, and a one-line state (active with its latency, missing runtime, or why it fell back).
     Q_PROPERTY(bool captureMagewellDevice READ captureMagewellDevice NOTIFY captureChanged)
+    // PushFPS: false when the build has no Magewell / Blackmagic SDK (the rows for those paths are hidden).
+    Q_PROPERTY(bool captureMagewellBuilt READ captureMagewellBuilt CONSTANT)
+    Q_PROPERTY(bool captureBlackmagicNativeBuilt READ captureBlackmagicNativeBuilt CONSTANT)
     Q_PROPERTY(QString captureMagewellStatus READ captureMagewellStatus NOTIFY snapshotChanged)
 
     // --- screen-capture dialog ---------------------------------------------
@@ -207,11 +226,20 @@ class QmlPlayerBridge : public QObject {
     // enabled, background, state: off|starting|connected|pin|recovering|failed|
     // nopair, message, keepaliveFps (-1 = not yet), pad, gyro, touch}
     Q_PROPERTY(QVariantMap ps5Control READ ps5Control NOTIFY ps5ControlChanged)
+    // PushFPS: the keyboard and mouse as a controller (ui/PushKbmCapture.h, bridge/PushKbm.cpp).
+    // {built, on, available, captured, target: ""|ps5|ps5control|xbox, releaseName, listenControl, listenSlot}
+    Q_PROPERTY(QVariantMap pushKbm READ pushKbm NOTIFY pushKbmChanged)
+    // PushFPS: the Discord status (ui/PushDiscordPresence.h, bridge/PushDiscord.cpp).
+    // {on, state: off|looking|connected|refused, showing (Discord shows the line now), picture (a console plays)}
+    Q_PROPERTY(QVariantMap pushDiscord READ pushDiscord NOTIFY pushDiscordChanged)
     // PC streaming (Moonlight / Sunshine): hosts, pairing, apps and stream settings live in
     // `moonlight` (null when the build has no Moonlight); capture state and the stats overlay here.
     Q_PROPERTY(QObject* moonlight READ moonlightModel CONSTANT)
     // Xbox home streaming (unofficial): sign-in, consoles and stream state; null without Xbox support.
     Q_PROPERTY(QObject* xbox READ xboxModel CONSTANT)
+    // PushFPS 4.7: Native mode, PushFPS Native set up from inside PushFPS (ui/PushNativeMode.h). Always an object;
+    // its `installed` says whether the package is in <PushFPS folder>\native (the page exists only then).
+    Q_PROPERTY(QObject* pushNative READ pushNativeModel CONSTANT)
     Q_PROPERTY(bool moonlightCaptured READ moonlightCaptured NOTIFY moonlightUiChanged)
     Q_PROPERTY(bool moonlightStatsVisible READ moonlightStatsVisible WRITE setMoonlightStatsVisible NOTIFY moonlightUiChanged)
 
@@ -221,7 +249,7 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(QVariantMap preferences READ preferences NOTIFY preferencesChanged)
     Q_PROPERTY(QString gpuPriorityStatus READ gpuPriorityStatus NOTIFY preferencesChanged)
     Q_PROPERTY(bool enhancementPrewarmAvailable READ enhancementPrewarmAvailable CONSTANT)
-    // The interface language in use (zh-CN / zh-TW / en / ja), after "auto" is resolved;
+    // The interface language in use after "auto" is resolved;
     // preferences.language holds the choice itself.
     Q_PROPERTY(QString uiLanguage READ uiLanguage NOTIFY preferencesChanged)
     Q_PROPERTY(QString screenshotDirectory READ screenshotDirectory NOTIFY preferencesChanged)
@@ -229,6 +257,9 @@ class QmlPlayerBridge : public QObject {
     // Live recording of the processed picture: the engine owns the encoder and
     // the file, the interface shows the state and starts or stops it.
     Q_PROPERTY(bool recording READ recording NOTIFY recordingChanged)
+    Q_PROPERTY(bool virtualCameraEnabled READ virtualCameraEnabled NOTIFY virtualCameraChanged)
+    Q_PROPERTY(QVariantMap virtualCameraState READ virtualCameraState NOTIFY virtualCameraChanged)
+    Q_PROPERTY(int virtualCameraFps READ virtualCameraFps NOTIFY preferencesChanged)
     Q_PROPERTY(QVariantMap recordingState READ recordingState NOTIFY recordingChanged)
     Q_PROPERTY(QString recordingDirectory READ recordingDirectory NOTIFY preferencesChanged)
     Q_PROPERTY(int recordingBitrateMbps READ recordingBitrateMbps NOTIFY preferencesChanged)
@@ -281,6 +312,9 @@ class QmlPlayerBridge : public QObject {
     // --- playback ----------------------------------------------------------
     Q_PROPERTY(bool deinterlaceAvailable READ deinterlaceAvailable CONSTANT)
     Q_PROPERTY(QString statusText READ statusText NOTIFY snapshotChanged)
+    Q_PROPERTY(bool timelineSeekable READ timelineSeekable NOTIFY snapshotChanged)
+    Q_PROPERTY(QVariantMap liveTimeshift READ liveTimeshift NOTIFY snapshotChanged)
+    Q_PROPERTY(bool openingSource READ openingSource NOTIFY snapshotChanged)
     Q_PROPERTY(bool running READ running NOTIFY snapshotChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY snapshotChanged)
     Q_PROPERTY(bool failed READ failed NOTIFY snapshotChanged)
@@ -481,7 +515,9 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(bool variableRefresh READ variableRefresh WRITE setVariableRefresh NOTIFY presentationChanged)
     // Explicit per-application driver setup, independent of the presentation switch.
     Q_PROPERTY(QObject* nvidiaVrrProfile READ nvidiaVrrProfile CONSTANT)
+    Q_PROPERTY(QObject* liveTranslation READ liveTranslation CONSTANT)
     Q_PROPERTY(int vrrState READ vrrState NOTIFY perfChanged)
+    Q_PROPERTY(bool vrrAmd READ vrrAmd NOTIFY perfChanged)
     Q_PROPERTY(QString vrrHint READ vrrHint NOTIFY perfChanged)
     // Display state of the shown monitor for the 信号 card: Windows HDR (-1
     // unknown, 0 off, 1 on), refresh rate (0 unknown) and a short VRR summary.
@@ -549,6 +585,7 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(QVariantList protectionRegions READ protectionRegions NOTIFY protectionChanged)
     Q_PROPERTY(QString protectionDrawShape READ protectionDrawShape NOTIFY protectionDrawChanged)
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY snapshotChanged)
+    Q_PROPERTY(double maximumVolume READ maximumVolume CONSTANT)
     Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY snapshotChanged)
     Q_PROPERTY(double playbackSpeed READ playbackSpeed NOTIFY snapshotChanged)
     Q_PROPERTY(double playbackRate READ playbackRate WRITE setPlaybackRate NOTIFY snapshotChanged)
@@ -680,6 +717,7 @@ public:
     int opticalFlowChoice() const;
     Q_INVOKABLE bool setOpticalFlowChoice(int backend);
     QVariantList stageTimings() const;
+    QVariantList cpuTimings() const;
     QVariantMap nodeTimings() const;
     QVariantMap nodeAnchors() const;
     Q_INVOKABLE bool setNodeAnchor(const QString& key, double x, double y);
@@ -739,6 +777,8 @@ public:
     bool captureBlackmagicDevice() const;
     bool captureForceSdr() const;
     bool captureMagewellDevice() const;
+    bool captureMagewellBuilt() const;
+    bool captureBlackmagicNativeBuilt() const;
     QString captureMagewellStatus() const;
     void setCaptureForceSdr(bool value);
     bool captureFlipVertical() const;
@@ -758,8 +798,11 @@ public:
     QVariantList capturePixelOptions() const;
     QString capturePixelId() const;
     void setCapturePixelId(const QString& id);
+    QVariantList captureSharperFormat() const;
+    Q_INVOKABLE bool pushUseSharperCaptureFormat();
     QVariantList captureAudioInputs() const;
     int captureAudioChoice() const;
+    int captureAudioSuggestion() const;
     void setCaptureAudioChoice(int choice);
     int captureColorSpace() const;
     void setCaptureColorSpace(int value);
@@ -787,7 +830,8 @@ public:
     Q_INVOKABLE bool openCaptureDriverSettings(bool inputSelector = false);
     Q_INVOKABLE bool startCaptureSession();
     Q_INVOKABLE bool setScreenOption(const QString& key, const QVariant& value);
-    Q_INVOKABLE bool startScreenCapture();
+    Q_INVOKABLE bool startScreenCapture(bool cropPreview = false);
+    Q_INVOKABLE bool applyScreenCrop(int left, int top, int right, int bottom);
     bool gameMode() const;
     bool passthroughActive() const;
     bool gameInputActive() const;
@@ -846,12 +890,30 @@ public:
     Q_INVOKABLE void ps5Wake();
     Q_INVOKABLE void ps5Forget();
     Q_INVOKABLE void ps5OpenAccountChecker();
+    // PushFPS: the address Sony's sign-in page landed on (or its code); fills in the Account ID.
+    Q_INVOKABLE void ps5FinishSignIn(const QString& pasted);
     Q_INVOKABLE void ps5SendLoginPin(const QString& pin);
+    // PushFPS voice chat: mute or unmute this PC's microphone in a PS5 stream (shortcut micMute, F2 unless changed).
+    Q_INVOKABLE void ps5ToggleMicMute();
     Q_INVOKABLE void ps5Cancel();
     Q_INVOKABLE void ps5Calibrate();
     // key: enabled | background (saved preferences ps5CaptureControl / ps5ControlBackground).
     Q_INVOKABLE void ps5ControlSet(const QString& key, const QVariant& value);
     Q_INVOKABLE void ps5ControlRestart();
+    // PushFPS mouse and keyboard: take or give back (a click on the picture), ask for the next key for a
+    // control's input slot (answered by pushKbmBinding), an input's name, a preset's inputs by control id,
+    // the default settings, and the controls in their order. pushKbmCapture(true) while switched on and no
+    // session can take them says why (a notice) instead.
+    Q_INVOKABLE void pushKbmCapture(bool on);
+    Q_INVOKABLE void pushKbmListen(int control, int slot);
+    Q_INVOKABLE void pushKbmStopListening();
+    Q_INVOKABLE QString pushKbmInputName(int code) const;
+    Q_INVOKABLE QVariantMap pushKbmPresetMap(const QString& id) const;
+    Q_INVOKABLE QVariantMap pushKbmDefaults() const;
+    Q_INVOKABLE QStringList pushKbmControls() const;
+    QVariantMap pushKbm() const;
+    QVariantMap pushDiscord() const;
+    QObject* pushNativeModel() const;
     QString remotePlayHost() const;
     void setRemotePlayHost(const QString& value);
     QString remotePlayPin() const;
@@ -878,6 +940,7 @@ public:
     QVariantMap shortcuts() const;
     Q_INVOKABLE bool setShortcut(const QString& action, const QString& sequence);
     Q_INVOKABLE void resetShortcuts();
+    Q_INVOKABLE bool clearShortcut(const QString& action);
     int uiScaleActive() const;
     bool obsGameCaptureActive() const;
     bool overlayCompatActive() const;
@@ -889,7 +952,7 @@ public:
     Q_INVOKABLE bool presentationOverlayRunning() const;
     Q_INVOKABLE void openFeedbackPage();
     Q_INVOKABLE void openReleasesPage();
-    // 设置 → 赞助作者: opens the author's page for `id` (bilibili, douyin, x, github,
+    // 设置 → 赞助作者: opens the author's page for `id` (douyin, x, github,
     // youtube, kofi) in the browser. The addresses live here; any other id does nothing.
     Q_INVOKABLE bool openSponsorLink(const QString& id);
     QObject* updates() const;
@@ -912,6 +975,10 @@ public:
     // which values the UI can command and which it can only display.
     bool deinterlaceAvailable() const;
     QString statusText() const;
+    bool timelineSeekable() const;
+    QVariantMap liveTimeshift() const;
+    Q_INVOKABLE double timelineSeconds(double fraction) const;
+    Q_INVOKABLE void returnToLive();
     bool running() const;
     bool paused() const;
     bool failed() const;
@@ -957,6 +1024,7 @@ public:
 
     bool applying() const;
     double volume() const;
+    double maximumVolume() const;
     void setVolume(double value);
     bool muted() const;
     void setMuted(bool value);
@@ -1155,13 +1223,13 @@ public:
     bool dlssgLite() const;
     void setDlssgLite(bool value);
     bool vfgAutoRegulate() const;
+    void setVfgAutoRegulate(bool value);
     bool fgAdaptive() const;
     void setFgAdaptive(bool value);
     bool pacingRepair() const;
     void setPacingRepair(bool value);
     bool hudLock() const;
     void setHudLock(bool value);
-    void setVfgAutoRegulate(bool value);
     bool dlssgLiteAvailable() const;
     QString dlssgLiteHint() const;
     int contentRate() const;
@@ -1170,8 +1238,10 @@ public:
     void setDisplaySync(int value);
     bool variableRefresh() const;
     QObject* nvidiaVrrProfile() const { return nvidiaVrrProfile_; }
+    QObject* liveTranslation() const;
     void setVariableRefresh(bool value);
     int vrrState() const;
+    bool vrrAmd() const;
     QString vrrHint() const;
     int displayHdr() const;
     double displayRefreshHz() const;
@@ -1361,6 +1431,10 @@ public:
     Q_INVOKABLE void openFileDialog();
     Q_INVOKABLE void openNetworkDialog();
     Q_INVOKABLE bool openNetworkAddress(const QString& address);
+    // Custom (Chrome bridge): pull the player window to the foreground. The
+    // browser extension calls this before every /play so a click always shows
+    // the picture, even when Veyra was behind the browser.
+    Q_INVOKABLE void bringToFront();
     Q_INVOKABLE void openPath(const QString& path);
     Q_INVOKABLE void openCaptureDialog();
     // Reopens the last capture session with the same device and format.
@@ -1384,17 +1458,29 @@ public:
     // fullscreen bar window uses it so only its pill takes the pointer.
     Q_INVOKABLE void setWindowMask(QObject* window, const QRectF& rect);
     Q_INVOKABLE void stepFrame(int direction);
-    Q_INVOKABLE void takeScreenshot();
+    // True when the frame was asked for (the file is written a moment later); false when it was refused.
+    Q_INVOKABLE bool takeScreenshot();
     // Recording: the 3 second countdown lives in the interface, the engine
     // only opens the file when the request reaches it.
     // source names the trigger in the log ("shortcut", "pro-button", "game-hotkey").
     Q_INVOKABLE void startRecording(const QString& source = QString());
+    Q_INVOKABLE void setVirtualCameraEnabled(bool enabled);
+    Q_INVOKABLE void uninstallVirtualCamera();
+    Q_INVOKABLE void installVirtualCamera();
+    bool virtualCameraEnabled()const;
+    QVariantMap virtualCameraState()const;
+    int virtualCameraFps()const;
+    void pollVirtualCamera();
     Q_INVOKABLE void stopRecording(const QString& source = QString());
     Q_INVOKABLE void toggleRecording(const QString& source = QString());
     Q_INVOKABLE void chooseRecordingDirectory();
     Q_INVOKABLE void openRecordingDirectory();
-    // Writes what the replay buffer holds now (source as for recording).
-    Q_INVOKABLE void saveReplay(const QString& source = QString());
+    // Writes what the replay buffer holds now (source as for recording). True when the engine took the
+    // request (the file is written a moment later); false when it was refused, with its notice.
+    Q_INVOKABLE bool saveReplay(const QString& source = QString());
+    // PushFPS clip markers (engine/PushClipMarkers.h): notes this moment of the recording in progress in a
+    // text file beside it ("<recording>-markers.txt"). False, with a notice, when nothing is being recorded.
+    Q_INVOKABLE bool pushAddMarker(const QString& source = QString());
     // Lists the recording endpoints for the microphone choice.
     Q_INVOKABLE void refreshMicrophones();
     bool recording() const;
@@ -1488,6 +1574,24 @@ public:
     // Uploads a clip to the Discord webhook saved in pushDiscordWebhook; the result
     // arrives as pushShareFinished. Larger files than Discord takes are refused here.
     Q_INVOKABLE bool pushShareToDiscord(const QString& path);
+    // PushFPS local control (ui/PushControl.h, bridge/PushControl.cpp): a button box or a script on this PC
+    // starts and stops a recording, saves the replay, marks a moment, switches a scene. Off unless switched
+    // on; 127.0.0.1 only; every request needs the token, which the interface can copy and replace but never read.
+    Q_INVOKABLE QVariantMap pushControlState() const;   // { enabled, listening, port, hasToken, error }
+    Q_INVOKABLE bool pushSetControlEnabled(bool on);
+    Q_INVOKABLE bool pushCopyControlToken();
+    Q_INVOKABLE bool pushNewControlToken();
+    // PushFPS: reading the text that is on the picture (ui/PushOcr.h, bridge/PushOcr.cpp): one frame of the
+    // picture, taken when asked, read by Windows' own recogniser on this PC and deleted. pushReadText is
+    // { phase: idle | frame | reading | done | failed, error: no-picture | busy | no-frame | no-language |
+    //   no-file | failed, text, lines: [{ text, x, y, w, h }], count, language, region,
+    //   languages: [{ tag, name }], languagesKnown }. The text is never logged.
+    Q_PROPERTY(QVariantMap pushReadText READ pushReadText NOTIFY pushReadTextChanged)
+    QVariantMap pushReadText() const;
+    Q_INVOKABLE void pushReadTextPrepare();
+    Q_INVOKABLE bool pushReadTextStart(const QString& languageTag, int region);
+    Q_INVOKABLE void pushReadTextClear();
+    Q_INVOKABLE bool pushOpenLanguageSettings();
     Q_INVOKABLE QString pushImportTextFile(const QString& title);
     Q_INVOKABLE bool pushExportTextFile(const QString& title, const QString& suggestedName, const QString& text);
     // Apex Neural Rendering: install the package the user downloaded from Apex Compute
@@ -1515,6 +1619,12 @@ public:
     // Streaming mode scenes (PushStreamOverlay.h): draws the scene for recordings and streams.
     // scene: {type: "game"|"card", title, subtitle, image, overlayImage, overlayText, corner}.
     Q_INVOKABLE bool pushSetStreamScene(const QVariantMap& scene);
+    // A card scene silences the game in what carries the scene (engine/PushAudioMix.h). Its own state,
+    // never a preference: the mixer's mute stays the user's. Comparison clips ignore it.
+    Q_INVOKABLE void pushSetCardMute(bool muted);
+    // A scene source's frame counter (0: no frame yet). An Image bound to
+    // "image://push-source/<id>/<serial>" shows the source live (ui/PushSourceImageProvider.h).
+    Q_INVOKABLE int pushSourceSerial(const QString& id);
     Q_INVOKABLE QString pushPickImage();
     // Streaming mode sources (engine/PushLayerSources.h): webcams, windows and video files a scene
     // adds. pushSetSceneSources([{id, kind: "camera"|"window"|"media", target, mirror, loop,
@@ -1551,12 +1661,34 @@ public:
     Q_INVOKABLE void pushCancelHudDetection();
     Q_INVOKABLE QVariantMap pushHudDetection();
     // PushFPS before/after comparison clip (engine/RecordingCompare.h): a
-    // recording of `seconds` whose left half is the console's real frames.
-    // layout: 0 split picture, 1 both pictures side by side.
+    // recording of `seconds` (5 to 120; 0: no length, it runs until stopRecording) whose left
+    // half is the console's real frames. layout: 0 split picture, 1 both pictures side by
+    // side, 2 vertical 9:16.
     Q_INVOKABLE bool pushStartCompareClip(int seconds, int layout = 0);
+    // What the original's side of a comparison clip is called: "Original", "Console", or the console's name.
+    Q_INVOKABLE QString pushCompareSourceName() const;
     // PushFlow half precision: PushFlowBench --fp16-probe in its own process; the result goes to the
     // preference pushFlowHalfProbe and, when half precision matches and is faster, pushFlowHalf.
     Q_INVOKABLE bool pushTestPushFlowHalf();
+    // PushFPS crash notice (bridge/PushTools.cpp, engine/PushCrashNote.h): what the previous run left
+    // when it stopped unexpectedly. { present, module, dump, summary }: summary is the text to copy,
+    // built without the Windows user name, any path or any address. Dismiss forgets it.
+    Q_INVOKABLE QVariantMap pushCrashReport() const;
+    Q_INVOKABLE void pushDismissCrashReport();
+    // PushFPS graphics card test: PushFlowBench.exe in its own process, 1080p and 4K, every tier.
+    // Status: { running, done, ok, reason, adapter, vramMB, runs: [...], text } (text: what to copy).
+    Q_INVOKABLE bool pushStartCardTest();
+    Q_INVOKABLE void pushCancelCardTest();
+    Q_INVOKABLE QVariantMap pushCardTestStatus() const;
+    // PushFPS performance report (engine/PushPerfReport.h, bridge/PushTools.cpp): the session playing
+    // now as JSON text (card, driver, settings, frames really presented, software delay; nothing
+    // personal), and the same copied to the clipboard with a notice.
+    Q_INVOKABLE QString pushPerformanceReport() const;
+    Q_INVOKABLE bool pushCopyPerformanceReport();
+    // PushFPS: Windows' camera permission for desktop programs (a capture card counts as a camera): "" allowed,
+    // "denied-pc" / "denied-user" / "denied-desktop" by which switch; and its settings page.
+    Q_INVOKABLE QString pushCameraAccess() const;
+    Q_INVOKABLE bool pushOpenCameraPrivacy();
     Q_INVOKABLE bool pushFlowHalfTesting() const;
     // PushFPS 窗口置顶: keeps a top-level window above others (SetWindowPos, no window recreation).
     Q_INVOKABLE bool pushSetAlwaysOnTop(QObject* window, bool onTop);
@@ -1564,12 +1696,33 @@ public:
     // Re-reads the runtime manifest (Settings → 组件与许可 calls it when shown).
     Q_INVOKABLE void refreshComponentList();
 
+    void showFormatBadge(const engine::PlayerSnapshot& snapshot);
+
+    void maybeApplyFgAutoMultiplier();
+
+    void setFgAutoMultiplier(bool value);
+    bool fgAutoMultiplierAvailable() const;
+    bool fgAutoMultiplier() const;
+
+    void applyFgMultiplier(int multiplier);
+
+    bool doviFollow() const;
+    void setDoviFollow(bool on);
+    bool doviP7Compose() const;
+    void setDoviP7Compose(bool on);
+    bool doviFollowAverage() const;
+    void setDoviFollowAverage(bool on);
+
 signals:
     void mediaOpenRequested(); // Synchronous intent, before opening or waiting for success.
+
     void playlistRequested();
     void nodeAnchorsChanged();
     void ps5Changed();
     void ps5ControlChanged();
+    void pushKbmChanged();
+    void pushDiscordChanged();
+    void pushKbmBinding(int control, int slot, int code);
     void moonlightUiChanged();
     void imageBatchChanged();
     void audioDevicesChanged();
@@ -1577,8 +1730,12 @@ signals:
     void subtitleTextChanged();
     void preferencesChanged();
     void recordingChanged();
+    void virtualCameraChanged();
     void replayChanged();
     void pushShareFinished(bool ok, const QString& message);
+    void pushReadTextChanged();           // reading the text on the picture: its state changed
+    void pushControlChanged();            // local control was switched, its port or its token changed
+    void pushControlScene(int number);    // local control asks for scene 1..9 of Streaming mode (StudioPage.qml)
     void microphoneDevicesChanged();
     void colourLibraryChanged();
     // Emitted only when the underlying snapshot actually changed, so QML
@@ -1661,9 +1818,10 @@ private:
     QString vrrSummaryText(int level) const;
     void applyPresentation();
     void applyAspect(bool force);
-    // Live sources started from the start page: switch to 极简 first, show the
-    // connecting note, and start the engine once the page and window have settled.
-    void openAfterCinema(const QString& pending, std::function<void()> open);
+    // From Home, show the destination and connection note before opening the
+    // live source so the video viewport has time to settle.
+    void openAfterLivePage(const QString& pending, std::function<void()> open,
+                           const QString& homeTarget = QStringLiteral("min"));
     void rememberSource(const QString& kind, const QString& label);
     // Edits either mask node in the active chain; rolls back when refused.
     void updateMaskOverlay();
@@ -1677,8 +1835,27 @@ private:
     // audio endpoint). Called after load and after every accepted change.
     void applyPreference(const QString& key);
     void applyPushMix();   // PushFPS mixer preferences -> engine::setPushMix (PushStudio.cpp)
+    void pushApplyControl();                             // local control: listen or close as the preferences say (PushControl.cpp)
+    QByteArray pushControlHandle(int action, int scene);  // one request that passed every check
+    // Said once when a recording starts and will not hold what the user expects: a card scene is
+    // the picture, or the mixer has the game muted (PushStudio.cpp).
+    void pushRecordingNotices(bool sound, bool microphone, bool comparisonClip);
+    // Once a second: how wide the picture the scene's sources are drawn on is, so they fit their
+    // frames to it (engine::setPushSourceReferenceWidth; PushStudio.cpp).
+    void pushSourceReference();
     void pushFlowBudgetWatch();   // PushFlow too slow for the frame budget -> a faster tier (PushFps.cpp)
+    QString pushFgIdleText(int cause) const;   // frame generation health: what to say for a cause (PushFps.cpp)
+    QString pushHalfApprovalKey() const;       // PushFlow half precision: what a passed test holds for (PushFps.cpp)
+    void pushValidateHalfApproval();           // at start: a pass for another card, driver or version is dropped
+    // PushFPS crash notice (PushTools.cpp): the previous run's notes read at start, this run's session
+    // note kept current, and the report built from the crash handler's note.
+    void pushRememberPreviousRun();
+    void pushNoteSession();
+    void pushLoadCrashReport(const QString& markerText);
     engine::PushCanvas pushCanvas(int fit) const;   // PushFPS canvas preferences (Recording.cpp)
+    // PushFPS crop and resize of the console picture (View.cpp): left, top, right, bottom in thousandths,
+    // size in percent, x and y in thousandths of the window; {0,0,0,0,100,0,0} when it does not apply.
+    std::array<int, 7> pushCropValues() const;
     void scheduleEnhancementPrewarm();
     // Hold-to-compare key (press/release), handled for the whole application.
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -1686,6 +1863,7 @@ private:
     void refreshSubtitles(const std::wstring& media);
     void tickSubtitles();
     void tickImageBatch();
+    void tickPushReadText();
     void tickCapture();
     void tickPs5();
     void tickPs5Control(bool force = false);
@@ -1695,6 +1873,14 @@ private:
     bool captureCardLive() const;
     void tickMoonlight();
     void tickXbox();
+    void setupKbm();
+    void pushApplyKbm();
+    void tickKbm();
+    void tickDiscord();
+    void kbmSend(bool movement);
+    void refreshKbmState();
+    QString kbmWaitingText() const;
+    void kbmSayWaiting(bool fromClick);
     void tickPlaylist();
 #ifdef VEYRA_ENABLE_XBOX
     void setupXbox();
@@ -1709,6 +1895,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     QObject* nvidiaVrrProfile_ = nullptr;
+    LiveTranslation* liveTranslation_ = nullptr;
     QObject* updates_ = nullptr;
 };
 

@@ -17,6 +17,7 @@
 #include "veyra/remoteplay/Types.h"
 #include "veyra/sink/CaptureAudioSession.h"
 #include "veyra/source/IFrameSource.h"
+#include "veyra/xbox/PushStreamSize.h"
 
 struct AVFrame;
 struct ID3D12Device;
@@ -31,6 +32,8 @@ struct XboxConnectDesc {
     std::string serverId;            // the console
     std::string consoleName;         // for messages
     bool gamepad = true;             // forward the PC's controller
+    bool softwareDecode = false;    // opt-in workaround for silent hardware decode corruption
+    xbox::PushStreamSize streamSize = xbox::PushStreamSize::Auto;   // PushFPS 4.5.3: the size asked for
     std::string locale = "zh-CN";
     std::shared_ptr<ID3D12Device> decodeDevice;
     std::shared_ptr<ID3D12CommandQueue> decodeQueue;

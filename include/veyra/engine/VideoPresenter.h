@@ -3,6 +3,8 @@
 #include "veyra/gfx/PresentSink.h"
 #include <dxgi1_6.h> // DXGI_HDR_METADATA_HDR10 (custom: HDR static metadata)
 #include "veyra/pipeline/GpuPassUtils.h"
+#include "veyra/pipeline/PushAmbientPass.h"
+#include "veyra/pipeline/FramePacket.h" // custom: pipeline::DoviFrameInfo
 #include "veyra/engine/PreviewView.h"
 #include "veyra/engine/HdrOutputTuning.h"
 #include "veyra/gfx/CommandSlotRing.h"
@@ -22,6 +24,9 @@ class VideoPresenter {
 public:
     // Live recording hook; the object must outlive every present() call.
     void setCapture(PresentCapture* capture){capture_=capture;}
+    // PushFlow 2's Dual: for the next present() only, the frame recordings and streams take in place of
+    // the one shown (PresentCapture::Frame::creator). Taken by that call whether or not it presents.
+    void setNextCaptureCreator(ID3D12Resource* texture,bool generated){captureCreator_=texture;captureCreatorGenerated_=generated;}
     // Shared refresh/VRR states (the engine's); must outlive the presenter.
     void setDisplayStates(DisplayStateService* states){displayStates_=states;}
     ~VideoPresenter(){close();}
@@ -46,6 +51,12 @@ public:
     bool beginSourceInput(uint64_t stallUs=0);
     bool beginSourceProcessing();
     void sourceProcessed(pipeline::FrameIdentity);
+    // Custom: Dolby Vision level-1 brightness of the source frame that is about
+    // to be presented. The owner thread sets it after the frame leaves the
+    // graph and before present(); an invalid value means "no RPU", which keeps
+    // the follow path from changing anything.
+    void setFrameDovi(const pipeline::DoviFrameInfo& d){latestDovi_=d;}
+    const pipeline::DoviFrameInfo& frameDovi() const {return latestDovi_;}
     PresentationSettings configurePresentation(gfx::D3D12DeviceContext&,PresentationSettings,bool fg,std::wstring& status);
     bool presentationReady(){return sink_.presentationReady();}
     gfx::PresentSink::RefreshGrid refreshGrid()const{return sink_.refreshGrid();}
@@ -76,6 +87,9 @@ public:
     // A visible HDR panel can request sparse GPU statistics. No pixel readback.
     void observeHdrCoverage(bool on){probeObserved_=on;if(!on)liveCoverage_={};}
     const HdrCurveCoverage& liveCurveCoverage() const { return liveCoverage_; }
+    // PushFPS: the newest one-second summary of Present call to the vblank that showed the frame, and how
+    // the picture reaches the screen (DXGI frame statistics; see PresentSink::DisplayLatencySummary).
+    const gfx::PresentSink::DisplayLatencySummary& displayLatency() const { return lastDisplayLatency_; }
     // Test-only buffer reference for lossless HDR readback. Drains the private
     // queue; caller drains the shared queue and releases before resize/close.
     Microsoft::WRL::ComPtr<ID3D12Resource> presentedResourceForTest();
@@ -130,6 +144,7 @@ private:
     int64_t lastPresentCallHost100ns_=0;
     bool providerOwnedPresentation_=false;
     PresentCapture* capture_=nullptr;
+    ID3D12Resource* captureCreator_=nullptr;bool captureCreatorGenerated_=false;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> presentationQueue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> presentationFence_;
     HANDLE presentationEvent_=nullptr;
@@ -158,7 +173,23 @@ private:
     HdrCurveSettings probeCurve_{};
     pipeline::FrameIdentity probeIdentity_{};
     std::chrono::steady_clock::time_point probeNext_{};
+    gfx::PresentSink::DisplayLatencySummary lastDisplayLatency_{};
     HdrCurveCoverage liveCoverage_{};
+    // Custom: Dolby Vision level 1 for the frame being presented. Purely
+    // additive: the blit uses it only when the follow switch is on.
+    pipeline::DoviFrameInfo latestDovi_{};
+    // Exponential smoothing for the follow inputs. A sliding window was used here
+    // first and was wrong: halving a running sum and its integer count keeps the
+    // ratio only when the count is even, so on odd counts the average gained a
+    // fraction each time the window overflowed and drifted above every input it had
+    // seen - a peak reading of 1.11 after inputs capped at 1.0. EMA has no such
+    // accumulation and a reset path for scene cuts.
+    double avgEma_=0.0; bool avgEmaSeeded_=false;
+    double peakEma_=0.0; bool peakEmaSeeded_=false;
+    // Custom: the knee also runs through clamp() and min(user); those flatten or
+    // step, so a smoothed input can still reach the blit as a jump. The value that
+    // actually ships is smoothed here too.
+    float smoothedStartNits_=0.0f;
     bool ensureCoverageProbe(ID3D12Device*);
     void publishLiveCoverage(const HdrCurveSettings&,pipeline::FrameIdentity);
     unsigned lastBuffer_=0;bool hasPresented_=false;
@@ -172,6 +203,7 @@ private:
         pipeline::FrameIdentity identity{};
         HMONITOR monitor=nullptr;
         HdrCurveSettings displayCurve{};
+        bool ambient=false; // PushFPS ambient fill on when the frame was drawn
         bool operator==(const RetainedFrame&)const=default;
     };
     std::optional<RetainedFrame> retainedFrame_;
@@ -196,6 +228,10 @@ private:
     // VRR presentation may start or stop after it is requested or when the
     // window enters/leaves fullscreen: one forced query 3 s after that settles.
     std::optional<std::chrono::steady_clock::time_point> vrrConfirmAt_;
+    // PushFPS measurement clock (engine/PushMeasureClock.h): the raster of the output the window is on.
+    HMONITOR clockMonitor_=nullptr;unsigned clockAdapter_=0,clockSource_=0,clockMaxLine_=0;long clockMonitorTop_=0,clockOutputLines_=0;bool clockScanline_=false;
+    void drawMeasureClock(ID3D12GraphicsCommandList* list,D3D12_CPU_DESCRIPTOR_HANDLE rtv,pipeline::EnhanceGraph& graph,const PreviewView& view,const RECT& rc,float renderW,float renderH);
+    void closeMeasureClock();
     void startDisplayState();
     void applyDisplayState(const DisplayState&);
     uint32_t xessInputId_=0;
@@ -203,5 +239,7 @@ private:
     std::array<XessWork,4> xessWork_{};
     size_t xessWorkPosition_=0;
     bool refresh(ID3D12Device*);
+    // PushFPS ambient fill (engine/PushAmbient.h): the blurred copy of the frame behind the picture.
+    pipeline::PushAmbientPass ambient_;
 };
 }

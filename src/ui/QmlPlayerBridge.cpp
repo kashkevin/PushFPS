@@ -3,13 +3,15 @@
 #include <QCoreApplication>
 #include <QTimer>
 #include "veyra/pushflow/PushFlowBackend.h"
+#include "veyra/pushflow/PushFlow2.h"
 #include "veyra/engine/PushStreamOverlay.h"
+#include "LiveTranslation.h"
+#include "veyra/sink/AudioGain.h"
 #include "veyra/engine/MicrophoneCapture.h"
 #include "veyra/ui/NvidiaVrrProfileController.h"
 
 namespace veyra::ui {
-namespace {
-bool prepareStartupPreset(const engine::PresetEntry& entry, engine::ChainSession& session,
+namespace {bool prepareStartupPreset(const engine::PresetEntry& entry, engine::ChainSession& session,
                           engine::EnhancementSettings& settings, QString& error) {
     if (!session.select(entry.kind)) {
         error = QObject::tr("默认预设的编辑模式无效");
@@ -63,7 +65,9 @@ bool prepareStartupPreset(const engine::PresetEntry& entry, engine::ChainSession
 QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesystem::path dataDirectory,
                                 QObject* parent)
     : QObject(parent), impl_(std::make_unique<Impl>(engine, std::move(dataDirectory))) {
+    liveTranslation_ = new LiveTranslation(QString::fromStdWString(impl_->dataDir.wstring()), this);
     connect(this,&QmlPlayerBridge::mediaOpenRequested,this,[this]{
+        liveTranslation_->setPlayback(impl_->snapshot.sessionId, false, true);
         endExclusionMove(false);impl_->exclusionSelected=-1;beginProtectionDraw(QString{});
         emit protectionChanged();
     });
@@ -91,18 +95,24 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
     // The compute GPU decides which effects exist, so it is settled before
     // anything below samples the capabilities or restores the saved chain.
     impl_->loadPrefs();
-    impl_->engine.setCaptureAudioMonitoring(impl_->prefBool("captureAudioMonitor",true));
-    // The last volume (user 2026-11-08: it came back at 100% every launch).
-    // Mute stays per session; profiles without the key keep 100%.
-    if (impl_->prefs.contains(QStringLiteral("volume"))) {
-        bool ok = false;
-        const double saved = impl_->prefs.value(QStringLiteral("volume")).toDouble(&ok);
-        if (ok && std::isfinite(saved) && saved >= 0.0 && saved <= 1.0) {
-            impl_->engine.setVolume(float(saved), false);
-            impl_->snapshot.volume = float(saved);
-            veyra::log::info("ui-prefs", std::format("volume restored={:.3f}", saved));
-        }
+    if (impl_->prefsLoadNotice != 0) {
+        const int kind = impl_->prefsLoadNotice;
+        QTimer::singleShot(1500, this, [this, kind] {
+            emit notice(kind == 1 ? tr("设置文件被其他程序占用，本次使用默认设置，更改不会保存。请关闭同步或杀毒软件对该文件的锁定后重新打开 PushFPS")
+                      : kind == 2 ? tr("设置文件已损坏，本次使用默认设置，更改不会保存")
+                      : kind == 3 ? tr("设置文件已损坏，已恢复上一次完好的设置。损坏的文件保留在数据文件夹里")
+                                  : tr("设置文件已损坏，已改用默认设置。损坏的文件保留在数据文件夹里"), true);
+        });
     }
+    impl_->engine.setCaptureAudioMonitoring(impl_->prefBool("captureAudioMonitor",true));
+    // Keep main's established key; also read the PR's key for users of its build.
+    // Missing/invalid settings stay at unity, never an automatic boost.
+    bool volumeOk=false;
+    const auto saved=impl_->prefs.value(impl_->prefs.contains(QStringLiteral("volume"))?QStringLiteral("volume"):QStringLiteral("audioVolume")).toDouble(&volumeOk);
+    const float gain=volumeOk&&std::isfinite(saved)&&saved>=0&&saved<=sink::kMaxAudioGain?float(saved):1.0f;
+    const bool mute=impl_->prefBool("audioMuted",false);
+    impl_->engine.setVolume(gain,mute);impl_->snapshot.volume=gain;impl_->snapshot.muted=mute;
+    veyra::log::info("ui-prefs",std::format("volume restored={:.3f} muted={}",gain,mute));
     applyGameHotkeys();
     syncReplay();
     impl_->enumerateGpuAdapters();
@@ -178,15 +188,66 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
 #ifdef VEYRA_ENABLE_XBOX
     setupXbox();
 #endif
+    setupKbm();
     // Before anything opens: the renderer reads the output choice at start().
     applyPreference(QStringLiteral("language"));
     applyPreference(QStringLiteral("audioDevice"));
     applyPreference(QStringLiteral("audioForceStereo"));
     applyPreference(QStringLiteral("soundPreset"));
+    applyPreference(QStringLiteral("pushAudioTrimMs"));
+    // 4.1, once: 4.0 had the still rule on for everyone, and its switch read "on" with nothing saved. A
+    // saved "on" is therefore what trying the switch in 4.0 left behind, never a choice made knowing
+    // what the rule does: it put the older frame's pixels over parts of every generated frame while the
+    // camera moved (pipeline/PushHudStill.h). After this update it is off for everyone, said once where
+    // it was on, and from here on it is whatever is chosen.
+    if (!impl_->prefs.contains(QStringLiteral("pushHudStillReset"))) {
+        const bool was = impl_->prefBool("pushHudStill", false);
+        if (was) impl_->prefs[QStringLiteral("pushHudStill")] = false;
+        impl_->prefs[QStringLiteral("pushHudStillReset")] = was;
+        if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "still rule reset not saved");
+        veyra::log::info("push-hud", std::format("still rule, once after updating: {}", was ? "was on, now off" : "was off"));
+        if (was) QTimer::singleShot(6000, this, [this] {
+            emit notice(tr("「保持 HUD 清晰」已关闭：镜头移动时它可能让物体边缘破碎。需要时可在快速设置里重新开启"), false);
+        });
+    }
+    applyPreference(QStringLiteral("pushHudStill"));
+    applyPreference(QStringLiteral("pushCrosshairHold"));
+    applyPreference(QStringLiteral("pushSubtitleHold"));
+    // 3.2.3, once: until then a card scene muted the game by writing the mixer's own mute, and closing
+    // PushFPS on a card left it on. Every later recording, comparison clip, replay and stream was then
+    // silent while the game still played normally (field report, 19 November 2026). The card's mute is
+    // its own state now (engine/PushAudioMix.h); a mute left behind is lifted once, and said so.
+    // The game fader at its bottom is silence too and just as invisible outside Streaming mode: it
+    // goes back to 0 dB with it, so recordings and comparison clips have sound right after updating.
+    if (!impl_->prefs.contains(QStringLiteral("pushCardMuteRepaired"))) {
+        const bool muted = impl_->prefBool("mixGameMuted", false);
+        const bool floored = impl_->prefInt("mixGameDb", 0) <= -60;   // the fader's bottom (engine::kMixFloorDb)
+        const bool was = muted || floored;
+        if (muted) impl_->prefs[QStringLiteral("mixGameMuted")] = false;
+        if (floored) impl_->prefs[QStringLiteral("mixGameDb")] = 0;
+        impl_->prefs[QStringLiteral("pushCardMuteRepaired")] = was;
+        if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "card mute repair not saved");
+        veyra::log::info("push-studio", std::format("card mute repair: the mixer's game sound was {}", muted ? "muted and is back on" : floored ? "faded out and is back at 0 dB" : "on"));
+        if (was) QTimer::singleShot(5000, this, [this] {
+            emit notice(tr("已恢复录制里的游戏声音：之前的版本在用过图卡场景后可能让它一直静音（直播模式 → 音频混音器）"), false);
+        });
+    }
     applyPushMix();   // PushFPS streaming mode mixer (PushStudio.cpp)
     engine::setPushLiveCanvas(pushCanvas(0));   // PushFPS layout (Recording.cpp)
     applyPreference(QStringLiteral("nisSharpness"));
+    applyPreference(QStringLiteral("pushAmbientFill"));
+    applyPreference(QStringLiteral("pushSharpScaling"));
+    applyPreference(QStringLiteral("pushCompareSwap"));
+    applyPreference(QStringLiteral("pushMeasureClock"));
+    applyPreference(QStringLiteral("pushControl"));   // local control: listens only when it was switched on
+    applyPreference(QStringLiteral("pushShapeShadows"));   // all six fine-tune values (Preferences.cpp)
+    pushValidateHalfApproval();   // PushFlow half precision holds for one card, driver and version (PushFps.cpp)
     applyPreference(QStringLiteral("pushFlowHalf"));
+    applyPreference(QStringLiteral("pushFlowMotion"));   // PushFlow's motion size, the tier's own unless chosen
+    // PushFlow 2's experiments (pushflow/PushFlow2.h): off unless switched on; VEYRA_PUSHFLOW2_OFF
+    // (`PushFPS.exe --safe-mode`) keeps them all off for this run and changes nothing that is saved.
+    pushflow2::setEmergencyOff(GetEnvironmentVariableW(L"VEYRA_PUSHFLOW2_OFF", nullptr, 0) > 0);
+    applyPreference(QStringLiteral("pushFlow2"));
     applyPreference(QStringLiteral("magewellLowLatency"));
     const bool presetsLoaded = impl_->facade.importLegacyStores();
     const auto presetNotice = uiText(impl_->facade.error());
@@ -227,12 +288,29 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
             // every restart reloads the unavailable DLSS value again.
             impl_->savedSession = savedConfiguration;
             impl_->restoreConfiguration(configuration);
-            impl_->options = engine::PlayerOptions::from(settings,engine::runtimeOrder(impl_->activeRuntime()));
+            impl_->options = engine::PlayerOptions::from(settings,engine::runtimeOrder(impl_->activeRuntime()),&impl_->options);
             impl_->revalidate();
         } else {
             impl_->facade.setPending(previous);
             restoreError = tr("模式会话未被引擎接受，保留初始状态");
         }
+    }
+    // Custom: the Dolby Vision follow is a viewing preference rather than part of
+    // the grade, so it is stored in the shell preferences and re-applied here -
+    // after the restored session has reached the engine, so it wins over a value
+    // the session round trip never carried.
+    if (impl_->prefBool("doviFollow", false) && !settings().doviFollow) {
+        auto followed = settings();
+        followed.doviFollow = true;
+        commitHdrTuning(std::move(followed));
+    }
+    // The P7 composite is its own preference. It used to be restored inside the
+    // doviFollow branch above, so a profile without that flag could never turn it
+    // on no matter what the preferences said.
+    if (impl_->prefBool("doviP7Compose", false) && !settings().doviP7Compose) {
+        auto composed = settings();
+        composed.doviP7Compose = true;
+        commitHdrTuning(std::move(composed));
     }
     bool defaultFlowApplied = false;
     if (!restoreError.isEmpty()) {
@@ -260,7 +338,7 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
                 impl_->session = candidate;
                 impl_->restoreConfiguration(candidate.configurations[size_t(candidate.active)]);
                 impl_->revalidate();
-                impl_->options = engine::PlayerOptions::from(settings, engine::runtimeOrder(impl_->activeRuntime()));
+                impl_->options = engine::PlayerOptions::from(settings, engine::runtimeOrder(impl_->activeRuntime()),&impl_->options);
                 defaultFlowApplied = entry.flow.has_value() &&
                     (entry.contents & engine::presetContentMask(engine::PresetContent::Flow));
                 if (defaultFlowApplied) {
@@ -316,7 +394,7 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
         }
         if (!defaultFlowApplied && p.contains(QStringLiteral("contentRate"))) {
             const int rate = p.value(QStringLiteral("contentRate")).toInt();
-            if(rate>=0&&rate<=int(engine::ContentRate::Capture60To30)){
+            if(rate>=0&&rate<=int(engine::ContentRate::Capture60To30Original)){
                 const auto mode=engine::currentContentRate(static_cast<engine::ContentRate>(rate));
                 if(s.content!=mode){s.content=mode;changed=true;}
                 if(rate!=int(mode)){
@@ -410,10 +488,22 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
         if (pr.valid()) impl_->engine.requestPresentation(pr);
         impl_->aspectMode = std::clamp(impl_->prefs.value(QStringLiteral("aspect")).toInt(), 0, 6);
     }
+    pushRememberPreviousRun();   // PushFPS crash notice (bridge/PushTools.cpp): before this run overwrites anything
     // PushFPS crash guard (PushFlowBackend.h): PushFPS stopped inside PushFlow last time. Switch to
     // another method before anything connects, so the next connect does not crash again.
     if (pushflow::crashedLastTime()) {
         pushflow::clearCrashMarker();
+        // A motion size chosen apart from the tier (3.2.7) goes back to automatic as well: it is the one
+        // thing about how PushFlow starts that a user can have changed, and automatic is what ran before.
+        if (impl_->prefInt("pushFlowMotion", 0) != 0) {
+            setPreference(QStringLiteral("pushFlowMotion"), 0);
+            veyra::log::warn("pushflow", "PushFPS stopped inside PushFlow last time; the chosen motion size is back on automatic");
+        }
+        // And every PushFlow 2 experiment is switched off: whatever was on may be what stopped it.
+        if (pushflow2::parse(impl_->prefs.value(QStringLiteral("pushFlow2")).toString().toStdString()).flags.bits != 0) {
+            setPreference(QStringLiteral("pushFlow2"), QString::fromStdString(pushflow2::serialize({})));
+            veyra::log::warn("pushflow", "PushFPS stopped inside PushFlow last time; the PushFlow 2 experiments are switched off");
+        }
         if (settings().frameGenerationBackend == engine::FrameGenerationBackend::PushFlow) {
             const auto caps = effectCapabilities();
             QString chosen;
@@ -469,6 +559,7 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
         if(wasSession!=impl_->snapshot.sessionId||oldSourceAspect!=sourceAspect())emit compareChanged();
         // Live recording state: the recorder owns the files, this side shows them.
         {
+            pollVirtualCamera();
             const auto live=impl_->engine.recordingSnapshot();
             QVariantMap state;
             state["active"]=live.active;
@@ -477,7 +568,7 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
             state["path"]=QString::fromStdWString(live.path);
             state["error"]=live.error.empty()?QString():uiText(live.error);
             state["note"]=live.note.empty()?QString():uiText(live.note);
-            state["encoder"]=QString::fromStdWString(live.encoder);
+            state["encoder"]=uiText(live.encoder);
             state["frames"]=QVariant::fromValue(qulonglong(live.frames));
             state["dropped"]=QVariant::fromValue(qulonglong(live.dropped));
             state["seconds"]=live.seconds;
@@ -485,10 +576,30 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
             state["audio"]=live.audio;
             // PushFPS: counts finished files, so the interface can offer to edit the newest one.
             state["saved"]=QVariant::fromValue(qulonglong(live.saved));
+            // PushFPS: the file that count is about. While a recording in parts goes on, "path" is the part
+            // being written and this is the part that was just finished.
+            state["savedPath"]=QString::fromStdWString(live.savedPath);
+            // PushFPS clip markers: how many this file has (the file being written, or the one just finished).
+            state["markers"]=int(impl_->markerBook.count(QString::fromStdWString(live.path).toStdString()));
             state["microphone"]=live.microphone;
             // PushFPS comparison clip: generated frames in it (0: both halves show the same).
             state["compare"]=live.compare;
             state["generatedFrames"]=QVariant::fromValue(qulonglong(live.generatedFrames));
+            // PushFPS vertical copy (Recording.cpp): a second file beside the recording. It never outlives
+            // the recording (a recording that ended by itself takes its copy with it), and its end or its
+            // failure is said once, by its file's name only.
+            {
+                const auto copy=impl_->engine.secondRecordingSnapshot();
+                if(copy.active&&!live.active)impl_->engine.stopSecondRecording();
+                state["vertical"]=copy.active&&live.active;
+                if(copy.saved!=impl_->verticalSaved){
+                    impl_->verticalSaved=copy.saved;
+                    emit notice(tr("竖屏副本已保存：%1").arg(QFileInfo(QString::fromStdWString(copy.path)).fileName()),false);
+                }
+                const std::wstring problem=copy.failed?copy.error:std::wstring();
+                if(!problem.empty()&&problem!=impl_->verticalError)emit notice(tr("竖屏副本：%1").arg(uiText(problem)),true);
+                impl_->verticalError=problem;
+            }
             if(state!=impl_->recordingState){
                 const auto previous=impl_->recordingState;
                 impl_->recordingState=state;
@@ -500,8 +611,9 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
                     impl_->recordingSaved=live.saved;
                     if(live.compare&&live.generatedFrames==0)
                         emit notice(tr("对比片段里没有生成的帧，左右两边相同。请确认补帧正在运行"),true);
-                    emit notice(note.isEmpty()?tr("录制已保存：%1").arg(state.value("path").toString())
-                                              :tr("录制已保存：%1（%2）").arg(state.value("path").toString(),note),false);
+                    const QString savedFile=live.savedPath.empty()?state.value("path").toString():state.value("savedPath").toString();
+                    emit notice(note.isEmpty()?tr("录制已保存：%1").arg(savedFile)
+                                              :tr("录制已保存：%1（%2）").arg(savedFile,note),false);
                 }else if(live.active&&!note.isEmpty()&&note!=previous.value("note").toString())emit notice(note,false);
             }
         }
@@ -530,10 +642,13 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
         updateMaskOverlay();
         tickSubtitles();
         tickImageBatch();
+        tickPushReadText();
         tickCapture();
         tickPs5();
         tickMoonlight();
         tickXbox();
+        tickKbm();
+        tickDiscord();
         // Geometry uses the source DAR and the same transform as mouse/compare.
         if (impl_->snapshot.running && impl_->videoWindow) {
             const bool fresh = impl_->aspectSession != impl_->snapshot.sessionId;
@@ -590,6 +705,14 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
                     s.sessionId, int(s.transport), s.running, s.image, s.failed,
                     impl_->openingSource, impl_->publishedRevision));
             impl_->power.update(s.running && !s.failed && !s.image && s.transport == engine::TransportState::Playing);
+            // Custom (format badge): announce the source format once per session,
+            // when the picture actually starts. `frames > 0` matters: the transport
+            // flips to Playing when the source opens, which is before the first
+            // frame carried its dynamic metadata, so announcing there would say
+            // "SDR" for an HDR Vivid or HDR10+ stream.
+            if (s.transport == engine::TransportState::Playing && !s.image && !s.failed &&
+                s.frames > 0 && impl_->formatBadgeSession != s.sessionId)
+                showFormatBadge(s);
             if (had && !wasFailed && s.failed && !s.capture && !s.remotePlay &&
                 impl_->prefString("decode") == QLatin1String("hardware"))
                 emit notice(tr("已设为“强制硬解”，这个文件无法用硬件解码打开；可在 设置 → 播放 改回“自动”"), true);
@@ -640,6 +763,8 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
                     impl_->netLossNoticeAt = now;
                 }
             }
+            // 「自动」倍率：每个会话进入播放后决定一次（见 applyFgAutoMultiplier）。
+            maybeApplyFgAutoMultiplier();
             emit snapshotChanged();
         }
         // The reconnect waits for the failed session's teardown (the GPU reset can hold it for
@@ -772,6 +897,7 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
             ? QString::fromUtf16(reinterpret_cast<const char16_t*>(raw.constData()), raw.size() / 2) : QString::fromUtf8(raw);
         const QStringList lines = text.split(QLatin1Char('\n'));
         const QString kind = lines.value(0), modules = lines.value(1);
+        pushLoadCrashReport(text);   // PushFPS: every crash is said, with a summary to copy (bridge/PushTools.cpp)
         QString advice = injectionAdvice(kind + QLatin1Char(',') + modules);
         veyra::log::info("overlay-hooks", std::format("previous run: {} injected={}", kind.toStdString(), modules.toStdString()));
         if (advice.isEmpty()) return;
@@ -783,8 +909,11 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
     // Unsupported saved FG choices were repaired together with both modes
     // above, using actual provider availability rather than a brand alone.
 }
+QObject* QmlPlayerBridge::liveTranslation() const { return liveTranslation_; }
 
 QmlPlayerBridge::~QmlPlayerBridge() {
+    // Before anything is torn down: this reads the playback position.
+    // The overlay is a child window: it has to go before the video window does.
     flushHdrMemory();
     if (qApp) qApp->removeEventFilter(this);
     if (qApp) qApp->removeNativeEventFilter(&impl_->displayChangeFilter);
