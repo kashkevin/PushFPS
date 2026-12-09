@@ -1,0 +1,141 @@
+# Package 22 (Held-Frame Smoothing): takes the PushFPS package that build-windows made from this same
+# commit, puts it beside the Package 22 install files (packaging/package-22) and the side-by-side test kit
+# (packaging/ab-kit), runs install / start / uninstall as a user would with Windows PowerShell 5.1 (with
+# stand-ins for Package 20's and Package 21's folders that must survive untouched; Package 21's settings must
+# arrive as a copy), and uploads the package.
+# It builds nothing. It runs on a machine without a graphics card: nothing here says anything about
+# smoothness, delay or picture quality on a real PC.
+name: package-22
+
+on:
+  push:
+    branches: ['p22/package']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Take the build of this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY; $sha = $env:GITHUB_SHA
+          $runs = (gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=50" | ConvertFrom-Json).workflow_runs
+          $build = @($runs | Where-Object { $_.path -like '*build-windows.yml' -and $_.conclusion -eq 'success' } | Sort-Object run_number -Descending | Select-Object -First 1)
+          if ($build.Count -eq 0) {
+            # A commit that only changes the package's own files (install scripts, test kit, this workflow) uses its
+            # parent's build: the program's source must be identical, which is checked here.
+            $parent = (git rev-parse HEAD~1).Trim()
+            git diff --quiet HEAD~1 HEAD -- . ':(exclude)packaging/package-22' ':(exclude)packaging/ab-kit' ':(exclude).github/workflows/package-22.yml'
+            if ($LASTEXITCODE -ne 0) { throw "no build for $sha, and it differs from its parent outside the package's own files" }
+            $runs = (gh api "repos/$repo/actions/runs?head_sha=$parent&per_page=50" | ConvertFrom-Json).workflow_runs
+            $build = @($runs | Where-Object { $_.path -like '*build-windows.yml' -and $_.conclusion -eq 'success' } | Sort-Object run_number -Descending | Select-Object -First 1)
+            if ($build.Count -eq 0) { throw "no successful build-windows run for commit $sha or its parent $parent" }
+            Write-Host "Using the build of the parent commit $parent (only the package's own files differ)."
+            $sha = $parent
+          }
+          $build = $build[0]
+          $arts = (gh api "repos/$repo/actions/runs/$($build.id)/artifacts" | ConvertFrom-Json).artifacts
+          $art = @($arts | Where-Object { $_.name -like 'PushFPS-*' -and $_.name -notlike '*OBS*' } | Select-Object -First 1)
+          if ($art.Count -eq 0) { throw "run $($build.id) has no PushFPS package" }
+          New-Item -ItemType Directory -Force D:\p22\dl, D:\p22\art | Out-Null
+          gh api "repos/$repo/actions/artifacts/$($art[0].id)/zip" > D:\p22\dl\artifact.zip
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          Expand-Archive D:\p22\dl\artifact.zip -DestinationPath D:\p22\art
+          $zip = @(Get-ChildItem D:\p22\art -Recurse -Filter 'PushFPS-*-win64.zip' | Select-Object -First 1)
+          if ($zip.Count -eq 0) { throw 'no PushFPS-*-win64.zip in the artifact' }
+          $root = 'D:\p22\out\Package-22-Held-Frame-Smoothing'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Expand-Archive $zip[0].FullName -DestinationPath (Join-Path $root 'app')
+          if (-not (Test-Path (Join-Path $root 'app\Install-PushFPS.ps1'))) { throw 'the PushFPS package has no Install-PushFPS.ps1' }
+          Copy-Item packaging\package-22\* $root
+          New-Item -ItemType Directory -Force (Join-Path $root 'test-kit') | Out-Null
+          Copy-Item packaging\ab-kit\* (Join-Path $root 'test-kit')
+          $version = $art[0].name -replace '^PushFPS-', ''
+          @("package: Package 22 (Held-Frame Smoothing)",
+            "version: $version",
+            "program built from commit: $sha",
+            "package files from commit: $env:GITHUB_SHA",
+            "build: build-windows run $($build.run_number) (id $($build.id))",
+            "app-zip: $($zip[0].Name)",
+            "app-zip-sha256: $((Get-FileHash $zip[0].FullName -Algorithm SHA256).Hash.ToLower())",
+            "base: official PushFPS 4.7.1 (Package 21) with the held-frame change: ContentDedup.h, LivePairLatency.h, EngineController.cpp, PushPairPhaseTests.cpp changed, SlipstreamHitch.h and SlipstreamHitchCases.h added") | Set-Content (Join-Path $root 'BUILD.txt') -Encoding ASCII
+          Get-Content (Join-Path $root 'BUILD.txt')
+          "P22_VERSION=$version" | Add-Content $env:GITHUB_ENV
+          "P22_BUILD=$($build.run_number)" | Add-Content $env:GITHUB_ENV
+
+      - name: Install, start and uninstall as a user would (Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          $root = 'D:\p22\out\Package-22-Held-Frame-Smoothing'
+          $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+          # A stand-in for Package 20's folder: it must be exactly the same afterwards.
+          $p20 = Join-Path $programs 'PushFPS-slipstream-exp'
+          New-Item -ItemType Directory -Force (Join-Path $p20 'runtime_local') | Out-Null
+          'stand-in exe' | Set-Content (Join-Path $p20 'PushFPS.exe')
+          'stand-in settings' | Set-Content (Join-Path $p20 'runtime_local\settings.txt')
+          function Fingerprint($d) { (Get-ChildItem $d -Recurse -File | Sort-Object FullName | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash) $($_.LastWriteTimeUtc.Ticks)" }) -join "`n" }
+          $before = Fingerprint $p20
+          # A stand-in for Package 21's folder with settings: unchanged afterwards, its settings copied.
+          $p21 = Join-Path $programs 'PushFPS-slipstream-p21'
+          New-Item -ItemType Directory -Force (Join-Path $p21 'runtime_local\user-data-2.0.0\driver-profiles') | Out-Null
+          'stand-in exe' | Set-Content (Join-Path $p21 'PushFPS.exe')
+          'stand-in marker' | Set-Content (Join-Path $p21 'runtime_local\user-data-2.0.0\p21-marker.txt')
+          'stand-in profile' | Set-Content (Join-Path $p21 'runtime_local\user-data-2.0.0\driver-profiles\vrr-test.json')
+          $before21 = Fingerprint $p21
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'Install-Package-22.ps1') -Yes -Gpu NVIDIA
+          if ($LASTEXITCODE -ne 0) { throw "install failed ($LASTEXITCODE)" }
+          $dir = Join-Path $programs 'PushFPS-slipstream-p22'
+          $exe = Join-Path $dir 'PushFPS.exe'
+          if (-not (Test-Path $exe)) { throw 'no PushFPS.exe in the Package 22 folder' }
+          $first = (Get-Content (Join-Path $dir 'PushFPS-VERSION.txt') -TotalCount 1)
+          if ($first -ne 'PushFPS 999.0.0') { throw "version record starts with '$first'" }
+          Get-Content (Join-Path $dir 'PushFPS-VERSION.txt') | Write-Host
+          Get-Content (Join-Path $dir 'Package-22-INSTALL.txt') | Write-Host
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'PushFPS Package 22.lnk'))) { throw 'no desktop shortcut' }
+          if ((Fingerprint $p20) -ne $before) { throw 'the stand-in for Package 20 changed during the install' }
+          if ((Fingerprint $p21) -ne $before21) { throw 'the stand-in for Package 21 changed during the install' }
+          if (-not (Test-Path (Join-Path $dir 'runtime_local\user-data-2.0.0\p21-marker.txt'))) { throw 'the settings of Package 21 were not copied' }
+          if (Test-Path (Join-Path $dir 'runtime_local\user-data-2.0.0\driver-profiles\vrr-test.json')) { throw 'the driver profiles were copied' }
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'PushFPS Package 22 (official timing).lnk'))) { throw 'no shortcut for the official timing' }
+          $official = Get-Content (Join-Path $dir 'Start-Official-Timing.cmd') -Raw
+          if ($official -notmatch 'VEYRA_TEST_SLIPSTREAM_HITCH_OFF=1') { throw 'the official-timing start file does not set the switch' }
+          # Start it: it must come up, write its log in its own folder, show no QML error and not offer an update.
+          $p = Start-Process $exe -PassThru -ArgumentList @('--exit-after', '20000')
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw 'Package 22 did not exit by itself' }
+          $logs = @(Get-ChildItem (Join-Path $dir 'logs') -Filter '*.log' -ErrorAction SilentlyContinue)
+          if ($logs.Count -eq 0) { throw 'no log in the Package 22 folder' }
+          $text = ($logs | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+          $qml = @(($text -split "`n") | Where-Object { $_ -match '\[ERROR\] \[qml\]' })
+          $qml | Select-Object -First 10 | Write-Host
+          if ($qml.Count -gt 0) { throw "$($qml.Count) QML errors at start" }
+          ($text -split "`n") | Where-Object { $_ -match '\[update-check\]' } | Select-Object -First 5 | Write-Host
+          if ((Fingerprint $p20) -ne $before) { throw 'the stand-in for Package 20 changed while Package 22 ran' }
+          # The test kit's own checks, from the package.
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'test-kit\AB.ps1') -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw 'the test kit self-test failed' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'Install-Package-22.ps1') -Uninstall -Yes
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed ($LASTEXITCODE)" }
+          if (Test-Path $dir) { throw 'the Package 22 folder is still there after uninstall' }
+          if ((Fingerprint $p20) -ne $before) { throw 'the stand-in for Package 20 changed during the uninstall' }
+          if ((Fingerprint $p21) -ne $before21) { throw 'the stand-in for Package 21 changed while Package 22 was installed, run or removed' }
+          foreach ($l in @('PushFPS Package 22.lnk', 'PushFPS Package 22 (official timing).lnk')) { if (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) $l)) { throw "the shortcut $l is still there after uninstall" } }
+          Write-Host 'PACKAGE 22 VERIFY OK'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Package-22-Held-Frame-Smoothing-${{ env.P22_VERSION }}
+          path: D:\p22\out
+          if-no-files-found: error
+          retention-days: 90

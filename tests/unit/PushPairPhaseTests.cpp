@@ -2,6 +2,7 @@
 // through a gap in readings instead of going back to the whole legacy delay. Pure; also builds with g++.
 #include "veyra/engine/LivePairLatency.h"
 #include "veyra/engine/FgRecoveryBudget.h"
+#include "SlipstreamHitchCases.h"
 #include <algorithm>
 #include <cmath>
 #include <optional>
@@ -151,6 +152,8 @@ int main() {
         CHECK(run(false) >= 20);   // the old reading: about a second of pairs held higher
         CHECK(run(true) == 0);
     }
+    // Slipstream: a held picture on a capture that samples once a picture (SlipstreamHitchCases.h).
+    slipstream_hitch_cases::cases(failures);
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
     std::printf("pair phase tests passed\n");
     return 0;

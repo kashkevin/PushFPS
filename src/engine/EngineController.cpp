@@ -29,6 +29,7 @@
 #include "veyra/engine/RealtimePreviewScheduling.h"
 #include "veyra/engine/CaptureHalfRate.h"
 #include "veyra/engine/ContentDedup.h"
+#include "veyra/engine/SlipstreamHitch.h"
 #include "veyra/engine/CapturePreviewClock.h"
 #include "veyra/engine/DisplayFgBudget.h"
 #include "veyra/engine/PushAdaptiveFg.h"
@@ -1255,6 +1256,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
             // VEYRA_TEST_CONTENT_DEDUP_LEGACY=1 restores the report-only content modes
             // for A/B runs.
             ContentDedup contentDedup;uint64_t dedupRevision=0;
+            // Slipstream (SlipstreamHitch.h): a capture that samples a game once a picture (4K30 NV12 of a 30 fps
+            // game). A picture the game held keeps its sample time, and the pair across the hold is shown whole
+            // on a reserve of delay that is only kept while holds happen. VEYRA_TEST_SLIPSTREAM_HITCH_OFF=1
+            // restores the official rule for A/B.
+            static const bool slipstreamHitch=GetEnvironmentVariableW(L"VEYRA_TEST_SLIPSTREAM_HITCH_OFF",nullptr,0)==0;
+            contentDedup.setSampleTimesWhenNotOversampled(slipstreamHitch);
+            SlipstreamHitchReserve hitchReserve;uint64_t hitchLogged=0;bool hitchSaid=false;
             // PushFPS Frame Pacing Repair (PushPacingRepair.h): even times for the kept frames
             // of a locked game whose frames the console shows unevenly.
             PushPacingRepair pacingRepair;int64_t pacingLastPts=0;bool pacingHaveLast=false;int64_t nextPacingLog=0;
@@ -1559,7 +1567,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 {std::lock_guard lock(mutex_);snapshot_.presentationEffective=presentationEffective;snapshot_.presentationRevision=revision;snapshot_.presentationStatus=message;snapshot_.presentationProviderOwned=presenter.providerOwnedPresentation();}
                 veyra::log::info("pacing",std::format("revision={} requested={}/{}/{} effective={}/{}/{} displayQueuePaced={} variableRefresh={} vrrLevel={} vrrSync={}",revision,requested.enabled,unsigned(requested.mode),unsigned(requested.display),presentationEffective.enabled,unsigned(presentationEffective.mode),unsigned(presentationEffective.display),presentationPaced,requested.variableRefresh,gfx::vrrLevel(presenter.displayVrr()),presenter.vrrSync()));
             };
-            auto drainLivePresentation=[&]{cadence.reset();if(liveScheduler){++presentationDrains;liveScheduler->cancel();pollCompletions();pendingCompletions.clear();}pairLatency.reset();pairSteadyInterval.reset();deadlineMargin.reset();fgRejectionHold.reset();};
+            auto drainLivePresentation=[&]{cadence.reset();if(liveScheduler){++presentationDrains;liveScheduler->cancel();pollCompletions();pendingCompletions.clear();}pairLatency.reset();pairSteadyInterval.reset();deadlineMargin.reset();fgRejectionHold.reset();hitchReserve.reset();};
             const bool preciseDeadlines=GetEnvironmentVariableW(L"VEYRA_TEST_LEGACY_DEADLINE_WAIT",nullptr,0)==0;
             // A ready frame whose deadline has come goes out before the completion
             // poll: the poll collects GPU timings and FG budget samples, and a frame
@@ -2755,7 +2763,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     nextFgAdmissionLog=now+10000000;if(!admitted)nextFgRejectionLog=now+10000000;
                     veyra::log::info("live-fg-admission",std::format("timeline={} revision={} source={} multiplier={} requestedMultiplier={} admitted={} admittedPairs={} rejectedPairs={} remainingDeadlineMs={:.3f} firstDeadlineMs={:.3f} queuedGpuMs={:.3f} predictedMs={:.3f} elapsedMs={:.3f} blitGpuP95Ms={:.3f} presentCpuP95Ms={:.3f} warmingHistory={} (CPU Present is backpressure, not added GPU cost; firstDeadlineMs=-1 when unused)",timeline,batch.identity.settingsRevision,batch.identity.sourceFrameId,previewFgMultiplier,options.fgMultiplier,admitted,fgAdmittedPairs,fgRejectedPairs,double(deadline-now)/10000,firstDeadline?double(firstDeadline-now)/10000:-1,queuedMs,fgBudget.predicted(now,warmingHistory).value_or(-1),elapsed,blit,livePresent.p95(),warmingHistory));
                 };
-                if(fgBudgetRevision!=options.settings.revision||hardFrameReset){fgBudget.reset();vfgOverload.reset();vfgCostSettling.reset();vfgChosenFgMs=vfgFastFgMs=0;liveArrival.reset();pairLatency.reset();pairSteadyInterval.reset();deadlineMargin.reset();fgRejectionHold.reset();fgBudgetRevision=options.settings.revision;displayFgGate.reset();}
+                if(fgBudgetRevision!=options.settings.revision||hardFrameReset){fgBudget.reset();vfgOverload.reset();vfgCostSettling.reset();vfgChosenFgMs=vfgFastFgMs=0;liveArrival.reset();pairLatency.reset();pairSteadyInterval.reset();deadlineMargin.reset();fgRejectionHold.reset();hitchReserve.reset();fgBudgetRevision=options.settings.revision;displayFgGate.reset();}
                 previewFgMultiplier=options.fgMultiplier;
                 // An output cap used to only drop candidates at present time, so
                 // the GPU still generated frames that were thrown away: at 6X on
@@ -2870,6 +2878,16 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 const auto phaseLimit=legacyPairDelay+phaseAllowance;
                 auto pairDelay=predictPair?processingAllowance+pairExtra:marginPair?
                     pairLatency.select(host100ns(),legacyPairDelay,liveInterval,previewFgMultiplier,phaseAllowance)+pairExtra:legacyPairDelay;
+                // Slipstream: the reserve for pairs across a held picture (SlipstreamHitch.h), on deduplicated
+                // capture only. It comes down by the step the learned phase comes down by.
+                const bool hitchPairs=slipstreamHitch&&marginPair&&!predictPair&&dedupActive;
+                int64_t hitchCarried=0;
+                if(!hitchPairs)hitchReserve.reset();
+                else{
+                    hitchCarried=rereadCached?hitchReserve.value():
+                        hitchReserve.advance(host100ns(),std::min<int64_t>(5000,pairPhaseInterval/std::max(1u,previewFgMultiplier)/8));
+                    pairDelay+=hitchCarried;
+                }
                 std::optional<int64_t> pairPresentAnchor;
                 const auto presentAnchorFor=[&](int64_t source){
                     if(!pairPresentAnchor){
@@ -2915,7 +2933,15 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         // not kept as the phase of the pairs after it (LivePairLatency::spacingExcess).
                         const auto spacingExcess=pairPhaseSharedSpacing?0:LivePairLatency::spacingExcess(a,batch.b100ns,lastGenerated,pairPhaseInterval);
                         if(adjustPhase){
-                            pairDelay=std::min(pairLatency.enforceAdmissionFloor(neededPhase-spacingExcess,phaseLimit)+spacingExcess,phaseLimit)+pairExtra;
+                            const auto phaseFloor=pairLatency.enforceAdmissionFloor(neededPhase-spacingExcess,phaseLimit);
+                            if(hitchPairs){
+                                // Slipstream: what the pair's FIRST generated frame needs beyond a normal pair's goes
+                                // to the reserve, so the whole pair is shown and the pairs after it keep its place.
+                                const auto firstGenerated=pipeline::FrameBatch::interpolate(a,batch.b100ns,1,previewFgMultiplier);
+                                const auto ownExcess=pairPhaseSharedSpacing?0:LivePairLatency::spacingExcess(a,batch.b100ns,firstGenerated,pairPhaseInterval);
+                                hitchCarried=hitchReserve.hitch(now,ownExcess,pairPhaseInterval);
+                                pairDelay=std::min(phaseFloor,phaseLimit)+pairExtra+hitchCarried;
+                            }else pairDelay=std::min(phaseFloor+spacingExcess,phaseLimit)+pairExtra;
                             liveTimeline.resetPair(batch.identity.epoch,batch.b100ns,liveInputReady,pairDelay);
                         }
                         const auto deadline=liveTimeline.deadline(lastGenerated);
@@ -3226,6 +3252,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         const bool smoothedCapacity=smoothTransportAnchor||smoothContentAnchor;
                         if(smoothedCapacity&&host100ns()>=nextLiveAnchorLog){
                             nextLiveAnchorLog=host100ns()+10000000;
+                            if(!hitchSaid||hitchReserve.hitches()!=hitchLogged||hitchReserve.value()>0){
+                                hitchSaid=true;hitchLogged=hitchReserve.hitches();
+                                veyra::log::info("slipstream-hitch",std::format("revision={} rule={} active={} holds={} raised={} reserveMs={:.2f} pairDelayMs={:.2f} (a capture that samples the game once a picture: pairs across a held picture, times the reserve was raised for one, the delay kept for them now; rule=false is VEYRA_TEST_SLIPSTREAM_HITCH_OFF)",options.settings.revision,slipstreamHitch,hitchPairs,hitchReserve.hitches(),hitchReserve.raised(),double(hitchReserve.value())/10000,double(pairDelay)/10000));
+                            }
                             veyra::log::info("live-anchor",std::format("revision={} contentClock={} callbackJitterMs={:.3f} clockDriftPpm={:.0f} snaps={} callbackMinusAnchorMs={:.3f} phaseMs={:.3f} deadlineExtraMs={:.3f} fgPhaseAllowanceMs={:.3f} fgHeld={} capacityWaitMs={:.2f} (presentation anchor: source or deduplicated content PTS on the tracked capture clock; fgHeld: real frame shown when ready, phase unused; capacity wait applies under explicit VSync)",options.settings.revision,smoothContentAnchor,liveArrival.jitterMs(),liveArrival.driftPpm(smoothContentAnchor?transportInterval:liveInterval),liveArrival.snaps(),double(liveInputReady-presentAnchor)/10000,double(pairDelay)/10000,double(pairExtra)/10000,double(fgPhaseAllowance)/10000,fgHeld,liveSmoothedCapacityWaitMs(double(liveInterval)/10000/std::max(1u,previewFgMultiplier),fixedCapacityWait?0:liveArrival.jitterMs())));
                         }
                     }

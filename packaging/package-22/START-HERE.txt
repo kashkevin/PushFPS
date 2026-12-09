@@ -1,0 +1,56 @@
+PACKAGE 22: HELD-FRAME SMOOTHING
+================================
+
+What it is
+  Official PushFPS 4.7.1 (Package 21) with one change: what happens when the game holds a picture
+  longer than usual (it drops under 30) while the capture card hands over 30 frames a second.
+  Nothing else is different. Your capture format stays 3840x2160 at 30, uncompressed NV12.
+
+Status: built and checked by automatic tests on a machine without a graphics card.
+NOT yet seen on a real PC. Whether it looks smoother is for you to say.
+
+Install
+  1. Double-click Install-Package-22.cmd. It goes into its own folder (PushFPS-slipstream-p22).
+     Package 21 and Package 20 are not touched. Package 21's settings are copied once.
+  2. Close Package 21 before you start Package 22 (only one program can use the capture card).
+
+Settings for the test (in Package 22)
+  - Remove duplicate frames: Automatic      (the change only works with this ON)
+  - Frame Pacing Repair: off
+  - Game FPS 30, target 90, 3X, NVIDIA frame generation as before
+  - Full screen
+
+What the change does
+  Official 4.7.1, with duplicate removal on, at every held picture:
+    the screen stood still three times in a row (about 40, 30 and 30 ms) with jumps in between,
+    two generated frames were thrown away, and the delay stood about 30 ms higher for 3 seconds.
+    (Your logs of 7 and 8 December show the two thrown-away frames and the higher delay at every
+    held picture. The three stand-stills come from a model of the engine that reproduces those
+    numbers, not from a camera.)
+  Package 22:
+    First held picture: one wait of about 44 ms for the late picture (it cannot be shown before
+    the PS5 sends it), then motion continues without a jump and nothing is thrown away.
+    Further held pictures in the next 10 seconds: no wait at all. Their frames are shown at twice
+    the usual spacing (22 ms instead of 11) and motion stays continuous.
+
+The cost, plainly
+  While the game is dropping frames, the picture is shown about 22 ms later than usual (the delay
+  readout will show roughly 55 instead of 33). Ten seconds after the last held picture this goes
+  away again by itself over about 1.5 seconds. Smooth play at a steady 30 carries none of it.
+
+What it cannot do
+  - The first held picture of a burst still shows one short wait.
+  - A 30 FPS capture cannot tell a 50 ms hold from a 67 ms hold, and it does not see a 50 ms hold
+    that falls between two captured frames. Those stay as they are.
+  - The freezes on every quarter hour come from outside PushFPS and are not changed by this.
+
+Comparing
+  The shortcut "PushFPS Package 22 (official timing)" starts the same program with the official
+  4.7.1 behaviour. Same settings, same build: only the held-picture handling differs.
+  Drive with speed changes for a few minutes with each and say which looks better.
+
+Remove
+  Uninstall-Package-22.cmd removes only Package 22 and its two shortcuts.
+
+The log (logs\pushfps-qml.log in the Package 22 folder) has lines tagged [slipstream-hitch]:
+  holds = held pictures handled, reserveMs = the extra delay kept right now.

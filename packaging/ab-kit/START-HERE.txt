@@ -28,6 +28,12 @@ ANY TIME (10 seconds, separate from the test)   double-click Check-Scheduled-Tas
   hour. It changes nothing. It asks for administrator rights because Windows hides some tasks from
   normal users. Then tell Claude: "the task check is done".
 
+QUICK CHECK (3 minutes, no setup)   double-click Quick-Measure.cmd while PushFPS is playing
+  It measures the PushFPS that is running right now for 2 minutes, exactly as you have it set up:
+  nothing is closed, installed or changed (it only downloads Intel PresentMon, 1 MB, the first
+  time). Use it to see what really reaches the screen. Then tell Claude: "the quick measurement
+  is done".
+
 STEP 1   double-click 1-Setup.cmd   (once, about 5 minutes)
   It downloads official PushFPS 3.2.0 (94 MB) and 4.7.1 (139 MB) from github.com/DosukaSOL/PushFPS
   and Intel PresentMon 2.6.0 (1 MB) from github.com/GameTechDev/PresentMon, checks each file against

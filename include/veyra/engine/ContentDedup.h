@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include "veyra/engine/SlipstreamHitch.h"
 
 namespace veyra::engine {
 // Repeated-picture removal and content cadence for live sources (2026-10-11,
@@ -54,6 +55,9 @@ public:
         timeCount_ = 0; timeHead_ = 0; period_ = 0; misses_ = 0;
         rateCount_ = rateHead_ = 0; observedPeriod_ = 0;ratePictures_=rateLastPicture_=rateLastSequence_=0;
     }
+    // Slipstream (SlipstreamHitch.h): on a transport that does not oversample the content, a kept picture
+    // keeps its sample time. Off unless the engine turns it on, so every other caller is as before.
+    void setSampleTimesWhenNotOversampled(bool on) { sampleTimes_ = on; }
     // picture: picture number of the sample, or nullptr (no CPU picture: keep everything).
     // hintPeriod: expected content period of the selected content rate, 0 = unknown.
     // captureSequence is supplied only with all-callback PictureReference ids:
@@ -144,7 +148,12 @@ private:
             }
             // The picture changed after the previous sample and by this one.
             const int64_t lo = std::max(lastKeptSample_, previous), hi = pts;
-            if (period_ > 0) {
+            if (sampleTimes_ && slipstreamNotOversampled(transport, hint)) {
+                // Slipstream: one sample a picture, so a picture that comes late was held by the source and
+                // is not an on-time picture sampled late. It keeps its sample time (content = pts).
+                if (period_ > 0) { if (std::llabs(pts - (lastContent_ + period_)) <= transport / 2) ++stats_.regular; else ++stats_.irregular; }
+                misses_ = 0;
+            } else if (period_ > 0) {
                 const int64_t predicted = lastContent_ + period_, tolerance = transport / 2;
                 if (predicted >= lo - tolerance && predicted <= hi + tolerance) {
                     content = std::clamp(predicted, lo + 1, hi); misses_ = 0; ++stats_.regular;
@@ -201,6 +210,7 @@ private:
     unsigned timeCount_ = 0, timeHead_ = 0, misses_ = 0;
     unsigned rateCount_ = 0, rateHead_ = 0;
     bool haveKept_ = false, haveContent_ = false, skipSpan_ = false, holding_ = false;
+    bool sampleTimes_ = false;
     int64_t prevSample_ = 0, lastKeptSample_ = 0, lastContent_ = 0, period_ = 0, holdDue_ = 0;
     int64_t observedPeriod_ = 0;
     Stats stats_;

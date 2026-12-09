@@ -13,6 +13,7 @@
     AB.ps1 -Setup [-Yes] [-Gpu Auto|NVIDIA|AMD]   download and install official 3.2.0 and 4.7.1 in their own
                                                   folders, and PresentMon into this kit's tools folder
     AB.ps1 -Run                 the test (asks for administrator rights once: PresentMon needs them)
+    AB.ps1 -Quick               two minutes of whatever PushFPS is playing right now, nothing closed or changed
     AB.ps1 -Report [-SessionDir <folder>]   the summary table again
     AB.ps1 -Remove              remove the two official copies
     AB.ps1 -SelfTest            checks of this script's own maths (build machine)
@@ -31,6 +32,7 @@ param(
     [switch]$Remove,
     [switch]$SelfTest,
     [switch]$Probe,
+    [switch]$Quick,
     [switch]$Yes,
     [ValidateSet('Auto', 'NVIDIA', 'AMD')]
     [string]$Gpu = 'Auto',
@@ -406,7 +408,7 @@ function Get-LatestSession {
 function Write-Report([string]$Session) {
     $runsFile = Join-Path $Session 'runs.csv'
     if (-not (Test-Path $runsFile)) { throw "No runs in $Session" }
-    $names = @{ P20 = 'Package 20'; P21 = 'Package 21'; U320 = 'Official 3.2.0'; U471 = 'Official 4.7.1' }
+    $names = @{ P20 = 'Package 20'; P21 = 'Package 21'; U320 = 'Official 3.2.0'; U471 = 'Official 4.7.1'; OTHER = 'Another PushFPS' }
     $lines = New-Object System.Collections.Generic.List[string]
     $table = New-Object System.Collections.Generic.List[object]
     foreach ($line in @(Get-Content $runsFile)) {
@@ -520,6 +522,54 @@ function Invoke-Run {
     Step 'All recordings done.'
     Write-Report $session
     Say '  Tell Claude: "the side-by-side test is done". The results are in your PushFPS-slipstream-exp folder.' 'Green'
+    Wait-Enter 'Press Enter to close this window'
+}
+
+# Two minutes of the PushFPS that is running right now, exactly as it is set up: nothing is closed, started or
+# changed. Needs only PresentMon (downloaded and checked here when it is missing).
+function Invoke-Quick {
+    if (-not (Test-Admin)) {
+        Say '  PresentMon needs administrator rights to see when Windows shows each frame. Asking once...'
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+            ('"{0}"' -f $PSCommandPath), '-Quick', '-ProgramsDir', ('"{0}"' -f $Programs))
+        return
+    }
+    Step 'Quick measurement of the PushFPS that is running now (2 minutes)'
+    New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
+    Save-Verified $PresentMon.Url $PresentMon.Exe $PresentMon.Sha256
+    $running = @(Get-PushFps)
+    if ($running.Count -eq 0) { throw 'PushFPS is not running. Start it, let the game play at 3X, then run this again.' }
+    $proc = $running[0]
+    $build = $null
+    foreach ($b in @(Get-Builds)) { if ($proc.Path -and $proc.Path -ieq $b.Exe) { $build = $b } }
+    if (-not $build) { $build = [pscustomobject]@{ Key = 'OTHER'; Name = 'Another PushFPS'; Dir = (Split-Path -Parent $proc.Path); Exe = $proc.Path } }
+    New-Item -ItemType Directory -Force -Path $ResultsRoot | Out-Null
+    $session = Join-Path $ResultsRoot ('quick-' + (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
+    New-Item -ItemType Directory -Force -Path $session | Out-Null
+    @("started=$((Get-Date).ToString('o')) source=quick builds=$($build.Key) recordSeconds=120") + @(Get-SessionFacts @($build)) | Set-Content -Path (Join-Path $session 'session.txt')
+    Say "    Measuring: $($build.Name)  ($($build.Exe))" 'Cyan'
+    $wait = Get-QuarterHourWait (Get-Date) 15 120
+    if ($wait -gt 0) {
+        Warn "Your PC has a short hiccup every quarter hour (:00 :15 :30 :45). Waiting $wait s so the recording avoids it."
+        for ($left = $wait; $left -gt 0; $left -= 10) { Write-Host ("    {0,3} s" -f $left); Start-Sleep -Seconds ([math]::Min(10, $left)) }
+    }
+    Say '    In 15 s the recording starts. Click into PushFPS now and play as you normally do, for 2 minutes.' 'White'
+    Say '    Three low beeps mean it is over. Do not click this window or other monitors meanwhile.' 'White'
+    for ($left = 15; $left -gt 0; $left--) { if ($left -le 3) { Beep 660 120 }; Start-Sleep -Seconds 1 }
+    $csv = Join-Path $session ("{0}-now-{1}.csv" -f $build.Key, (Get-Date -Format 'HHmmss'))
+    $start = Get-Date
+    $pm = Start-PresentMon $csv 120
+    Beep 1320 300
+    $code = Wait-PresentMon $pm 120
+    $end = Get-Date
+    Beep 440 250; Start-Sleep -Milliseconds 150; Beep 440 250; Start-Sleep -Milliseconds 150; Beep 440 250
+    "{0},{1},{2},{3},{4},{5}" -f $build.Key, 'now', 'quick', $start.ToString('o'), $end.ToString('o'), (Split-Path -Leaf $csv) | Add-Content -Path (Join-Path $session 'runs.csv')
+    Save-BuildLogs $build $session $start.AddMinutes(-30)
+    if (-not (Test-Path $csv)) { throw "PresentMon recorded nothing from PushFPS (exit code $code). Was the picture playing?" }
+    Write-Report $session
+    $note = Read-Host '  What did it look like during these 2 minutes (smooth, stutter, ...)? Type it, or just press Enter'
+    if ($note) { "{0},{1},{2}" -f $build.Key, 'now', ($note -replace ',', ';') | Add-Content -Path (Join-Path $session 'notes.csv') }
+    Say '  Tell Claude: "the quick measurement is done".' 'Green'
     Wait-Enter 'Press Enter to close this window'
 }
 
@@ -661,6 +711,7 @@ try {
     elseif ($Probe) { Invoke-Probe }
     elseif ($Setup) { Invoke-Setup; if (-not $Yes) { Wait-Enter 'Press Enter to close this window' } }
     elseif ($Run) { Invoke-Run }
+    elseif ($Quick) { Invoke-Quick }
     elseif ($Report) {
         if (-not $SessionDir) { $SessionDir = Get-LatestSession }
         if (-not $SessionDir) { throw "No test results in $ResultsRoot yet." }

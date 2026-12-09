@@ -498,3 +498,54 @@ per-frame late-packet evidence in the library patch so the adaptive wait can wid
 variable-refresh detection for AMD and Intel (about a day plus a tester); calibrating every
 threshold from real measurements (several sessions with the kit). Everything else depends on what
 the first measurements show.
+
+## Package 21: Upstream Core Restoration (7 December 2026)
+
+The owner's instruction: restore official PushFPS 4.7.1's frame-generation core, remove our latency and timing
+changes from it, keep the rest where compatible, accept official latency for smooth play.
+
+- Branch `exp/p21-core`: every file official 4.7.1 has is official 4.7.1's (`git diff v4.7.1`: additions only).
+  Our earlier work is dormant under `slipstream-dormant/` (README there: the rules for putting a feature back).
+- Built by official 4.7.1's unmodified recipe on the fork: build-windows run 122 (commit 83dbf786), all of its
+  unit, software-renderer, QML and install tests passed. Package: workflow `package-21`, run 47936231899,
+  artifact `Package-21-Upstream-Core-Restoration-2.1.5-pushfps.122` (install into its own folder, start, no QML
+  error, update check quiet at 999.0.0, uninstall; a stand-in for Package 20's folder unchanged throughout).
+- Feature status and the hardware questions: `packaging/package-21/START-HERE.txt`.
+- Nothing about smoothness, delay or picture quality is verified: no graphics card, capture card or console was
+  involved. That is the owner's test, with the side-by-side kit (`packaging/ab-kit`, Package 21 included).
+- Package 20: branch `rollback/package-20`, tag `package-20`.
+
+## Package 22: Held-Frame Smoothing (8 December 2026)
+
+The first change to official 4.7.1's code since Package 21. Capture format fixed by the owner: 3840x2160 at 30,
+uncompressed NV12 (the card's only uncompressed 4K format; its 4K60 is MJPEG).
+
+- **Evidence (the owner's PC, Package 21, duplicate removal on, 3X, logs of 7 and 8 December 2026):** at every
+  held picture (a repeat in the 30 Hz capture) the learned phase went 17 -> 48 ms and came back over about 3 s,
+  and two generated frames were dropped at their deadline (`fg-drops deadline` +2 at each of them; 136 in the
+  session). The owner saw it as worse than duplicate removal off.
+- **Cause, read in the code and reproduced by a model:** `ContentDedup` gives the picture after a repeat the time
+  its cadence predicted, a capture slot before its sample. That is for a transport that oversamples the content
+  (40 fps in 60 Hz). A 30 Hz transport samples a 30 fps game once a picture, so the presentation anchor moved a
+  slot early, the pair's deadlines were past on arrival, and the pair after it had the same until the phase had
+  risen by a slot. `tests/unit/SlipstreamHitchCases.h` mirrors the engine's arithmetic with the real classes and
+  gives the same numbers with the official rule (phase 18.8 -> 49.7 ms, two generated frames past their time,
+  on-screen gaps 41.7 / 33.3 / 34.0 ms in a row).
+- **Change** (`include/veyra/engine/SlipstreamHitch.h`; `ContentDedup.h`, `LivePairLatency.h`,
+  `EngineController.cpp`): on a transport that does not oversample (40 Hz or slower on automatic, or a slot no
+  shorter than the chosen content period) a kept picture keeps its sample time; a pair two intervals apart is
+  counted as a hold whatever the timestamps' rounding; the pair across a hold gets what its FIRST generated frame
+  needs (22.2 ms at 3X) from a reserve that is raised at once, kept 10 s after the last hold and then given back
+  by the step the phase comes down by. Model: first hold 44.4 / 22.2 / 22.2 ms and nothing dropped; holds while
+  the reserve stands 22.2 / 22.2 / 22.2 ms with no wait; play without holds frame for frame as official.
+  `VEYRA_TEST_SLIPSTREAM_HITCH_OFF=1` restores the official rule (the package's second shortcut).
+- **Cost:** about 22 ms more delay at 3X while the game is dropping frames, none in smooth play.
+- **Limits:** needs duplicate removal on Automatic (or 30). A 50 ms hold and a 67 ms hold look the same at 30 Hz
+  (timed as 67); a 50 ms hold between two samples is not seen. Two repeats in a row (100 ms) are official's.
+  The quarter-hour capture interruptions are outside PushFPS.
+- **Verified:** g++ build of the unit test here. Windows build, install test: see the run named in the package's
+  BUILD.txt. **Unverified on real hardware: nobody has seen it.** The model is a model of the engine.
+- **Also read on 8 December:** the owner's 4K60 test ran MJPEG (software decode 15-17 ms a frame, no picture
+  numbers, so duplicate removal kept all 60 and frame generation was idle or dropping half its frames for most
+  of the 3.5 minutes): it says nothing about 60 Hz capture with frame generation, and the owner has ruled the
+  format out for picture quality.

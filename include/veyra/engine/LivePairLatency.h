@@ -26,7 +26,10 @@ public:
     // spacing; readings and the kept phase leave it out, and only that pair is given it.
     static int64_t spacingExcess(int64_t a,int64_t b,int64_t pts,int64_t interval){
         const auto spacing=b-a;
-        if(interval<=0||spacing<=interval+interval/8||spacing>2*interval||pts<=a||pts>=b)return 0;
+        // Slipstream: two intervals apart (a 30 fps game that held a picture for a whole capture slot more)
+        // counts with an eighth of an interval for the timestamps' rounding and jitter; 666667 against
+        // 2 x 333333 was "more than two intervals" and got nothing.
+        if(interval<=0||spacing<=interval+interval/8||spacing>2*interval+interval/8||pts<=a||pts>=b)return 0;
         const auto lead=b-pts;
         return lead-lead*interval/spacing;
     }
